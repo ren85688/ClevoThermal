@@ -1,9 +1,14 @@
 # ClevoThermal
 
 Clevo / 蓝天模具笔记本的 Windows 风扇控制与温度工具：双风扇曲线、WMI 免驱动后端、
-PCH / 硬盘温度监控，以及用于降低南桥和 SSD 温度的「PCH 硬盘降温」模式。
+PCH / 硬盘温度监控，以及用于降低南桥和 SSD 温度的「南桥（PCH）降温」模式。
 
 ![主界面](docs/screenshot-main.png)
+
+## 特点
+
+- **用 BIOS 的 WMI 接口控制风扇**：EC 写入由 Windows 的 ACPI 驱动执行，与系统自身的 EC 访问串行，不需要任何第三方驱动；高负载下事件查看器不再报错「EC 未响应」。
+- **南桥（PCH）降温**：把当前活动电源计划的「PCIe 链接状态电源管理」设为「最大电源节省量」（ASPM L1），让空闲的 PCIe 链路进入低功耗状态，降低 PCH 与 M.2 SSD 的功耗和发热；实测本机待机 PCH 温度从 80 多度降到 60 多度（见下节）。
 
 ## 功能
 
@@ -13,13 +18,12 @@ PCH / 硬盘温度监控，以及用于降低南桥和 SSD 温度的「PCH 硬�
   - **PawnIO**：通过签名的 PawnIO 驱动 + `LpcACPIEC` 模块直接操作 EC 端口，自动回退
 - **温度来源可选**：CPU 用 MSR（PawnIO）或 EC（WMI）
 - **温度卡**：PCH（南桥）+ 所有物理硬盘（NVMe SMART），PCH / 硬盘可分别开关、各自设置刷新间隔
-- **PCH 硬盘降温**：一键把当前电源计划的 PCIe 链接状态电源管理设为「最大电源节省量」
+- **南桥（PCH）降温**：一键把当前电源计划的 PCIe 链接状态电源管理设为「最大电源节省量」
 - **`/probe` 只读自检**、`/sim` 模拟模式、托盘常驻、开机自启、写风扇后读回校验
 
-## PCH 硬盘降温
+## 南桥（PCH）降温
 
-这是本项目相对于普通风扇控制工具额外提供的功能：**不改风扇转速**，而是通过降低 PCIe 链路的
-空闲功耗来减少 PCH（南桥）和 M.2 SSD 的发热。
+这个功能**不改风扇转速**，而是通过降低 PCIe 链路的空闲功耗来减少 PCH（南桥）和 M.2 SSD 的发热。界面上的开关叫「PCH 硬盘降温」。
 
 ### 原理
 
@@ -31,7 +35,7 @@ Windows 电源选项里的「PCI Express → 链接状态电源管理」对应�
 | 中等 | 链路**空闲时**尝试 L0s |
 | 最大电源节省 | 链路**空闲时**尝试 L1 |
 
-「PCH 硬盘降温」会把**当前活动电源计划**的 AC / DC 两项都设为「最大电源节省」，
+「南桥（PCH）降温」会把**当前活动电源计划**的 AC / DC 两项都设为「最大电源节省」，
 然后重新应用这个计划让设置立即生效。它不会切换电源计划，也不会改 CPU / GPU 的功耗策略。
 
 链路只在空闲时进入 L1，所以对持续满载的游戏帧率影响很小；主要收益是待机/轻载时
@@ -51,7 +55,8 @@ PCH 与 SSD 的温度和功耗。代价是 SSD 空闲后第一次访问可能多
 
 - 开启后 `powercfg` 查询 AC/DC 均为 `2`（最大电源节省），关闭后回到 `0`；
 - 切换过程中活动电源计划 GUID 保持不变；
-- 延迟与复查逻辑实测：10 s 时仍为关闭，32 s 时已开启，手动改回后 62 s 被重新开启。
+- 延迟与复查逻辑实测：10 s 时仍为关闭，32 s 时已开启，手动改回后 62 s 被重新开启；
+- 开启后本机待机 PCH 温度从 80 多度降到 60 多度。
 
 ### 注意
 
@@ -74,20 +79,21 @@ PCH 与 SSD 的温度和功耗。代价是 SSD 空闲后第一次访问可能多
 - Windows 10 / 11 x64，管理员权限（WMI 后端也需要管理员打开 ACPI WMI 块）
 - Intel CPU（MSR 温度 / 功耗路径）
 - 可选：NVIDIA 显卡 + NVML（没有时 GPU 风扇使用 `[gpu_cpu_only]` 曲线）
-- 可选：PawnIO（仅 `ec_backend=pawnio`、`temp_source=pawnio`，或读取 PCH 温度时需要）
+- PawnIO（读取 PCH 温度时需要，见安装步骤；只走 WMI 风扇控制时可不装）
 
 > **PawnIO 需要单独安装。** 发布包只带 `LpcACPIEC.bin` / `IntelMSR.bin` / `IntelPCHThermal.bin`
-> 模块，驱动本体和 `PawnIOLib.dll` **不随包分发**。要用 PawnIO 后端、MSR 温度或 PCH 温度，
-> 请先从 [pawnio.eu](https://pawnio.eu) 安装 PawnIO（管理员运行安装器，默认装到
-> `C:\Program Files\PawnIO`）。不装也能用：默认 `ec_backend="auto"` 走 WMI，
-> `temp_source="auto"` 在 PawnIO 缺失时自动改用 EC 温度；硬盘温度不需要 PawnIO。
+> 模块，驱动本体和 `PawnIOLib.dll` **不随包分发**。请按安装步骤从
+> [pawnio.eu](https://pawnio.eu) 安装 PawnIO。不装也能用 WMI 后端控制风扇，
+> 但首页不会显示 PCH 温度；硬盘温度不需要 PawnIO。
 
 ## 安装与使用
 
-1. 解压发布包到可写目录（不要放 `Program Files`）。
-2. 管理员运行 `cfc.exe /probe` 做自检，确认 EC 与传感器都正常。
-3. 双击 `cfc.exe` 正常使用；托盘右键可切换后端 / 温度来源、暂停、退出。
-4. 只看界面：`cfc.exe /sim`。
+1. **安装 PawnIO**（[下载页](https://pawnio.eu)）：用于读取 PCH（南桥）温度。
+   管理员运行安装器，默认装到 `C:\Program Files\PawnIO` 即可，不需要重启。
+2. 解压发布包到可写目录（不要放 `Program Files`）。
+3. 管理员运行 `cfc.exe /probe` 做自检，确认 EC 与传感器都正常。
+4. 双击 `cfc.exe` 正常使用；托盘右键可切换后端 / 温度来源、暂停、退出。
+5. 只看界面：`cfc.exe /sim`。
 
 ## 配置
 
@@ -96,7 +102,7 @@ PCH 与 SSD 的温度和功耗。代价是 SSD 空闲后第一次访问可能多
 ```toml
 ec_backend="auto"    # auto（WMI 优先，失败回退 PawnIO）/ wmi / pawnio
 temp_source="auto"   # auto（MSR 优先，失败用 EC）/ pawnio / wmi
-pcie_saving=false    # PCH 硬盘降温开关状态，启动时自动恢复
+pcie_saving=false    # 南桥（PCH）降温开关状态，启动时自动恢复
 ```
 
 风扇曲线与温度显示设置保存在 `curve.toml`。
@@ -163,12 +169,6 @@ WMI 部分（`\_SB.WMI` / `WMBB`）的调用方式参考了
 GUID `ABBC0F6D-8EA1-11D1-00A0-C90629100000`、方法号 `0x63` / `0x64` / `0x0C` / `0x68` / `0x69`，
 以及通过 `WmiOpenBlock` / `WmiExecuteMethodW` 调用 `ACPI\PNP0C14\0_0` 的方式。该仓库未声明开源
 许可证，本项目仅参考其中描述的协议事实，未复制其代码。
-
-其他第三方组件：
-
-- [PawnIO](https://pawnio.eu) — namazso，签名驱动与 EC / MSR / PCH 模块
-  （`LpcACPIEC` / `IntelMSR` / `IntelPCHThermal`）
-- [toml++](https://github.com/marzer/tomlplusplus) — MIT，用于解析 `config.toml` / `curve.toml`
 
 ## 许可证
 
