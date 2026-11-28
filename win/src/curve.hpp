@@ -1,0 +1,71 @@
+﻿// Fan curve: a temperature -> speed mapping edited by the GUI and used by the
+// control loop when enabled. Stored in curve.toml next to config.toml.
+#pragma once
+
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace cfc {
+
+struct FanCurve {
+    // (temperature C, speed %), temperatures strictly ascending.
+    std::vector<std::pair<int, int>> points;
+    int safety_temp = 95; // at or above this the fan is forced to 100%
+
+    // Monotone cubic (Fritsch-Carlson) interpolation through points: smooth
+    // between points and never overshoots, so a curve cannot dip below its
+    // neighbouring values. Below the first point the first speed applies, above
+    // the last point the last speed applies.
+    double speed_at_f(double temp_c) const;
+    int speed_at(int temp_c) const;
+};
+
+struct Curves {
+    bool enabled = true;
+    FanCurve cpu;
+    FanCurve gpu;
+
+    // Curve-mode tuning, also stored in curve.toml.
+    int interval_sec = 2;  // temperature sampling / control period, seconds
+    int transition_c = 3;  // hysteresis: keep the current duty until the
+                           // temperature moves by at least this many degrees
+    // Fan slew rates in percent per second. Curve mode does not use the
+    // config.toml ctrl_step, which is tuned for the original control law and is
+    // far too slow when the curve asks for a large jump.
+    int up_rate = 10;   // %/s while increasing
+    int down_rate = 10; // %/s while decreasing
+    // When false the curve target is applied on the next tick without any slew
+    // limiting (safety_temp still bypasses everything anyway).
+    bool rate_limit = true;
+
+    // How often the fan loop applies the slew while ramping, in milliseconds.
+    // 200 ms (5 Hz) keeps the EC traffic low enough to coexist with the ACPI EC
+    // driver under load; 100 ms gives smaller steps at the cost of more writes.
+    int tick_ms = 200;
+    // Show RPM / power in the main window. Both default to off: reading them
+    // costs EC transactions / an extra MSR, and the cards are cleaner without
+    // them. Turn them on per fan in the curve editor.
+    bool show_rpm = false;
+    bool show_power = false;
+
+    // Extra temperature readouts on the main window. PCH needs PawnIO; disks are
+    // read through the storage stack. Each has its own refresh interval so a
+    // slow sensor does not force the other one to poll at the same rate.
+    bool show_pch = true;
+    bool show_disk = true;
+    int pch_refresh_ms = 2000;
+    int disk_refresh_ms = 5000;
+};
+
+Curves default_curves();
+
+// Creates curve.toml with the defaults when it is missing. Returns nullopt when
+// the file exists but is invalid, so the caller can fall back to the built-in
+// control law instead of silently running a half-parsed curve.
+std::optional<Curves> load_curves(const std::string& path);
+
+bool save_curves(const std::string& path, const Curves& curves);
+
+} // namespace cfc

@@ -1,0 +1,1341 @@
+// ClevoFanControl for Windows: tray application with a status window.
+//
+// The control law lives in control.cpp (ported from the Linux daemon); this file
+// is presentation only: it starts/stops the Engine, draws two fan cards and
+// keeps the tray icon in sync.
+
+#define SECURITY_WIN32 // required by <secext.h> (GetUserNameExW)
+
+#include "config.hpp"
+#include "control_law.hpp"
+#include "curve.hpp"
+#include "curve_ui.hpp"
+#include "disk.hpp"
+#include "engine.hpp"
+#include "log.hpp"
+#include "pch.hpp"
+#include "platform.hpp"
+#include "power.hpp"
+#include "screenshot.hpp"
+
+#include <windows.h>
+#include <commctrl.h>
+#include <windowsx.h>
+#include <secext.h>
+#include <shellapi.h>
+#include <uxtheme.h>
+
+#include <cmath>
+#include <cstdio>
+#include <cwchar>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace {
+
+constexpr wchar_t kClassName[] = L"CfcMainWnd";
+constexpr wchar_t kAppName[] = L"Clevo 风扇控制";
+constexpr wchar_t kAppVersion[] = L"2.7.0";
+constexpr wchar_t kTaskName[] = L"ClevoFanControl";
+constexpr wchar_t kMutexName[] = L"ClevoFanControl.Win.3";
+
+constexpr UINT WM_TRAY = WM_APP + 1;
+constexpr UINT WM_START_ENGINE = WM_APP + 2;
+constexpr UINT WM_SHOW_WINDOW = WM_APP + 3;
+constexpr UINT WM_SCREENSHOT = WM_APP + 4;
+
+// Control IDs.
+constexpr int ID_PAUSE = 1001;
+constexpr int ID_RELOAD = 1002;
+constexpr int ID_OPEN = 1003;
+constexpr int ID_EXIT = 1004;
+constexpr int ID_AUTOSTART = 1005;
+constexpr int ID_CURVE = 1006;
+constexpr int ID_TRAY_SHOW = 2001;
+constexpr int ID_TRAY_PAUSE = 2002;
+constexpr int ID_TRAY_AUTOSTART = 2003;
+constexpr int ID_TRAY_RELOAD = 2004;
+constexpr int ID_TRAY_EXIT = 2005;
+constexpr int ID_TRAY_COMPACT = 2006;
+constexpr int ID_TRAY_SHOT = 2007;
+constexpr int ID_BACKEND_WMI = 2008;
+constexpr int ID_BACKEND_PAWNIO = 2009;
+constexpr int ID_TEMP_WMI = 2010;
+constexpr int ID_TEMP_PAWNIO = 2011;
+constexpr int ID_TRAY_PCIE = 2012;
+constexpr int ID_PCIE_TOGGLE = 2013;
+constexpr int ID_TEMP_SENSORS = 2014;
+
+// Palette.
+constexpr COLORREF kBg = RGB(246, 247, 249);
+constexpr COLORREF kCard = RGB(255, 255, 255);
+constexpr COLORREF kBorder = RGB(223, 227, 232);
+constexpr COLORREF kText = RGB(31, 35, 40);
+constexpr COLORREF kMuted = RGB(106, 115, 125);
+constexpr COLORREF kAccent = RGB(15, 108, 189);
+constexpr COLORREF kGreen = RGB(26, 127, 55);
+constexpr COLORREF kRed = RGB(198, 40, 40);
+constexpr COLORREF kOrange = RGB(217, 119, 6);
+constexpr COLORREF kTrack = RGB(233, 236, 240);
+
+HINSTANCE g_inst = nullptr;
+HICON g_icon = nullptr;
+HFONT g_font_title = nullptr;
+HFONT g_font_sub = nullptr;
+HFONT g_font_card = nullptr;
+HFONT g_font_temp = nullptr;
+HFONT g_font_temp_small = nullptr;
+HFONT g_font_body = nullptr;
+HFONT g_font_small = nullptr;
+
+cfc::Engine g_engine;
+bool g_paused = false;
+bool g_error = false;
+bool g_starting = true;
+bool g_tray_added = false;
+int g_tray_attempts = 0;
+bool g_balloon_shown = false;
+bool g_autostart = false;
+bool g_show_rpm = true;   // RPM row visible and read from the EC
+bool g_show_power = true; // power row visible and read from RAPL
+UINT g_taskbar_created = 0;
+HWND g_main_window = nullptr;
+HHOOK g_kbd_hook = nullptr;
+std::wstring g_error_text;
+std::wstring g_config_path;
+std::wstring g_curve_path;
+std::wstring g_machine;
+std::wstring g_exe_path;
+float g_scale = 1.0f;
+bool g_show_pch = true;
+bool g_show_disk = true;
+int g_pch_refresh_ms = 2000;
+int g_disk_refresh_ms = 5000;
+int g_pch_c = 0;
+bool g_pch_ok = false;
+std::vector<cfc::disk::DiskTemp> g_disks;
+ULONGLONG g_pch_at = 0;
+ULONGLONG g_disk_at = 0;
+RECT g_auto_rect{};
+RECT g_pcie_rect{};
+bool g_pcie_on = false;
+bool g_pcie_wanted = false;
+bool g_pcie_restore_scheduled = false;
+HWND g_tooltip = nullptr;
+
+struct Layout {
+    RECT cpu;
+    RECT gpu;
+    RECT temps;
+    RECT footer;
+};
+
+Layout g_layout{};
+
+int s(int v) { return static_cast<int>(std::lround(v * g_scale)); }
+
+template <class... Args>
+std::wstring wfmt(const wchar_t* f, Args... args) {
+    wchar_t buf[512];
+    swprintf(buf, 512, f, args...);
+    return buf;
+}
+
+HFONT make_font(int px, int weight) {
+    return CreateFontW(-s(px), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                       DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+}
+
+// ---- small drawing helpers ------------------------------------------------
+
+void fill_round(HDC dc, RECT r, int radius, COLORREF fill, COLORREF border) {
+    HBRUSH brush = CreateSolidBrush(fill);
+    HPEN pen = CreatePen(PS_SOLID, 1, border);
+    HGDIOBJ old_brush = SelectObject(dc, brush);
+    HGDIOBJ old_pen = SelectObject(dc, pen);
+    RoundRect(dc, r.left, r.top, r.right, r.bottom, radius, radius);
+    SelectObject(dc, old_brush);
+    SelectObject(dc, old_pen);
+    DeleteObject(brush);
+    DeleteObject(pen);
+}
+
+void draw_text(HDC dc, const std::wstring& text, RECT r, HFONT font, COLORREF color,
+               UINT flags = DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX) {
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, color);
+    HGDIOBJ old = SelectObject(dc, font);
+    DrawTextW(dc, text.c_str(), static_cast<int>(text.size()), &r, flags);
+    SelectObject(dc, old);
+}
+
+void draw_bar(HDC dc, RECT r, int percent) {
+    fill_round(dc, r, r.bottom - r.top, kTrack, kTrack);
+    if (percent <= 0)
+        return;
+    RECT fill = r;
+    fill.right = r.left + static_cast<int>((r.right - r.left) * (percent / 100.0));
+    if (fill.right - fill.left < (r.bottom - r.top))
+        fill.right = fill.left + (r.bottom - r.top);
+    fill_round(dc, fill, r.bottom - r.top, kAccent, kAccent);
+}
+
+COLORREF temp_color(int t) {
+    if (t >= 80)
+        return kRed;
+    if (t >= 70)
+        return kOrange;
+    return kGreen;
+}
+
+std::wstring read_bios_string(const wchar_t* name) {
+    wchar_t buf[256]{};
+    DWORD size = sizeof(buf);
+    if (::RegGetValueW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\BIOS", name, RRF_RT_REG_SZ,
+                       nullptr, buf, &size) == ERROR_SUCCESS) {
+        return buf;
+    }
+    return {};
+}
+
+// ---- autostart scheduled task --------------------------------------------
+
+bool run_hidden(const std::wstring& cmd, DWORD timeout_ms) {
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    std::wstring line = cmd;
+    if (!::CreateProcessW(nullptr, line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
+                          nullptr, &si, &pi))
+        return false;
+    const DWORD wait = ::WaitForSingleObject(pi.hProcess, timeout_ms);
+    if (wait == WAIT_TIMEOUT)
+        ::TerminateProcess(pi.hProcess, 1);
+    DWORD code = 1;
+    ::GetExitCodeProcess(pi.hProcess, &code);
+    ::CloseHandle(pi.hThread);
+    ::CloseHandle(pi.hProcess);
+    return wait != WAIT_TIMEOUT && code == 0;
+}
+
+bool autostart_query() {
+    return run_hidden(L"schtasks.exe /Query /TN \"" + std::wstring(kTaskName) + L"\"", 5000);
+}
+
+std::wstring xml_escape(const std::wstring& in) {
+    std::wstring out;
+    out.reserve(in.size());
+    for (wchar_t c : in) {
+        switch (c) {
+        case L'&':
+            out += L"&amp;";
+            break;
+        case L'<':
+            out += L"&lt;";
+            break;
+        case L'>':
+            out += L"&gt;";
+            break;
+        case L'"':
+            out += L"&quot;";
+            break;
+        case L'\'':
+            out += L"&apos;";
+            break;
+        default:
+            out += c;
+        }
+    }
+    return out;
+}
+
+bool autostart_set(bool on) {
+    if (!on) {
+        run_hidden(L"schtasks.exe /Delete /TN \"" + std::wstring(kTaskName) + L"\" /F", 5000);
+        return true;
+    }
+
+    // Run as the current user with the highest available level: an administrator
+    // then gets an elevated process at logon without a UAC prompt.
+    wchar_t user[256]{};
+    DWORD user_len = static_cast<DWORD>(256);
+    std::wstring user_name;
+    if (::GetUserNameExW(NameSamCompatible, user, &user_len))
+        user_name = user;
+
+    // Task XML avoids the layered quoting that `schtasks /TR` needs for a path
+    // containing spaces.
+    const std::wstring principal =
+        user_name.empty() ? std::wstring(L"<GroupId>S-1-5-32-544</GroupId>")
+                          : L"<UserId>" + xml_escape(user_name) + L"</UserId>";
+
+    const std::wstring xml =
+        L"<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n"
+        L"<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n"
+        L"  <RegistrationInfo><Description>Clevo Fan Control</Description></RegistrationInfo>\n"
+        L"  <Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>\n"
+        L"  <Principals><Principal id=\"Author\">" +
+        principal +
+        L"<RunLevel>HighestAvailable</RunLevel></Principal></Principals>\n"
+        L"  <Settings>\n"
+        L"    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n"
+        L"    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n"
+        L"    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n"
+        L"    <AllowHardTerminate>true</AllowHardTerminate>\n"
+        L"    <StartWhenAvailable>true</StartWhenAvailable>\n"
+        L"    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\n"
+        L"    <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd>"
+        L"<RestartOnIdle>false</RestartOnIdle></IdleSettings>\n"
+        L"    <AllowStartOnDemand>true</AllowStartOnDemand>\n"
+        L"    <Enabled>true</Enabled><Hidden>false</Hidden><RunOnlyIfIdle>false</RunOnlyIfIdle>\n"
+        L"    <WakeToRun>false</WakeToRun><ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n"
+        L"    <Priority>7</Priority>\n"
+        L"  </Settings>\n"
+        L"  <Actions Context=\"Author\"><Exec><Command>" +
+        xml_escape(g_exe_path) + L"</Command><Arguments>/autostart</Arguments></Exec></Actions>\n"
+        L"</Task>\n";
+
+    const auto path = cfc::data_dir() / L"autostart.xml";
+    std::FILE* f = _wfopen(path.c_str(), L"wb");
+    if (!f)
+        return false;
+    const unsigned char bom[2] = {0xFF, 0xFE};
+    std::fwrite(bom, 1, 2, f);
+    std::fwrite(xml.c_str(), sizeof(wchar_t), xml.size(), f);
+    std::fclose(f);
+
+    const bool ok = run_hidden(L"schtasks.exe /Create /TN \"" + std::wstring(kTaskName) +
+                                   L"\" /XML \"" + path.wstring() + L"\" /F",
+                               15000);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    return ok;
+}
+
+// ---- layout --------------------------------------------------------------
+
+// How many detail rows the cards show: duty always, RPM and power on demand.
+int detail_rows() { return 1 + (g_show_rpm ? 1 : 0) + (g_show_power ? 1 : 0); }
+
+int card_height_dip() { return 110 + detail_rows() * 22; }
+
+void compute_layout(HWND hwnd) {
+    RECT rc{};
+    ::GetClientRect(hwnd, &rc);
+    const int pad = s(20);
+    const int card_y = s(84);
+    const int card_h = s(card_height_dip());
+    const int card_w = (rc.right - 3 * pad) / 2;
+
+    g_layout.cpu = {pad, card_y, pad + card_w, card_y + card_h};
+    g_layout.gpu = {pad + card_w + pad, card_y, pad + 2 * card_w + pad, card_y + card_h};
+
+    const int temp_y = card_y + card_h + s(12);
+    const int temp_h = s(64);
+    g_layout.temps = {pad, temp_y, rc.right - pad, temp_y + temp_h};
+
+    const int toggle_y = temp_y + temp_h + s(12);
+    g_auto_rect = {pad, toggle_y, pad + s(130), toggle_y + s(24)};
+    g_pcie_rect = {pad + s(150), toggle_y, pad + s(150) + s(170), toggle_y + s(24)};
+
+    const int btn_y = toggle_y + s(36);
+    const int btn_h = s(32);
+    g_layout.footer = {pad, rc.bottom - s(24), rc.right - pad, rc.bottom - s(4)};
+
+    const int btn_count = 5;
+    const int btn_gap = s(8);
+    const int btn_w = (rc.right - 2 * pad - (btn_count - 1) * btn_gap) / btn_count;
+    const int btn_ids[btn_count] = {ID_PAUSE, ID_CURVE, ID_RELOAD, ID_OPEN, ID_EXIT};
+    for (int i = 0; i < btn_count; i++) {
+        if (HWND h = ::GetDlgItem(hwnd, btn_ids[i]))
+            ::SetWindowPos(h, nullptr, pad + i * (btn_w + btn_gap), btn_y, btn_w, btn_h,
+                           SWP_NOZORDER);
+    }
+
+    if (g_tooltip) {
+        TOOLINFOW ti{};
+        ti.cbSize = sizeof(ti);
+        ti.hwnd = hwnd;
+        ti.uId = 1;
+        ti.rect = g_pcie_rect;
+        ::SendMessageW(g_tooltip, TTM_NEWTOOLRECTW, 0, reinterpret_cast<LPARAM>(&ti));
+    }
+}
+
+// Resizes the window when RPM/power rows are shown or hidden.
+void resize_for_mode(HWND hwnd) {
+    RECT rc{0, 0, s(600), s(280 + card_height_dip())};
+    ::AdjustWindowRectEx(&rc, WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX & ~WS_THICKFRAME, FALSE, 0);
+    ::SetWindowPos(hwnd, nullptr, 0, 0, rc.right - rc.left, rc.bottom - rc.top,
+                   SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    compute_layout(hwnd);
+    ::InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+// ---- painting ------------------------------------------------------------
+
+void paint_card(HDC dc, RECT r, const wchar_t* title, const cfc::FanInput& f, bool gpu_card,
+                const cfc::Snapshot& snap, bool running) {
+    fill_round(dc, r, s(10), kCard, kBorder);
+
+    const int pad = s(16);
+    RECT name{r.left + pad, r.top + s(10), r.right - pad, r.top + s(30)};
+    draw_text(dc, title, name, g_font_card, kText);
+
+    if (gpu_card) {
+        const std::wstring mode = !snap.gpu_present ? L"无独显"
+                                  : snap.gpu_mode   ? L"独显模式"
+                                                    : L"仅 CPU 模式";
+        RECT badge{r.right - pad - s(84), r.top + s(10), r.right - pad, r.top + s(28)};
+        draw_text(dc, mode, badge, g_font_small, snap.gpu_mode ? kAccent : kMuted,
+                  DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    }
+
+    const std::wstring temp = running ? wfmt(L"%d°C", f.temp) : L"--";
+    RECT big{r.left + pad, r.top + s(32), r.right - pad, r.top + s(80)};
+    draw_text(dc, temp, big, g_font_temp, running ? temp_color(f.temp) : kMuted);
+
+    if (f.curve) {
+        // Curve mode: the curve's target duty is what the fan is moving toward.
+        RECT tgt{r.left + pad, r.top + s(56), r.right - pad, r.top + s(78)};
+        draw_text(dc, wfmt(L"曲线 %d%%", f.curve_target), tgt, g_font_small, kAccent,
+                  DT_RIGHT | DT_SINGLELINE | DT_BOTTOM | DT_NOPREFIX);
+    } else if (f.params) {
+        RECT tgt{r.left + pad, r.top + s(56), r.right - pad, r.top + s(78)};
+        draw_text(dc, wfmt(L"目标 %d°C", f.params->target_temp), tgt, g_font_small, kMuted,
+                  DT_RIGHT | DT_SINGLELINE | DT_BOTTOM | DT_NOPREFIX);
+    }
+
+    RECT bar{r.left + pad, r.top + s(92), r.right - pad, r.top + s(100)};
+    draw_bar(dc, bar, running ? f.speed : 0);
+
+    const int min_floor =
+        f.params ? cfc::lookup_min_speed(f.params->min_speed_list, f.avg_power) : 0;
+    // In curve mode min_speed_list is not consulted at all, so showing it here
+    // would claim a floor the control loop is not using.
+    const std::wstring duty = !running ? L"--"
+                              : f.curve ? wfmt(L"%d%%", f.speed)
+                              : min_floor == f.speed
+                                  ? wfmt(L"%d%%", f.speed)
+                                  : wfmt(L"%d%%  (最低 %d%%)", f.speed, min_floor);
+
+    struct Row {
+        const wchar_t* label;
+        std::wstring value;
+    };
+    std::vector<Row> rows;
+    rows.reserve(3);
+    if (g_show_rpm)
+        rows.push_back({L"转速", !running ? L"--" : f.rpm >= 0 ? wfmt(L"%d RPM", f.rpm) : L"读取失败"});
+    rows.push_back({L"占空比", duty});
+    if (g_show_power)
+        rows.push_back({L"平均功耗", running ? wfmt(L"%.1f W", f.avg_power) : L"--"});
+
+    int y = r.top + s(110);
+    for (const auto& row : rows) {
+        RECT lab{r.left + pad, y, r.left + pad + s(72), y + s(18)};
+        RECT val{r.left + pad + s(64), y, r.right - pad, y + s(18)};
+        draw_text(dc, row.label, lab, g_font_small, kMuted);
+        draw_text(dc, row.value, val, g_font_small, kText,
+                  DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        y += s(22);
+    }
+}
+
+void draw_toggle(HDC dc, RECT r, bool checked, const wchar_t* label) {
+    const int box = s(16);
+    const int top = r.top + (r.bottom - r.top - box) / 2;
+    RECT b{r.left, top, r.left + box, top + box};
+    fill_round(dc, b, s(4), checked ? kAccent : kCard, checked ? kAccent : kBorder);
+    if (checked) {
+        HPEN pen = ::CreatePen(PS_SOLID, s(2), RGB(255, 255, 255));
+        HGDIOBJ old = ::SelectObject(dc, pen);
+        ::MoveToEx(dc, b.left + s(3), top + box / 2, nullptr);
+        ::LineTo(dc, b.left + box / 2 - s(1), b.bottom - s(3));
+        ::LineTo(dc, b.right - s(3), top + s(3));
+        ::SelectObject(dc, old);
+        ::DeleteObject(pen);
+    }
+    RECT t{b.right + s(8), r.top, r.right, r.bottom};
+    draw_text(dc, label, t, g_font_body, kText,
+              DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+}
+
+void paint_temps(HDC dc, RECT r) {
+    struct Cell {
+        std::wstring label;
+        bool ok;
+        int value;
+    };
+    std::vector<Cell> cells;
+    if (g_show_pch)
+        cells.push_back({L"PCH（南桥）", g_pch_ok, g_pch_c});
+    if (g_show_disk) {
+        for (const auto& d : g_disks) {
+            if (cells.size() >= 4)
+                break;
+            cells.push_back({d.model.empty() ? L"硬盘" : d.model, true, d.celsius});
+        }
+        if (g_disks.empty())
+            cells.push_back({L"硬盘", false, 0});
+    }
+    if (cells.empty())
+        return;
+
+    fill_round(dc, r, s(10), kCard, kBorder);
+    const int pad = s(16);
+    const int inner = r.right - r.left - 2 * pad;
+    const int col_w = inner / static_cast<int>(cells.size());
+    for (std::size_t i = 0; i < cells.size(); i++) {
+        const int x = r.left + pad + static_cast<int>(i) * col_w;
+        RECT label{x, r.top + s(8), x + col_w - s(10), r.top + s(26)};
+        draw_text(dc, cells[i].label, label, g_font_small, kMuted,
+                  DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+        RECT value{x, r.top + s(24), x + col_w - s(10), r.bottom - s(4)};
+        draw_text(dc, cells[i].ok ? wfmt(L"%d°C", cells[i].value) : L"--", value,
+                  g_font_temp_small, cells[i].ok ? temp_color(cells[i].value) : kMuted);
+    }
+}
+
+void paint(HDC dc, const RECT& rc) {
+    HBRUSH bg = CreateSolidBrush(kBg);
+    ::FillRect(dc, &rc, bg);
+    ::DeleteObject(bg);
+
+    // Header.
+    ::DrawIconEx(dc, s(20), s(16), g_icon, s(36), s(36), 0, nullptr, DI_NORMAL);
+    RECT title{s(68), s(12), rc.right - s(150), s(36)};
+    draw_text(dc, kAppName, title, g_font_title, kText);
+    RECT sub{s(68), s(38), rc.right - s(150), s(58)};
+    const std::wstring subtitle =
+        g_machine.empty() ? L"双风扇自动调速" : g_machine + L" · 双风扇自动调速";
+    draw_text(dc, subtitle, sub, g_font_sub, kMuted);
+
+    // Status pill.
+    const std::wstring status =
+        g_starting ? L"启动中…" : g_error ? L"错误" : g_paused ? L"已暂停" : L"运行中";
+    const COLORREF pill = g_error ? kRed : (g_paused || g_starting) ? kMuted : kGreen;
+    const int pill_w = s(88);
+    RECT pill_rect{rc.right - s(20) - pill_w, s(20), rc.right - s(20), s(46)};
+    fill_round(dc, pill_rect, s(13), pill, pill);
+    draw_text(dc, status, pill_rect, g_font_small, RGB(255, 255, 255),
+              DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+
+    const cfc::Snapshot snap = g_engine.snapshot();
+    const bool running = g_engine.running() && !g_error && !g_starting;
+    paint_card(dc, g_layout.cpu, L"CPU 风扇", snap.fans[0], false, snap, running);
+    paint_card(dc, g_layout.gpu, L"GPU 风扇", snap.fans[1], true, snap, running);
+    paint_temps(dc, g_layout.temps);
+
+    draw_toggle(dc, g_auto_rect, g_autostart, L"开机自启");
+    draw_toggle(dc, g_pcie_rect, g_pcie_on, L"PCH 硬盘降温");
+
+    std::wstring footer;
+    if (g_error) {
+        footer = L"错误：" + g_error_text;
+    } else {
+        const std::wstring backend = cfc::to_utf16(g_engine.backend());
+        const std::wstring temp = cfc::to_utf16(g_engine.temp_source());
+        footer = backend.empty() ? L"配置 config.toml" : L"EC 驱动: " + backend;
+        if (!backend.empty() && !temp.empty())
+            footer += L" / " + temp;
+        footer += g_engine.curve_mode() ? L" · 曲线调速"
+                                        : L" · 原始算法";
+        footer += L" · 日志 cfc.log";
+        if (g_paused)
+            footer += L" · 已暂停";
+    }
+    draw_text(dc, footer, g_layout.footer, g_font_small, g_error ? kRed : kMuted,
+              DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+    const std::wstring signature = std::wstring(L"浮生如梦三千 · v") + kAppVersion;
+    draw_text(dc, signature, g_layout.footer, g_font_small, kMuted,
+              DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+}
+
+// ---- tray ----------------------------------------------------------------
+
+void tray_add(HWND hwnd) {
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAY;
+    nid.hIcon = g_icon;
+    lstrcpynW(nid.szTip, kAppName, 128);
+    g_tray_added = ::Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
+    if (g_tray_added) {
+        ::KillTimer(hwnd, 2);
+        g_tray_attempts = 0;
+        cfc::log("tray icon added");
+    } else if (++g_tray_attempts < 5) {
+        // Started by the logon task before Explorer finished starting: retry.
+        cfc::debugf("tray icon not accepted yet (error {}); retrying", ::GetLastError());
+        ::SetTimer(hwnd, 2, 2000, nullptr);
+    } else {
+        // Without an icon the window must stay closable: WM_CLOSE exits instead
+        // of hiding, otherwise the program could no longer be reached.
+        ::KillTimer(hwnd, 2);
+        cfc::errorf("tray icon unavailable (error {}); the window will stay reachable",
+                    ::GetLastError());
+    }
+}
+
+void tray_remove(HWND hwnd) {
+    if (!g_tray_added)
+        return;
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    ::Shell_NotifyIconW(NIM_DELETE, &nid);
+    g_tray_added = false;
+}
+
+void tray_balloon(HWND hwnd, const wchar_t* title, const wchar_t* text) {
+    if (!g_tray_added)
+        return;
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_INFO;
+    lstrcpynW(nid.szInfoTitle, title, 64);
+    lstrcpynW(nid.szInfo, text, 256);
+    nid.dwInfoFlags = NIIF_INFO;
+    ::Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+// PrintScreen is intercepted only while one of our windows is foreground. The
+// app runs elevated, and the shell's Snipping Tool hotkey cannot drive an
+// elevated foreground window, so the key used to do nothing at all.
+LRESULT CALLBACK low_level_keyboard(int code, WPARAM wparam, LPARAM lparam) {
+    if (code == HC_ACTION && (wparam == WM_KEYDOWN || wparam == WM_SYSKEYDOWN)) {
+        const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lparam);
+        if (kb->vkCode == VK_SNAPSHOT) {
+            DWORD pid = 0;
+            ::GetWindowThreadProcessId(::GetForegroundWindow(), &pid);
+            if (pid == ::GetCurrentProcessId() && g_main_window) {
+                ::PostMessageW(g_main_window, WM_SCREENSHOT, 0, 0);
+                return 1; // do not let the shell also act on it
+            }
+        }
+    }
+    return ::CallNextHookEx(g_kbd_hook, code, wparam, lparam);
+}
+
+void tray_update(HWND hwnd) {
+    const cfc::Snapshot snap = g_engine.snapshot();
+    std::wstring tip;
+    if (g_error)
+        tip = g_error_text.empty() ? L"Clevo 风扇控制：错误" : L"Clevo 风扇控制：" + g_error_text;
+    else if (g_paused || !g_engine.running())
+        tip = L"Clevo 风扇控制：已暂停";
+    else if (!g_show_rpm)
+        tip = wfmt(L"CPU %d°C · GPU %d°C", snap.fans[0].temp, snap.fans[1].temp);
+    else
+        tip = wfmt(L"CPU %d°C %dRPM · GPU %d°C %dRPM", snap.fans[0].temp, snap.fans[0].rpm,
+                   snap.fans[1].temp, snap.fans[1].rpm);
+    if (tip.size() > 127)
+        tip.resize(127);
+
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_TIP;
+    lstrcpynW(nid.szTip, tip.c_str(), 128);
+    ::Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+void show_window(HWND hwnd) {
+    ::ShowWindow(hwnd, SW_SHOW);
+    ::SetForegroundWindow(hwnd);
+}
+
+void update_pause_button(HWND hwnd) {
+    if (HWND b = ::GetDlgItem(hwnd, ID_PAUSE)) {
+        ::SetWindowTextW(b, g_paused ? L"开始调速" : L"暂停调速");
+        // Nothing to pause while the engine failed to start; "重新加载配置" is the
+        // way out of that state.
+        ::EnableWindow(b, !g_error);
+    }
+}
+
+void start_engine(HWND hwnd) {
+    g_starting = true;
+    g_error = false;
+    g_error_text.clear();
+    ::InvalidateRect(hwnd, nullptr, FALSE);
+
+    std::string err;
+    if (!g_engine.start(cfc::to_utf8(g_config_path), &err)) {
+        g_error = true;
+        g_error_text = cfc::to_utf16(err);
+        cfc::errorf("start failed: {}", err);
+    } else {
+        g_paused = false;
+    }
+    g_starting = false;
+    g_show_rpm = g_engine.show_rpm();
+    g_show_power = g_engine.show_power();
+    if (auto c = cfc::load_curves(cfc::to_utf8(g_curve_path))) {
+        g_show_pch = c->show_pch;
+        g_show_disk = c->show_disk;
+        g_pch_refresh_ms = c->pch_refresh_ms;
+        g_disk_refresh_ms = c->disk_refresh_ms;
+    }
+
+    // Restore the PCIe power saving switch if it was on last time. Wait 10 s
+    // after the program starts so a power plan written by BIOS/Control Center at
+    // logon cannot overwrite it afterwards; the switch only touches the plan
+    // that is active at that moment.
+    if (const cfc::Config* cfg = g_engine.config(); cfg && cfg->pcie_saving)
+        g_pcie_wanted = true;
+    if (!g_pcie_restore_scheduled && g_pcie_wanted) {
+        g_pcie_restore_scheduled = true;
+        ::SetTimer(hwnd, 3, 30000, nullptr);
+        cfc::log("PCH/disk cooling scheduled 30 s after startup");
+    }
+    resize_for_mode(hwnd);
+    update_pause_button(hwnd);
+    ::InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+void toggle_pause(HWND hwnd) {
+    if (g_paused) {
+        start_engine(hwnd);
+    } else {
+        g_engine.stop();
+        g_paused = true;
+        g_error = false;
+        g_error_text.clear();
+        update_pause_button(hwnd);
+        ::InvalidateRect(hwnd, nullptr, FALSE);
+    }
+}
+
+void reload_config(HWND hwnd) {
+    g_engine.stop();
+    start_engine(hwnd);
+}
+
+// Southbridge / SSD cooling: switch the active power plan's PCIe link state
+// power management to maximum savings (and bounce the plan so it applies).
+void toggle_pcie_saving(HWND hwnd) {
+    const bool on = !cfc::power::pcie_saving_active();
+    std::string why;
+    if (!cfc::power::set_pcie_saving(on, &why)) {
+        const std::wstring message = L"无法修改电源计划：\r\n" + cfc::to_utf16(why);
+        ::MessageBoxW(hwnd, message.c_str(), kAppName, MB_ICONERROR | MB_OK);
+        return;
+    }
+    g_pcie_wanted = on;
+    g_pcie_restore_scheduled = true;
+    cfc::update_config_flag(cfc::to_utf8(g_config_path), "pcie_saving", on);
+    ::InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+// Writes one [general] key and restarts the engine so the new backend or
+// temperature source takes effect without restarting the whole program.
+void switch_setting(HWND hwnd, const char* key, const char* value) {
+    if (!cfc::update_config_keys(cfc::to_utf8(g_config_path), {{key, value}})) {
+        ::MessageBoxW(hwnd, L"无法写入 config.toml。", kAppName, MB_ICONERROR | MB_OK);
+        return;
+    }
+    reload_config(hwnd);
+}
+
+// Toggles both detail rows at once. The separate switches live in the curve
+// editor; this tray shortcut is for quickly silencing the readouts.
+void toggle_compact(HWND hwnd) {
+    auto curves = cfc::load_curves(cfc::to_utf8(g_curve_path));
+    if (!curves)
+        return;
+    const bool hide = curves->show_rpm || curves->show_power;
+    curves->show_rpm = !hide;
+    curves->show_power = !hide;
+    if (!cfc::save_curves(cfc::to_utf8(g_curve_path), *curves)) {
+        ::MessageBoxW(hwnd, L"无法写入 curve.toml。", kAppName, MB_ICONERROR | MB_OK);
+        return;
+    }
+    reload_config(hwnd);
+}
+
+void open_config_dir(HWND hwnd) {
+    const auto dir = std::filesystem::path(g_config_path).parent_path();
+    ::ShellExecuteW(hwnd, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+void toggle_autostart(HWND hwnd, bool on) {
+    if (!autostart_set(on)) {
+        ::MessageBoxW(hwnd, L"无法更新开机自启计划任务。\n请确认以管理员身份运行。", kAppName,
+                      MB_ICONERROR | MB_OK);
+        g_autostart = autostart_query();
+    } else {
+        g_autostart = on;
+    }
+    (void)hwnd;
+}
+
+void shutdown_app(HWND hwnd) {
+    g_engine.stop();
+    tray_remove(hwnd);
+    ::DestroyWindow(hwnd);
+}
+
+// ---- window procedure ----------------------------------------------------
+
+LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    // Explorer restarted: the old icon is gone, register a new one.
+    if (g_taskbar_created != 0 && msg == g_taskbar_created) {
+        g_tray_added = false;
+        g_tray_attempts = 0;
+        tray_add(hwnd);
+        return 0;
+    }
+
+    switch (msg) {
+    case WM_CREATE: {
+        g_font_title = make_font(19, FW_SEMIBOLD);
+        g_font_sub = make_font(12, FW_NORMAL);
+        g_font_card = make_font(13, FW_SEMIBOLD);
+        g_font_temp = make_font(38, FW_SEMIBOLD);
+    g_font_temp_small = make_font(26, FW_SEMIBOLD);
+        g_font_body = make_font(13, FW_NORMAL);
+        g_font_small = make_font(12, FW_NORMAL);
+
+        auto make_button = [&](int id, const wchar_t* text) {
+            HWND b = ::CreateWindowExW(0, L"BUTTON", text, WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0,
+                                       0, 0, hwnd, reinterpret_cast<HMENU>(id), g_inst, nullptr);
+            ::SendMessageW(b, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
+            return b;
+        };
+        make_button(ID_PAUSE, L"暂停调速");
+        make_button(ID_CURVE, L"风扇曲线");
+        make_button(ID_RELOAD, L"重新加载");
+        make_button(ID_OPEN, L"配置目录");
+        make_button(ID_EXIT, L"退出");
+
+        // The PCIe switch is drawn by paint(); this tooltip is its hover hint.
+        g_tooltip = ::CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
+                                      WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, CW_USEDEFAULT,
+                                      CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, hwnd, nullptr,
+                                      g_inst, nullptr);
+        if (g_tooltip) {
+            ::SendMessageW(g_tooltip, TTM_SETMAXTIPWIDTH, 0, s(420));
+            TOOLINFOW ti{};
+            ti.cbSize = sizeof(ti);
+            ti.uFlags = TTF_SUBCLASS;
+            ti.hwnd = hwnd;
+            ti.uId = 1;
+            ti.rect = g_pcie_rect;
+            ti.lpszText = const_cast<wchar_t*>(
+                L"PCH 硬盘降温：把当前电源计划的「PCI Express → 链接状态电源管理」设为"
+                L"「最大电源节省量」（AC 与电池都设），并自动切换一次电源计划使其立即生效；"
+                L"可降低 PCH（南桥）和硬盘温度。再次点击开关恢复原来的值。");
+            ::SendMessageW(g_tooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+        }
+
+        compute_layout(hwnd);
+
+        ::SendMessageW(hwnd, WM_SETICON, ICON_BIG,
+                       reinterpret_cast<LPARAM>(::LoadImageW(g_inst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                                             s(32), s(32), LR_DEFAULTCOLOR)));
+        ::SendMessageW(hwnd, WM_SETICON, ICON_SMALL,
+                       reinterpret_cast<LPARAM>(::LoadImageW(g_inst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                                             s(16), s(16), LR_DEFAULTCOLOR)));
+
+        tray_add(hwnd);
+        g_taskbar_created = ::RegisterWindowMessageW(L"TaskbarCreated");
+        g_main_window = hwnd;
+        g_kbd_hook = ::SetWindowsHookExW(WH_KEYBOARD_LL, low_level_keyboard, nullptr, 0);
+        if (!g_kbd_hook)
+            cfc::errorf("keyboard hook failed: {}", ::GetLastError());
+        update_pause_button(hwnd);
+
+        g_autostart = autostart_query();
+
+        ::SetTimer(hwnd, 1, 1000, nullptr);
+        ::PostMessageW(hwnd, WM_START_ENGINE, 0, 0);
+        return 0;
+    }
+
+    case WM_START_ENGINE:
+        start_engine(hwnd);
+        return 0;
+
+    case WM_SHOW_WINDOW:
+        show_window(hwnd);
+        return 0;
+
+    case WM_SCREENSHOT:
+        if (cfc::capture_screen_to_clipboard())
+            tray_balloon(hwnd, L"Clevo 风扇控制", L"整屏截图已复制到剪贴板，可直接粘贴。");
+        else
+            ::MessageBeep(MB_ICONWARNING);
+        return 0;
+
+    case WM_TIMER:
+        if (wp == 3) {
+            ::KillTimer(hwnd, 3);
+            if (g_pcie_wanted && !cfc::power::pcie_saving_active()) {
+                std::string pcie_why;
+                if (cfc::power::set_pcie_saving(true, &pcie_why))
+                    cfc::log("PCH/disk cooling applied 30 s after startup");
+                else
+                    cfc::errorf("PCH/disk cooling after startup delay failed: {}", pcie_why);
+            }
+            // One more check a minute after startup, in case another program
+            // rewrote the plan between logon and now.
+            ::SetTimer(hwnd, 4, 30000, nullptr);
+            return 0;
+        }
+        if (wp == 4) {
+            ::KillTimer(hwnd, 4);
+            if (g_pcie_wanted && !cfc::power::pcie_saving_active()) {
+                std::string pcie_why;
+                if (cfc::power::set_pcie_saving(true, &pcie_why))
+                    cfc::log("PCH/disk cooling re-applied 60 s after startup");
+                else
+                    cfc::errorf("PCH/disk cooling 60 s re-check failed: {}", pcie_why);
+            }
+            return 0;
+        }
+        if (wp == 2) {
+            if (!g_tray_added && g_tray_attempts < 5)
+                tray_add(hwnd);
+            else if (g_tray_attempts >= 5)
+                ::KillTimer(hwnd, 2);
+            return 0;
+        }
+        // Repainting a hidden window is wasted work; the tray tooltip does not
+        // need to be refreshed every second either.
+        {
+            static int ticks = 0;
+            if (::IsWindowVisible(hwnd))
+                ::InvalidateRect(hwnd, nullptr, FALSE);
+            // Sensor polling uses the intervals set in the curve editor.
+            const ULONGLONG now = ::GetTickCount64();
+            if (g_show_pch && now - g_pch_at >= static_cast<ULONGLONG>(g_pch_refresh_ms)) {
+                g_pch_at = now;
+                std::string why;
+                g_pch_ok = cfc::pch::read(&g_pch_c, &why, 500);
+            }
+            if (g_show_disk && now - g_disk_at >= static_cast<ULONGLONG>(g_disk_refresh_ms)) {
+                g_disk_at = now;
+                std::string why;
+                cfc::disk::read_all(&g_disks, &why, 500);
+            }
+            if (ticks % 2 == 0)
+                g_pcie_on = cfc::power::pcie_saving_active();
+            if (++ticks % 5 == 0)
+                tray_update(hwnd);
+        }
+        return 0;
+
+    case WM_ERASEBKGND:
+        return 1;
+
+    case WM_CTLCOLORBTN: {
+        const int id = ::GetDlgCtrlID(reinterpret_cast<HWND>(lp));
+        if (false) {
+            HDC dc = reinterpret_cast<HDC>(wp);
+            ::SetBkColor(dc, kBg);
+            ::SetTextColor(dc, kText);
+            static HBRUSH brush = ::CreateSolidBrush(kBg);
+            return reinterpret_cast<LRESULT>(brush);
+        }
+        break;
+    }
+
+    case WM_LBUTTONDOWN: {
+        const POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        if (::PtInRect(&g_auto_rect, pt)) {
+            toggle_autostart(hwnd, !g_autostart);
+            ::InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        if (::PtInRect(&g_pcie_rect, pt)) {
+            toggle_pcie_saving(hwnd);
+            return 0;
+        }
+        break;
+    }
+
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC dc = ::BeginPaint(hwnd, &ps);
+        RECT rc{};
+        ::GetClientRect(hwnd, &rc);
+        HDC mem = ::CreateCompatibleDC(dc);
+        HBITMAP bmp = ::CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+        HGDIOBJ old = ::SelectObject(mem, bmp);
+        paint(mem, rc);
+        ::BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+        ::SelectObject(mem, old);
+        ::DeleteObject(bmp);
+        ::DeleteDC(mem);
+        ::EndPaint(hwnd, &ps);
+        return 0;
+    }
+
+    case WM_COMMAND: {
+        switch (LOWORD(wp)) {
+        case ID_PAUSE:
+        case ID_TRAY_PAUSE:
+            toggle_pause(hwnd);
+            return 0;
+        case ID_RELOAD:
+        case ID_TRAY_RELOAD:
+            reload_config(hwnd);
+            return 0;
+        case ID_OPEN:
+            open_config_dir(hwnd);
+            return 0;
+        case ID_CURVE:
+            if (cfc::show_curve_editor(hwnd, g_inst, g_curve_path))
+                reload_config(hwnd);
+            return 0;
+        case ID_BACKEND_WMI:
+            switch_setting(hwnd, "ec_backend", "wmi");
+            return 0;
+        case ID_BACKEND_PAWNIO:
+            switch_setting(hwnd, "ec_backend", "pawnio");
+            return 0;
+        case ID_TEMP_WMI:
+            switch_setting(hwnd, "temp_source", "wmi");
+            return 0;
+        case ID_TEMP_PAWNIO:
+            switch_setting(hwnd, "temp_source", "pawnio");
+            return 0;
+        case ID_TRAY_PCIE:
+            toggle_pcie_saving(hwnd);
+            return 0;
+        case ID_EXIT:
+        case ID_TRAY_EXIT:
+            shutdown_app(hwnd);
+            return 0;
+        case ID_TRAY_SHOW:
+            show_window(hwnd);
+            return 0;
+        case ID_TRAY_AUTOSTART:
+            toggle_autostart(hwnd, !g_autostart);
+            return 0;
+        case ID_TRAY_COMPACT:
+            toggle_compact(hwnd);
+            return 0;
+        case ID_TRAY_SHOT:
+            ::PostMessageW(hwnd, WM_SCREENSHOT, 0, 0);
+            return 0;
+        default:
+            return 0;
+        }
+    }
+
+    case WM_TRAY:
+        if (LOWORD(lp) == WM_LBUTTONUP || LOWORD(lp) == WM_LBUTTONDBLCLK) {
+            show_window(hwnd);
+        } else if (LOWORD(lp) == WM_RBUTTONUP) {
+            HMENU menu = ::CreatePopupMenu();
+            ::AppendMenuW(menu, MF_STRING, ID_TRAY_SHOW, L"显示主界面");
+            ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            ::AppendMenuW(menu, MF_STRING | (g_paused ? MF_CHECKED : 0), ID_TRAY_PAUSE,
+                          g_paused ? L"开始调速" : L"暂停调速");
+            ::AppendMenuW(menu, MF_STRING | (g_autostart ? MF_CHECKED : 0), ID_TRAY_AUTOSTART,
+                          L"开机自启");
+            ::AppendMenuW(menu, MF_STRING | (!g_show_rpm && !g_show_power ? MF_CHECKED : 0),
+                          ID_TRAY_COMPACT, L"精简显示（隐藏转速/功耗）");
+            ::AppendMenuW(menu, MF_STRING, ID_TRAY_SHOT, L"截屏到剪贴板 (PrintScreen)");
+            ::AppendMenuW(menu, MF_STRING, ID_TRAY_RELOAD, L"重新加载配置");
+
+            // Backend / temperature source. The check marks follow what is
+            // actually running, so "auto" shows the path that won.
+            const std::wstring cur_backend = cfc::to_utf16(g_engine.backend());
+            const bool wmi_on = cur_backend == L"WMI";
+            const bool pawnio_on = cur_backend.rfind(L"PawnIO", 0) == 0;
+            const bool ec_temp = cfc::to_utf16(g_engine.temp_source()) == L"EC";
+            ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            ::AppendMenuW(menu, MF_STRING | (wmi_on ? MF_CHECKED : 0), ID_BACKEND_WMI,
+                          L"风扇后端：WMI（无驱动）");
+            ::AppendMenuW(menu, MF_STRING | (pawnio_on ? MF_CHECKED : 0), ID_BACKEND_PAWNIO,
+                          L"风扇后端：PawnIO");
+            ::AppendMenuW(menu, MF_STRING | (ec_temp ? MF_CHECKED : 0), ID_TEMP_WMI,
+                          L"温度来源：WMI（EC）");
+            ::AppendMenuW(menu, MF_STRING | (!ec_temp ? MF_CHECKED : 0), ID_TEMP_PAWNIO,
+                          L"温度来源：PawnIO（MSR）");
+            ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            ::AppendMenuW(menu,
+                          MF_STRING | (cfc::power::pcie_saving_active() ? MF_CHECKED : 0),
+                          ID_TRAY_PCIE, L"PCH 硬盘降温");
+            ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            ::AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, L"退出");
+
+            POINT pt{};
+            ::GetCursorPos(&pt);
+            ::SetForegroundWindow(hwnd);
+            const int cmd = ::TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD, pt.x, pt.y, 0,
+                                             hwnd, nullptr);
+            ::DestroyMenu(menu);
+            if (cmd)
+                ::SendMessageW(hwnd, WM_COMMAND, cmd, 0);
+        }
+        return 0;
+
+    case WM_CLOSE:
+        if (!g_tray_added) {
+            // No tray icon means no way back from a hidden window.
+            shutdown_app(hwnd);
+            return 0;
+        }
+        // Hide to the tray: the fans must keep being controlled.
+        ::ShowWindow(hwnd, SW_HIDE);
+        if (!g_balloon_shown) {
+            tray_balloon(hwnd, L"Clevo 风扇控制",
+                         L"程序仍在托盘运行并继续调速，右键图标可退出。");
+            g_balloon_shown = true;
+        }
+        return 0;
+
+    case WM_ENDSESSION:
+        if (wp) // system is really shutting down: hand the fans back
+            g_engine.stop();
+        return 0;
+
+    case WM_DESTROY:
+        ::KillTimer(hwnd, 1);
+        if (g_kbd_hook) {
+            ::UnhookWindowsHookEx(g_kbd_hook);
+            g_kbd_hook = nullptr;
+        }
+        g_main_window = nullptr;
+        ::PostQuitMessage(0);
+        return 0;
+    }
+    return ::DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+std::wstring machine_name() {
+    std::wstring vendor = read_bios_string(L"SystemManufacturer");
+    std::wstring product = read_bios_string(L"SystemProductName");
+    if (vendor.empty())
+        return product;
+    if (product.empty())
+        return vendor;
+    return vendor + L" " + product;
+}
+
+bool has_arg(const wchar_t* arg) {
+    int argc = 0;
+    LPWSTR* argv = ::CommandLineToArgvW(::GetCommandLineW(), &argc);
+    bool found = false;
+    for (int i = 1; argv && i < argc; ++i) {
+        if (_wcsicmp(argv[i], arg) == 0)
+            found = true;
+    }
+    if (argv)
+        ::LocalFree(argv);
+    return found;
+}
+
+// /probe: read every sensor once and report, without touching fan duty. This is
+// the safe first run on a machine whose EC differs from the one the project was
+// verified on: it proves the driver loads, the EC answers and the MSRs read, and
+// it deliberately writes nothing.
+int run_probe() {
+    cfc::init_log(cfc::to_utf8(cfc::data_dir() / L"cfc.log"));
+    cfc::logf("probe: {} mode", cfc::simulation_mode() ? "simulation" : "hardware");
+
+    if (!cfc::simulation_mode() && !cfc::is_admin()) {
+        // No extra dialog here either: relaunch elevated and let UAC ask.
+        cfc::relaunch_elevated();
+        return 0;
+    }
+
+    std::wstring report;
+    auto line = [&](const std::wstring& text) {
+        report += text;
+        report += L"\r\n";
+        cfc::logf("probe: {}", cfc::to_utf8(text));
+    };
+
+    std::string backend = "auto", temp_backend = "auto", cpu_source = "auto";
+    if (auto c = cfc::load_config((cfc::exe_dir() / L"config.toml").string())) {
+        backend = c->ec_backend;
+        temp_backend = c->temp_source;
+        cpu_source = c->cpu_temp_source;
+    }
+
+    auto ec = cfc::simulation_mode() ? cfc::make_sim_ec() : cfc::make_real_ec(backend);
+    std::string err;
+    if (!ec->init(&err)) {
+        line(L"[失败] 驱动/EC：" + cfc::to_utf16(err));
+        ::MessageBoxW(nullptr, report.c_str(), kAppName, MB_ICONERROR | MB_OK);
+        return 1;
+    }
+    line(L"[通过] 驱动/EC：" + cfc::to_utf16(ec->backend()));
+
+    auto sensors = cfc::simulation_mode() ? cfc::make_sim_sensors()
+                                          : cfc::make_real_sensors(cpu_source, temp_backend);
+    if (!sensors->open(&err)) {
+        line(L"[失败] 传感器：" + cfc::to_utf16(err));
+        ::MessageBoxW(nullptr, report.c_str(), kAppName, MB_ICONERROR | MB_OK);
+        return 1;
+    }
+    line(L"[通过] 传感器已打开");
+
+    // Raw MSR state: lets the user compare against HWiNFO/Core Temp without
+    // guessing which sensor this program picked.
+    const std::string temp_debug = sensors->cpu_temp_debug();
+    if (!temp_debug.empty())
+        line(L"温度诊断：" + cfc::to_utf16(temp_debug));
+
+    // PCH (southbridge) is display-only: this never touches fan duty.
+    if (!cfc::simulation_mode()) {
+        int pch_c = 0;
+        std::string pch_why;
+        if (cfc::pch::read(&pch_c, &pch_why))
+            line(L"[通过] PCH 温度：" + std::to_wstring(pch_c) + L" °C");
+        else
+            line(L"[信息] PCH 温度不可用：" + cfc::to_utf16(pch_why));
+
+        std::vector<cfc::disk::DiskTemp> disks;
+        std::string disk_why;
+        if (cfc::disk::read_all(&disks, &disk_why, 500)) {
+            for (const auto& d : disks)
+                line(L"[通过] 硬盘" + std::to_wstring(d.index) + L" 温度：" +
+                     std::to_wstring(d.celsius) + L" °C " + d.model);
+        } else {
+            line(L"[信息] 硬盘温度不可用：" + cfc::to_utf16(disk_why));
+        }
+    }
+
+    // Two energy samples one second apart give a real package power figure.
+    auto e1 = sensors->cpu_energy_uj();
+    ::Sleep(1000);
+    auto e2 = sensors->cpu_energy_uj();
+    const int temp = sensors->cpu_temp_c().value_or(-1);
+    line(L"CPU 温度：" + (temp >= 0 ? wfmt(L"%d °C", temp) : std::wstring(L"不可用")));
+    if (e1 && e2 && *e2 > *e1)
+        line(wfmt(L"CPU 功耗：%.1f W", static_cast<double>(*e2 - *e1) / 1e6));
+    else
+        line(L"CPU 功耗：不可用");
+
+    cfc::GpuMeter meter{};
+    if (sensors->gpu_present() && sensors->gpu_meter(&meter) == cfc::QueryStatus::Ok)
+        line(wfmt(L"GPU：%d °C / %.1f W / %d%%", meter.temp_c, meter.power_w, meter.util_pct));
+    else
+        line(L"GPU：未检测到（风扇 2 将使用 [gpu_cpu_only] 曲线）");
+
+    line(wfmt(L"风扇转速：1 = %d RPM，2 = %d RPM", ec->rpm(1), ec->rpm(2)));
+    line(L"自检不写入风扇，程序即将退出。");
+
+    ::MessageBoxW(nullptr, report.c_str(), kAppName, MB_ICONINFORMATION | MB_OK);
+    return 0;
+}
+
+} // namespace
+
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
+    g_inst = inst;
+
+    INITCOMMONCONTROLSEX icc{};
+    icc.dwSize = sizeof(icc);
+    icc.dwICC = ICC_STANDARD_CLASSES;
+    ::InitCommonControlsEx(&icc);
+
+    const bool sim = has_arg(L"/sim");
+    cfc::set_simulation_mode(sim);
+    const bool autostart = has_arg(L"/autostart");
+
+    ::SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+    if (has_arg(L"/probe"))
+        return run_probe();
+
+    // Requesting elevation directly removes the extra "是否以管理员身份重新启动"
+    // dialog this program used to show: double-clicking gives the regular UAC
+    // prompt, and cancelling it simply exits.
+    if (!sim && !cfc::is_admin()) {
+        cfc::relaunch_elevated();
+        return 0;
+    }
+
+    HANDLE mutex = ::CreateMutexW(nullptr, FALSE, kMutexName);
+    if (mutex && ::GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (HWND existing = ::FindWindowW(kClassName, nullptr))
+            ::PostMessageW(existing, WM_SHOW_WINDOW, 0, 0);
+        return 0;
+    }
+
+    g_exe_path = (cfc::exe_dir() / L"cfc.exe").wstring();
+
+    // config.toml lives next to the exe. When that folder is read-only (the
+    // program was dropped into Program Files) but has no config yet, fall back to
+    // %LOCALAPPDATA%\ClevoFanControl so the app can still create its default.
+    g_config_path = (cfc::exe_dir() / L"config.toml").wstring();
+    std::error_code config_ec;
+    if (!std::filesystem::exists(g_config_path, config_ec) && !cfc::dir_writable(cfc::exe_dir()))
+        g_config_path = (cfc::data_dir() / L"config.toml").wstring();
+    g_curve_path = (std::filesystem::path(g_config_path).parent_path() / L"curve.toml").wstring();
+
+    cfc::init_log(cfc::to_utf8(cfc::data_dir() / L"cfc.log"));
+    cfc::logf("ClevoFanControl Windows starting ({} mode)", sim ? "simulation" : "hardware");
+
+    g_machine = machine_name();
+
+    {
+        HDC screen = ::GetDC(nullptr);
+        g_scale = ::GetDeviceCaps(screen, LOGPIXELSX) / 96.0f;
+        ::ReleaseDC(nullptr, screen);
+    }
+
+    g_icon = static_cast<HICON>(
+        ::LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, s(32), s(32), LR_DEFAULTCOLOR));
+    if (!g_icon)
+        g_icon = ::LoadIconW(nullptr, IDI_APPLICATION);
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = wnd_proc;
+    wc.hInstance = inst;
+    wc.hIcon = g_icon;
+    wc.hIconSm = g_icon;
+    wc.hCursor = ::LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpszClassName = kClassName;
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    ::RegisterClassExW(&wc);
+
+    // Fixed-size window: the cards are laid out for a known client area.
+    RECT rc{0, 0, s(600), s(430)};
+    ::AdjustWindowRectEx(&rc, WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX & ~WS_THICKFRAME, FALSE, 0);
+    HWND hwnd = ::CreateWindowExW(0, kClassName, kAppName,
+                                  (WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX & ~WS_THICKFRAME),
+                                  CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left,
+                                  rc.bottom - rc.top, nullptr, nullptr, inst, nullptr);
+    if (!hwnd) {
+        ::MessageBoxW(nullptr, L"无法创建主窗口。", kAppName, MB_ICONERROR | MB_OK);
+        return 1;
+    }
+
+    if (!autostart)
+        ::ShowWindow(hwnd, SW_SHOW);
+    ::UpdateWindow(hwnd);
+
+    MSG msg{};
+    while (::GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        ::TranslateMessage(&msg);
+        ::DispatchMessageW(&msg);
+    }
+
+    g_engine.stop();
+    if (mutex)
+        ::CloseHandle(mutex);
+    return 0;
+}
+

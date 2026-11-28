@@ -1,0 +1,42 @@
+#include <windows.h>
+
+#define IDI_APPICON 1
+
+IDI_APPICON ICON "ClevoFanControl.ico"
+
+// Application manifest: asInvoker (the app re-launches itself elevated only when
+// it needs the EC driver), common controls v6, per-monitor DPI.
+1 RT_MANIFEST "app.manifest"
+
+// ClevoFanControl Windows port v1.0
+// Upstream project: https://github.com/elight2/ClevoFanControl (author: elight2)
+// This port is distributed under GPL-3.0, same as upstream.
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 2,7,0,0
+ PRODUCTVERSION 2,7,0,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName", "浮生如梦三千"
+            VALUE "FileDescription", "Clevo Fan Control for Windows v2.7"
+            VALUE "FileVersion", "2.7.0.0"
+            VALUE "InternalName", "cfc"
+            VALUE "LegalCopyright", "GPL-3.0 (upstream: elight2)"
+            VALUE "OriginalFilename", "cfc.exe"
+            VALUE "ProductName", "ClevoFanControl Windows"
+            VALUE "ProductVersion", "2.7"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x804, 1200
+    END
+END

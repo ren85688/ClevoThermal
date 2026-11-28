@@ -1,0 +1,921 @@
+// Fan curve editor: draggable temperature -> speed graph, an editable table for
+// fixed temperature rows, and the curve-mode tuning settings.
+//
+// The window is modal (the main window is disabled while it is open) because it
+// edits a file the running engine has already loaded; saving reloads the engine
+// after the dialog closes.
+
+#include "curve_ui.hpp"
+
+#include "curve.hpp"
+#include "log.hpp"
+#include "platform.hpp"
+
+#include <windows.h>
+#include <commctrl.h>
+#include <uxtheme.h>
+#include <windowsx.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cwchar>
+#include <string>
+
+namespace cfc {
+namespace {
+
+constexpr wchar_t kClass[] = L"CfcCurveWnd";
+constexpr wchar_t kTitle[] = L"风扇曲线";
+
+constexpr int ID_ENABLE = 4001;
+constexpr int ID_SAFETY = 4002;
+constexpr int ID_SAVE = 4003;
+constexpr int ID_DEFAULT = 4004;
+constexpr int ID_CANCEL = 4005;
+constexpr int ID_INTERVAL = 4006;
+constexpr int ID_TRANSITION = 4007;
+constexpr int ID_RPM = 4008;
+constexpr int ID_POWER = 4009;
+constexpr int ID_UP = 4010;
+constexpr int ID_DOWN = 4011;
+constexpr int ID_RATE = 4012;
+constexpr int ID_CHK_PCH = 4013;
+constexpr int ID_CHK_DISK = 4014;
+constexpr int ID_EDIT_PCH = 4015;
+constexpr int ID_EDIT_DISK = 4016;
+constexpr int ID_TABLE_BASE = 6000; // + row*2 + column (0 = CPU, 1 = GPU)
+
+constexpr int kTempMin = 30;
+constexpr int kTempMax = 100;
+constexpr int kTableRows = 10;
+
+// Same rows as the reference tool: 90 C down to 45 C in 5 degree steps.
+constexpr int kTableTemps[kTableRows] = {90, 85, 80, 75, 70, 65, 60, 55, 50, 45};
+
+constexpr COLORREF kBg = RGB(246, 247, 249);
+constexpr COLORREF kCard = RGB(255, 255, 255);
+constexpr COLORREF kBorder = RGB(223, 227, 232);
+constexpr COLORREF kText = RGB(31, 35, 40);
+constexpr COLORREF kMuted = RGB(106, 115, 125);
+constexpr COLORREF kAccent = RGB(15, 108, 189);
+constexpr COLORREF kGrid = RGB(233, 236, 240);
+constexpr COLORREF kSafety = RGB(198, 40, 40);
+
+struct Editor {
+    HWND hwnd = nullptr;
+    HWND owner = nullptr;
+    std::wstring path;
+    Curves curves;
+    int tab = 0; // 0 = CPU, 1 = GPU
+    int drag = -1;
+    int hover = -1;
+    POINT mouse{};
+    bool saved = false;
+    bool updating_table = false;
+
+    HWND edit_safety = nullptr;
+    HWND edit_interval = nullptr;
+    HWND edit_transition = nullptr;
+    HWND edit_up = nullptr;
+    HWND edit_down = nullptr;
+    HWND chk_enable = nullptr;
+    HWND chk_rpm = nullptr;
+    HWND chk_power = nullptr;
+    HWND chk_rate = nullptr;
+    HWND chk_pch = nullptr;
+    HWND chk_disk = nullptr;
+    HWND edit_pch = nullptr;
+    HWND edit_disk = nullptr;
+    HWND table_cpu[kTableRows]{};
+    HWND table_gpu[kTableRows]{};
+
+    HFONT font_title = nullptr;
+    HFONT font_body = nullptr;
+    HFONT font_small = nullptr;
+
+    RECT graph{};
+};
+
+float g_scale = 1.0f;
+bool g_class_registered = false;
+
+int s(int v) { return static_cast<int>(std::lround(v * g_scale)); }
+
+HFONT make_font(int px, int weight) {
+    return CreateFontW(-s(px), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                       DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+}
+
+void fill_round(HDC dc, RECT r, int radius, COLORREF fill, COLORREF border) {
+    HBRUSH brush = CreateSolidBrush(fill);
+    HPEN pen = CreatePen(PS_SOLID, 1, border);
+    HGDIOBJ ob = SelectObject(dc, brush);
+    HGDIOBJ op = SelectObject(dc, pen);
+    RoundRect(dc, r.left, r.top, r.right, r.bottom, radius, radius);
+    SelectObject(dc, ob);
+    SelectObject(dc, op);
+    DeleteObject(brush);
+    DeleteObject(pen);
+}
+
+void text(HDC dc, const std::wstring& str, RECT r, HFONT font, COLORREF color, UINT flags) {
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, color);
+    HGDIOBJ old = SelectObject(dc, font);
+    DrawTextW(dc, str.c_str(), static_cast<int>(str.size()), &r, flags);
+    SelectObject(dc, old);
+}
+
+RECT tab_rect(int tab) {
+    const int y = s(80);
+    if (tab == 0)
+        return {s(24), y, s(104), y + s(32)};
+    return {s(112), y, s(192), y + s(32)};
+}
+
+RECT graph_rect() { return {s(72), s(132), s(716), s(466)}; }
+
+// Points may sit exactly on the graph border (100 C / 100%), so hit-testing uses
+// a slightly inflated rectangle. Without this a corner point could not be picked
+// up again after being dragged there, because PtInRect rejects the edge itself.
+RECT graph_hit_rect(const RECT& g) {
+    return {g.left - s(12), g.top - s(12), g.right + s(12), g.bottom + s(12)};
+}
+
+int temp_to_x(const RECT& g, int temp) {
+    const double t = (std::clamp(temp, kTempMin, kTempMax) - kTempMin) /
+                     static_cast<double>(kTempMax - kTempMin);
+    return g.left + static_cast<int>(t * (g.right - g.left));
+}
+
+int speed_to_y(const RECT& g, int speed) {
+    const double v = std::clamp(speed, 0, 100) / 100.0;
+    return g.bottom - static_cast<int>(v * (g.bottom - g.top));
+}
+
+int x_to_temp(const RECT& g, int x) {
+    const double t = (x - g.left) / static_cast<double>(g.right - g.left);
+    return kTempMin + static_cast<int>(std::lround(t * (kTempMax - kTempMin)));
+}
+
+int y_to_speed(const RECT& g, int y) {
+    const double v = (g.bottom - y) / static_cast<double>(g.bottom - g.top);
+    return static_cast<int>(std::lround(v * 100));
+}
+
+FanCurve& current_curve(Editor& ed) { return ed.tab == 0 ? ed.curves.cpu : ed.curves.gpu; }
+
+int point_at(Editor& ed, int x, int y) {
+    const RECT& g = ed.graph;
+    const auto& pts = current_curve(ed).points;
+    for (std::size_t i = 0; i < pts.size(); i++) {
+        const int px = temp_to_x(g, pts[i].first);
+        const int py = speed_to_y(g, pts[i].second);
+        const int dx = px - x;
+        const int dy = py - y;
+        if (dx * dx + dy * dy <= s(11) * s(11))
+            return static_cast<int>(i);
+    }
+    return -1;
+}
+
+bool in_graph_hit(const Editor& ed, int x, int y) {
+    RECT r = graph_hit_rect(ed.graph);
+    return ::PtInRect(&r, {x, y}) != 0;
+}
+
+void set_edit_int(HWND edit, int value) {
+    wchar_t buf[16];
+    swprintf(buf, 16, L"%d", value);
+    ::SetWindowTextW(edit, buf);
+}
+
+int get_edit_int(HWND edit) {
+    wchar_t buf[16]{};
+    ::GetWindowTextW(edit, buf, 16);
+    return _wtoi(buf);
+}
+
+void update_safety_edit(Editor& ed) {
+    set_edit_int(ed.edit_safety, current_curve(ed).safety_temp);
+}
+
+// Sets (or creates) one point of a curve at the given temperature.
+void set_point(FanCurve& curve, int temp, int speed) {
+    speed = std::clamp(speed, 0, 100);
+    for (auto& p : curve.points) {
+        if (p.first == temp) {
+            p.second = speed;
+            return;
+        }
+    }
+    curve.points.emplace_back(temp, speed);
+    std::sort(curve.points.begin(), curve.points.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+}
+
+void refresh_table(Editor& ed) {
+    // The programmatic text update would otherwise fire EN_CHANGE for every cell
+    // and re-apply values while the table is being rebuilt.
+    ed.updating_table = true;
+    for (int row = 0; row < kTableRows; row++) {
+        const int temp = kTableTemps[row];
+        set_edit_int(ed.table_cpu[row], ed.curves.cpu.speed_at(temp));
+        set_edit_int(ed.table_gpu[row], ed.curves.gpu.speed_at(temp));
+    }
+    ed.updating_table = false;
+}
+
+void apply_cell(Editor& ed, int row, bool gpu) {
+    if (row < 0 || row >= kTableRows)
+        return;
+    // Resolve the control by ID instead of trusting the cached handle: the value
+    // that matters is what the visible edit box holds right now.
+    HWND edit = ::GetDlgItem(ed.hwnd, ID_TABLE_BASE + row * 2 + (gpu ? 1 : 0));
+    if (!edit)
+        return;
+    const int value = std::clamp(get_edit_int(edit), 0, 100);
+    FanCurve& curve = gpu ? ed.curves.gpu : ed.curves.cpu;
+    set_point(curve, kTableTemps[row], value);
+    ::InvalidateRect(ed.hwnd, nullptr, FALSE);
+}
+
+void apply_all_cells(Editor& ed) {
+    for (int row = 0; row < kTableRows; row++) {
+        apply_cell(ed, row, false);
+        apply_cell(ed, row, true);
+    }
+}
+
+// Hover and drag preview. Drawn last so the table panel cannot cover it, and
+// clamped to the graph rectangle so it never runs under the table on the right.
+void draw_preview(HDC dc, Editor& ed) {
+    const int preview = ed.drag >= 0 ? ed.drag : ed.hover;
+    if (preview < 0)
+        return;
+    const FanCurve& curve = current_curve(ed);
+    if (preview >= static_cast<int>(curve.points.size()))
+        return;
+
+    const auto& p = curve.points[preview];
+    const std::wstring label = std::to_wstring(p.first) + L"°C → " +
+                               std::to_wstring(p.second) + L"%";
+    const int ax = ed.drag >= 0 ? ed.mouse.x : temp_to_x(ed.graph, p.first);
+    const int ay = ed.drag >= 0 ? ed.mouse.y : speed_to_y(ed.graph, p.second);
+
+    const RECT& g = ed.graph;
+    const int w = s(92);
+    const int h = s(20);
+    int x = ax + s(10);
+    int y = ay - h - s(8);
+    if (x + w > g.right - s(4))
+        x = ax - s(10) - w;
+    if (x < g.left + s(4))
+        x = g.left + s(4);
+    if (y < g.top + s(4))
+        y = ay + s(12);
+    if (y + h > g.bottom - s(4))
+        y = g.bottom - s(4) - h;
+
+    RECT box{x, y, x + w, y + h};
+    fill_round(dc, box, s(4), RGB(31, 35, 40), RGB(31, 35, 40));
+    text(dc, label, box, ed.font_small, RGB(255, 255, 255),
+         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+}
+
+void draw_graph(HDC dc, Editor& ed) {
+    const RECT g = ed.graph;
+    fill_round(dc, g, s(8), kCard, kBorder);
+
+    HPEN grid = CreatePen(PS_SOLID, 1, kGrid);
+    HGDIOBJ old_pen = SelectObject(dc, grid);
+
+    for (int t = kTempMin; t <= kTempMax; t += 10) {
+        const int x = temp_to_x(g, t);
+        ::MoveToEx(dc, x, g.top, nullptr);
+        ::LineTo(dc, x, g.bottom);
+        RECT label{x - s(18), g.bottom + s(4), x + s(18), g.bottom + s(22)};
+        text(dc, std::to_wstring(t), label, ed.font_small, kMuted,
+             DT_CENTER | DT_SINGLELINE | DT_TOP | DT_NOPREFIX);
+    }
+    for (int v = 0; v <= 100; v += 20) {
+        const int y = speed_to_y(g, v);
+        ::MoveToEx(dc, g.left, y, nullptr);
+        ::LineTo(dc, g.right, y);
+        RECT label{g.left - s(44), y - s(9), g.left - s(8), y + s(9)};
+        text(dc, std::to_wstring(v) + L"%", label, ed.font_small, kMuted,
+             DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    }
+    SelectObject(dc, old_pen);
+    DeleteObject(grid);
+
+    const FanCurve& curve = current_curve(ed);
+    if (curve.safety_temp >= kTempMin && curve.safety_temp <= kTempMax) {
+        HPEN dash = CreatePen(PS_DOT, 1, kSafety);
+        old_pen = SelectObject(dc, dash);
+        const int x = temp_to_x(g, curve.safety_temp);
+        ::MoveToEx(dc, x, g.top, nullptr);
+        ::LineTo(dc, x, g.bottom);
+        SelectObject(dc, old_pen);
+        DeleteObject(dash);
+
+        // The safety caption lives on the temperature axis, so it cannot collide
+        // with the point readout that used to sit in the top-right corner.
+        RECT label{x - s(48), g.bottom + s(24), x + s(48), g.bottom + s(44)};
+        text(dc, L"安全 " + std::to_wstring(curve.safety_temp) + L"°C", label, ed.font_small,
+             kSafety, DT_CENTER | DT_SINGLELINE | DT_TOP | DT_NOPREFIX);
+    }
+
+    if (curve.points.size() >= 2) {
+        // Draw the same monotone cubic the control loop uses, sampled every two
+        // pixels, so the graph is a smooth curve and not a polyline.
+        HPEN pen = CreatePen(PS_SOLID, s(2), kAccent);
+        old_pen = SelectObject(dc, pen);
+        bool first = true;
+        for (int x = g.left; x <= g.right; x += s(2)) {
+            const double temp =
+                kTempMin + (static_cast<double>(x - g.left) / (g.right - g.left)) *
+                               (kTempMax - kTempMin);
+            const int y = speed_to_y(g, static_cast<int>(std::lround(curve.speed_at_f(temp))));
+            if (first) {
+                ::MoveToEx(dc, x, y, nullptr);
+                first = false;
+            } else {
+                ::LineTo(dc, x, y);
+            }
+        }
+        SelectObject(dc, old_pen);
+        DeleteObject(pen);
+    }
+
+    for (std::size_t i = 0; i < curve.points.size(); i++) {
+        const int px = temp_to_x(g, curve.points[i].first);
+        const int py = speed_to_y(g, curve.points[i].second);
+        const bool active = ed.drag == static_cast<int>(i) || ed.hover == static_cast<int>(i);
+        const int r = active ? s(8) : s(6);
+        HBRUSH brush = CreateSolidBrush(active ? kAccent : RGB(255, 255, 255));
+        HPEN pen = CreatePen(PS_SOLID, s(2), kAccent);
+        HGDIOBJ ob = SelectObject(dc, brush);
+        HGDIOBJ op = SelectObject(dc, pen);
+        Ellipse(dc, px - r, py - r, px + r, py + r);
+        SelectObject(dc, ob);
+        SelectObject(dc, op);
+        DeleteObject(brush);
+        DeleteObject(pen);
+    }
+}
+
+void draw_table(HDC dc, Editor& ed) {
+    const RECT panel{s(736), s(80), s(956), s(500)};
+    fill_round(dc, panel, s(8), kCard, kBorder);
+
+    RECT title{s(744), s(86), s(948), s(108)};
+    text(dc, L"自定义转速（%）", title, ed.font_body, kText,
+         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+
+    RECT h1{s(744), s(112), s(796), s(134)};
+    RECT h2{s(800), s(112), s(856), s(134)};
+    RECT h3{s(864), s(112), s(920), s(134)};
+    text(dc, L"温度", h1, ed.font_small, kMuted,
+         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    text(dc, L"CPU", h2, ed.font_small, kMuted,
+         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    text(dc, L"GPU", h3, ed.font_small, kMuted,
+         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+
+    HPEN sep = CreatePen(PS_SOLID, 1, kGrid);
+    HGDIOBJ old = SelectObject(dc, sep);
+    for (int row = 0; row < kTableRows; row++) {
+        const int y = s(140 + row * 30);
+        RECT label{s(744), y, s(796), y + s(24)};
+        text(dc, std::to_wstring(kTableTemps[row]) + L"°C", label, ed.font_small, kText,
+             DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        ::MoveToEx(dc, s(740), y + s(27), nullptr);
+        ::LineTo(dc, s(952), y + s(27));
+    }
+    SelectObject(dc, old);
+    DeleteObject(sep);
+}
+
+void paint(HDC dc, Editor& ed, const RECT& rc) {
+    HBRUSH bg = CreateSolidBrush(kBg);
+    ::FillRect(dc, &rc, bg);
+    ::DeleteObject(bg);
+
+    RECT title{s(24), s(12), s(700), s(46)};
+    text(dc, kTitle, title, ed.font_title, kText, DT_LEFT | DT_SINGLELINE | DT_TOP | DT_NOPREFIX);
+
+    RECT hint{s(24), s(50), s(700), s(72)};
+    text(dc, L"拖动圆点调整；空白处双击添加；右键删除；悬停可预览。", hint, ed.font_small, kMuted,
+         DT_LEFT | DT_SINGLELINE | DT_TOP | DT_NOPREFIX);
+
+    // Row 1: safety temperature, sampling interval.
+    RECT safety_label{s(24), s(498), s(124), s(522)};
+    text(dc, L"安全温度", safety_label, ed.font_small, kText,
+         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    RECT safety_unit{s(192), s(498), s(212), s(522)};
+    text(dc, L"°C", safety_unit, ed.font_small, kMuted,
+         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+
+    RECT interval_label{s(250), s(498), s(330), s(522)};
+    text(dc, L"更新间隔", interval_label, ed.font_small, kText,
+         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    RECT interval_unit{s(386), s(498), s(404), s(522)};
+    text(dc, L"秒", interval_unit, ed.font_small, kMuted,
+         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+
+    // Row 2: hysteresis and the two slew rates.
+    RECT trans_label{s(24), s(532), s(124), s(556)};
+    text(dc, L"过渡温度", trans_label, ed.font_small, kText,
+         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    RECT trans_unit{s(192), s(532), s(212), s(556)};
+    text(dc, L"°C", trans_unit, ed.font_small, kMuted,
+         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+
+    RECT up_label{s(250), s(532), s(294), s(556)};
+    text(dc, L"升速", up_label, ed.font_small, kText,
+         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    RECT up_unit{s(350), s(532), s(392), s(556)};
+    text(dc, L"%/秒", up_unit, ed.font_small, kMuted,
+         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+
+    RECT down_label{s(420), s(532), s(464), s(556)};
+    text(dc, L"降速", down_label, ed.font_small, kText,
+         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    RECT down_unit{s(520), s(532), s(562), s(556)};
+    text(dc, L"%/秒", down_unit, ed.font_small, kMuted,
+         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+
+    for (int tab = 0; tab < 2; tab++) {
+        const RECT r = tab_rect(tab);
+        const bool active = ed.tab == tab;
+        fill_round(dc, r, s(6), active ? kAccent : kCard, active ? kAccent : kBorder);
+        text(dc, tab == 0 ? L"CPU 风扇" : L"GPU 风扇", r, ed.font_body,
+             active ? RGB(255, 255, 255) : kText,
+             DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    }
+
+    draw_graph(dc, ed);
+    draw_table(dc, ed);
+    draw_preview(dc, ed);
+}
+
+void begin_drag(Editor& ed, int x, int y) {
+    const int idx = point_at(ed, x, y);
+    if (idx < 0)
+        return;
+    ed.drag = idx;
+    ed.mouse = {x, y};
+    ::SetCapture(ed.hwnd);
+    ::InvalidateRect(ed.hwnd, nullptr, FALSE);
+}
+
+void move_drag(Editor& ed, int x, int y) {
+    ed.mouse = {x, y};
+    if (ed.drag < 0)
+        return;
+    auto& pts = current_curve(ed).points;
+    if (ed.drag >= static_cast<int>(pts.size()))
+        return;
+    auto& p = pts[ed.drag];
+
+    int temp = std::clamp(x_to_temp(ed.graph, x), kTempMin, kTempMax);
+    const int lo = ed.drag > 0 ? pts[ed.drag - 1].first + 1 : kTempMin;
+    const int hi =
+        ed.drag + 1 < static_cast<int>(pts.size()) ? pts[ed.drag + 1].first - 1 : kTempMax;
+    temp = std::clamp(temp, lo, hi);
+    p.first = temp;
+    p.second = std::clamp(y_to_speed(ed.graph, y), 0, 100);
+    ::InvalidateRect(ed.hwnd, nullptr, FALSE);
+}
+
+void end_drag(Editor& ed) {
+    if (ed.drag < 0)
+        return;
+    ed.drag = -1;
+    ::ReleaseCapture();
+    refresh_table(ed);
+    ::InvalidateRect(ed.hwnd, nullptr, FALSE);
+}
+
+void add_point(Editor& ed, int x, int y) {
+    const int temp = std::clamp(x_to_temp(ed.graph, x), kTempMin, kTempMax);
+    const int speed = std::clamp(y_to_speed(ed.graph, y), 0, 100);
+    auto& pts = current_curve(ed).points;
+    for (const auto& p : pts) {
+        if (p.first == temp)
+            return; // one point per temperature keeps the table strictly ascending
+    }
+    pts.emplace_back(temp, speed);
+    std::sort(pts.begin(), pts.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    refresh_table(ed);
+    ::InvalidateRect(ed.hwnd, nullptr, FALSE);
+}
+
+void remove_point(Editor& ed, int x, int y) {
+    const int idx = point_at(ed, x, y);
+    auto& pts = current_curve(ed).points;
+    if (idx < 0 || pts.size() <= 2)
+        return;
+    pts.erase(pts.begin() + idx);
+    ed.hover = -1;
+    refresh_table(ed);
+    ::InvalidateRect(ed.hwnd, nullptr, FALSE);
+}
+
+bool save(Editor& ed) {
+    apply_all_cells(ed);
+
+    const int safety = get_edit_int(ed.edit_safety);
+    if (safety < kTempMin || safety > 120) {
+        ::MessageBoxW(ed.hwnd, L"安全温度需要在 30-120 °C 之间。", kTitle, MB_ICONWARNING | MB_OK);
+        return false;
+    }
+    current_curve(ed).safety_temp = safety;
+
+    const int interval = get_edit_int(ed.edit_interval);
+    if (interval < 1 || interval > 10) {
+        ::MessageBoxW(ed.hwnd, L"更新间隔需要在 1-10 秒之间。", kTitle, MB_ICONWARNING | MB_OK);
+        return false;
+    }
+    ed.curves.interval_sec = interval;
+
+    const int transition = get_edit_int(ed.edit_transition);
+    if (transition < 0 || transition > 20) {
+        ::MessageBoxW(ed.hwnd, L"过渡温度需要在 0-20 °C 之间。", kTitle, MB_ICONWARNING | MB_OK);
+        return false;
+    }
+    ed.curves.transition_c = transition;
+    const int up = get_edit_int(ed.edit_up);
+    const int down = get_edit_int(ed.edit_down);
+    if (up < 1 || up > 100 || down < 1 || down > 100) {
+        ::MessageBoxW(ed.hwnd, L"升速/降速需要在 1-100 %/秒 之间。", kTitle,
+                      MB_ICONWARNING | MB_OK);
+        return false;
+    }
+    ed.curves.up_rate = up;
+    ed.curves.down_rate = down;
+    ed.curves.rate_limit = ::SendMessageW(ed.chk_rate, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    ed.curves.enabled = ::SendMessageW(ed.chk_enable, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    ed.curves.show_rpm = ::SendMessageW(ed.chk_rpm, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    ed.curves.show_power = ::SendMessageW(ed.chk_power, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    ed.curves.show_pch = ::SendMessageW(ed.chk_pch, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    ed.curves.show_disk = ::SendMessageW(ed.chk_disk, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    const int pch_s = get_edit_int(ed.edit_pch);
+    const int disk_s = get_edit_int(ed.edit_disk);
+    if (pch_s < 1 || pch_s > 60 || disk_s < 1 || disk_s > 60) {
+        ::MessageBoxW(ed.hwnd, L"PCH / 硬盘刷新间隔需要在 1-60 秒之间。", kTitle,
+                      MB_ICONWARNING | MB_OK);
+        return false;
+    }
+    ed.curves.pch_refresh_ms = pch_s * 1000;
+    ed.curves.disk_refresh_ms = disk_s * 1000;
+
+    if (!save_curves(to_utf8(ed.path), ed.curves)) {
+        ::MessageBoxW(ed.hwnd, L"无法写入曲线文件，请检查目录是否可写。", kTitle,
+                      MB_ICONERROR | MB_OK);
+        return false;
+    }
+    ed.saved = true;
+    return true;
+}
+
+void sync_edits(Editor& ed) {
+    update_safety_edit(ed);
+    set_edit_int(ed.edit_interval, ed.curves.interval_sec);
+    set_edit_int(ed.edit_transition, ed.curves.transition_c);
+    set_edit_int(ed.edit_up, ed.curves.up_rate);
+    set_edit_int(ed.edit_down, ed.curves.down_rate);
+    ::SendMessageW(ed.chk_enable, BM_SETCHECK, ed.curves.enabled ? BST_CHECKED : BST_UNCHECKED, 0);
+    ::SendMessageW(ed.chk_rpm, BM_SETCHECK, ed.curves.show_rpm ? BST_CHECKED : BST_UNCHECKED, 0);
+    ::SendMessageW(ed.chk_power, BM_SETCHECK,
+                   ed.curves.show_power ? BST_CHECKED : BST_UNCHECKED, 0);
+    ::SendMessageW(ed.chk_rate, BM_SETCHECK, ed.curves.rate_limit ? BST_CHECKED : BST_UNCHECKED,
+                   0);
+    ::SendMessageW(ed.chk_pch, BM_SETCHECK, ed.curves.show_pch ? BST_CHECKED : BST_UNCHECKED, 0);
+    ::SendMessageW(ed.chk_disk, BM_SETCHECK, ed.curves.show_disk ? BST_CHECKED : BST_UNCHECKED, 0);
+    set_edit_int(ed.edit_pch, ed.curves.pch_refresh_ms / 1000);
+    set_edit_int(ed.edit_disk, ed.curves.disk_refresh_ms / 1000);
+    refresh_table(ed);
+}
+
+LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* ed = reinterpret_cast<Editor*>(::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+
+    switch (msg) {
+    case WM_CREATE: {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+        ed = static_cast<Editor*>(cs->lpCreateParams);
+        ed->hwnd = hwnd;
+        ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(ed));
+
+        ed->font_title = make_font(20, FW_SEMIBOLD);
+        ed->font_body = make_font(13, FW_NORMAL);
+        ed->font_small = make_font(12, FW_NORMAL);
+
+        auto mk_child = [&](const wchar_t* cls, const wchar_t* caption, DWORD style, int x, int y,
+                            int w, int h, int id) {
+            HWND c = ::CreateWindowExW(0, cls, caption, WS_CHILD | WS_VISIBLE | style, x, y, w, h,
+                                       hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+                                       nullptr, nullptr);
+            ::SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(ed->font_body), TRUE);
+            return c;
+        };
+
+        ed->edit_safety = mk_child(L"EDIT", L"90",
+                                   WS_BORDER | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL, s(128),
+                                   s(498), s(60), s(24), ID_SAFETY);
+        ed->edit_interval =
+            mk_child(L"EDIT", L"2", WS_BORDER | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL, s(334),
+                     s(498), s(48), s(24), ID_INTERVAL);
+        ed->edit_transition =
+            mk_child(L"EDIT", L"2", WS_BORDER | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL, s(128),
+                     s(532), s(60), s(24), ID_TRANSITION);
+        ed->edit_up =
+            mk_child(L"EDIT", L"60", WS_BORDER | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL, s(298),
+                     s(532), s(48), s(24), ID_UP);
+        ed->edit_down =
+            mk_child(L"EDIT", L"20", WS_BORDER | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL, s(468),
+                     s(532), s(48), s(24), ID_DOWN);
+
+        ed->chk_enable = mk_child(L"BUTTON", L"启用曲线调速", BS_AUTOCHECKBOX, s(24), s(568),
+                                  s(150), s(24), ID_ENABLE);
+        ed->chk_rate = mk_child(L"BUTTON", L"限制升降速", BS_AUTOCHECKBOX, s(600), s(532),
+                                s(120), s(24), ID_RATE);
+        ed->chk_rpm = mk_child(L"BUTTON", L"显示转速 (RPM)", BS_AUTOCHECKBOX, s(184), s(568),
+                               s(140), s(24), ID_RPM);
+        ed->chk_power = mk_child(L"BUTTON", L"显示功耗 (W)", BS_AUTOCHECKBOX, s(334), s(568),
+                                 s(140), s(24), ID_POWER);
+
+        ed->chk_pch = mk_child(L"BUTTON", L"显示 PCH 温度", BS_AUTOCHECKBOX, s(24), s(600),
+                               s(140), s(24), ID_CHK_PCH);
+        ed->edit_pch = mk_child(L"EDIT", L"2",
+                                WS_BORDER | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL, s(170),
+                                s(600), s(44), s(24), ID_EDIT_PCH);
+        mk_child(L"STATIC", L"秒", SS_LEFT, s(218), s(600), s(30), s(24), 0);
+        ed->chk_disk = mk_child(L"BUTTON", L"显示 硬盘温度", BS_AUTOCHECKBOX, s(300), s(600),
+                                s(150), s(24), ID_CHK_DISK);
+        ed->edit_disk = mk_child(L"EDIT", L"5",
+                                 WS_BORDER | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL, s(460),
+                                 s(600), s(44), s(24), ID_EDIT_DISK);
+        mk_child(L"STATIC", L"秒（刷新间隔）", SS_LEFT, s(508), s(600), s(140), s(24), 0);
+
+        for (int row = 0; row < kTableRows; row++) {
+            const int y = s(143 + row * 30);
+            ed->table_cpu[row] =
+                mk_child(L"EDIT", L"0", WS_BORDER | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL, s(800),
+                         y, s(56), s(24), ID_TABLE_BASE + row * 2);
+            ed->table_gpu[row] = mk_child(L"EDIT", L"0",
+                                          WS_BORDER | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL,
+                                          s(864), y, s(56), s(24), ID_TABLE_BASE + row * 2 + 1);
+        }
+
+        auto button = [&](int id, const wchar_t* label, int x, int w) {
+            mk_child(L"BUTTON", label, WS_TABSTOP, s(x), s(644), s(w), s(32), id);
+        };
+        button(ID_SAVE, L"保存并应用", 24, 140);
+        button(ID_DEFAULT, L"恢复默认", 176, 120);
+        button(ID_CANCEL, L"取消", 856, 100);
+
+        sync_edits(*ed);
+        // Themed checkboxes paint an opaque white strip over the custom
+        // background; the classic rendering honours WM_CTLCOLORBTN instead.
+        for (HWND c : {ed->chk_enable, ed->chk_rate, ed->chk_rpm, ed->chk_power, ed->chk_pch,
+                   ed->chk_disk}) {
+            if (c)
+                ::SetWindowTheme(c, L"", L"");
+        }
+        return 0;
+    }
+
+    case WM_ERASEBKGND:
+        return 1;
+
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = reinterpret_cast<HDC>(wp);
+        ::SetBkColor(dc, kBg);
+        ::SetTextColor(dc, kText);
+        static HBRUSH brush = ::CreateSolidBrush(kBg);
+        return reinterpret_cast<LRESULT>(brush);
+    }
+
+    case WM_CTLCOLORBTN: {
+        // The checkbox controls otherwise paint an opaque white strip over the
+        // painted background; blend them into the page colour instead.
+        const int id = ::GetDlgCtrlID(reinterpret_cast<HWND>(lp));
+        if (id == ID_ENABLE || id == ID_RPM || id == ID_POWER || id == ID_RATE ||
+            id == ID_CHK_PCH || id == ID_CHK_DISK) {
+            HDC dc = reinterpret_cast<HDC>(wp);
+            ::SetBkColor(dc, kBg);
+            ::SetTextColor(dc, kText);
+            static HBRUSH brush = ::CreateSolidBrush(kBg);
+            return reinterpret_cast<LRESULT>(brush);
+        }
+        break;
+    }
+
+    case WM_PAINT: {
+        if (!ed)
+            break;
+        PAINTSTRUCT ps{};
+        HDC dc = ::BeginPaint(hwnd, &ps);
+        RECT rc{};
+        ::GetClientRect(hwnd, &rc);
+        HDC mem = ::CreateCompatibleDC(dc);
+        HBITMAP bmp = ::CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+        HGDIOBJ old = ::SelectObject(mem, bmp);
+        paint(mem, *ed, rc);
+        ::BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+        ::SelectObject(mem, old);
+        ::DeleteObject(bmp);
+        ::DeleteDC(mem);
+        ::EndPaint(hwnd, &ps);
+        return 0;
+    }
+
+    case WM_LBUTTONDOWN: {
+        if (!ed)
+            break;
+        const int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
+        for (int tab = 0; tab < 2; tab++) {
+            const RECT r = tab_rect(tab);
+            if (::PtInRect(&r, {x, y})) {
+                ed->tab = tab;
+                update_safety_edit(*ed);
+                ::InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+        }
+        if (in_graph_hit(*ed, x, y))
+            begin_drag(*ed, x, y);
+        return 0;
+    }
+
+    case WM_MOUSEMOVE:
+        if (!ed)
+            break;
+        if (ed->drag >= 0) {
+            move_drag(*ed, GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+            return 0;
+        } else {
+            const int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
+            const int idx =
+                in_graph_hit(*ed, x, y) ? point_at(*ed, x, y) : -1;
+            if (idx != ed->hover) {
+                ed->hover = idx;
+                ::InvalidateRect(hwnd, nullptr, FALSE);
+            }
+        }
+        break;
+
+    case WM_LBUTTONUP:
+        if (ed)
+            end_drag(*ed);
+        return 0;
+
+    case WM_LBUTTONDBLCLK:
+        if (ed) {
+            const int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
+            if (in_graph_hit(*ed, x, y) && point_at(*ed, x, y) < 0) {
+                end_drag(*ed);
+                add_point(*ed, x, y);
+            }
+        }
+        return 0;
+
+    case WM_RBUTTONUP:
+        if (ed) {
+            const int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
+            if (in_graph_hit(*ed, x, y))
+                remove_point(*ed, x, y);
+        }
+        return 0;
+
+    case WM_COMMAND: {
+        if (!ed)
+            break;
+        const int id = LOWORD(wp);
+        const int code = HIWORD(wp);
+
+        if (id >= ID_TABLE_BASE && id < ID_TABLE_BASE + kTableRows * 2 && code == EN_CHANGE) {
+            // Typing in a cell updates the curve immediately, so the graph follows
+            // the table without pressing save. Only a focused cell counts: EN_CHANGE
+            // is also raised by the programmatic text updates in refresh_table and
+            // by control creation, and applying those would zero the curve.
+            HWND cell = ::GetDlgItem(ed->hwnd, id);
+            if (!ed->updating_table && cell != nullptr && ::GetFocus() == cell)
+                apply_cell(*ed, (id - ID_TABLE_BASE) / 2, (id - ID_TABLE_BASE) % 2 == 1);
+            return 0;
+        }
+        if (id >= ID_TABLE_BASE && id < ID_TABLE_BASE + kTableRows * 2 && code == EN_KILLFOCUS) {
+            if (!ed->updating_table)
+                apply_cell(*ed, (id - ID_TABLE_BASE) / 2, (id - ID_TABLE_BASE) % 2 == 1);
+            return 0;
+        }
+
+        switch (id) {
+        case ID_SAVE:
+            if (save(*ed))
+                ::DestroyWindow(hwnd);
+            return 0;
+        case ID_DEFAULT:
+            ed->curves = default_curves();
+            sync_edits(*ed);
+            ::InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        case ID_CANCEL:
+            ::DestroyWindow(hwnd);
+            return 0;
+        case ID_ENABLE:
+        case ID_RPM:
+        case ID_POWER:
+        case ID_RATE:
+        case ID_CHK_PCH:
+        case ID_CHK_DISK:
+            return 0; // read on save
+        default:
+            return 0;
+        }
+    }
+
+    case WM_CLOSE:
+        ::DestroyWindow(hwnd);
+        return 0;
+
+    default:
+        break;
+    }
+    return ::DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+} // namespace
+
+bool show_curve_editor(HWND owner, HINSTANCE inst, const std::wstring& path) {
+    HDC screen = ::GetDC(nullptr);
+    g_scale = ::GetDeviceCaps(screen, LOGPIXELSX) / 96.0f;
+    ::ReleaseDC(nullptr, screen);
+
+    Editor ed;
+    ed.owner = owner;
+    ed.path = path;
+    if (auto loaded = load_curves(to_utf8(path)))
+        ed.curves = std::move(*loaded);
+    else
+        ed.curves = default_curves();
+    ed.graph = graph_rect();
+
+    if (!g_class_registered) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = proc;
+        wc.hInstance = inst;
+        wc.hCursor = ::LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = kClass;
+        wc.style = CS_DBLCLKS;
+        ::RegisterClassExW(&wc);
+        g_class_registered = true;
+    }
+
+    RECT rc{0, 0, s(980), s(690)};
+    ::AdjustWindowRectEx(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_CONTROLPARENT);
+    HWND hwnd = ::CreateWindowExW(WS_EX_CONTROLPARENT | WS_EX_DLGMODALFRAME, kClass, kTitle,
+                                  WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT,
+                                  CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top, owner,
+                                  nullptr, inst, &ed);
+    if (!hwnd)
+        return false;
+
+    ::EnableWindow(owner, FALSE);
+    ::ShowWindow(hwnd, SW_SHOW);
+    ::UpdateWindow(hwnd);
+
+    MSG msg{};
+    while (::IsWindow(hwnd) && ::GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (!::IsDialogMessageW(hwnd, &msg)) {
+            ::TranslateMessage(&msg);
+            ::DispatchMessageW(&msg);
+        }
+    }
+    if (::IsWindow(hwnd))
+        ::DestroyWindow(hwnd);
+
+    ::EnableWindow(owner, TRUE);
+    ::SetForegroundWindow(owner);
+    return ed.saved;
+}
+
+} // namespace cfc
+
+
+
+
+
+
+
+
+
+

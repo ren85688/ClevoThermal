@@ -1,0 +1,27 @@
+# 构建产物
+win/build/
+winring0_shim/*.dll
+*.exe
+*.o
+*.obj
+*.sys
+
+# PawnIO 模块（从上游发布包获取，不提交）
+*.bin
+
+# 运行时文件
+*.log
+cfc.log
+pawnio_shim.log
+curve.toml
+
+# 工具链与压缩包
+toolchain/
+*.zip
+
+# 编辑器 / 系统
+.vs/
+.vscode/
+*.user
+Thumbs.db
+desktop.ini

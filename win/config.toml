@@ -1,0 +1,55 @@
+﻿# ClevoFanControl Windows 默认配置
+# 参数含义与 Linux 版完全一致，详见仓库 README.md。
+# 注意：这是作者机器（Clevo NH5xJNX / i9-12900KS + RTX 3070）的参考值，
+# 强烈建议按自己机器的散热情况调整 target_temp / ctrl_step / min_speed_list。
+
+[general]
+log_level="normal"          # normal / debug，debug 会记录每次调速决策
+hw_detect_interval=2.0      # 温度/功耗采样周期（秒），最低 0.5（曲线模式用 curve.toml 的 interval）
+# cpu_temp_source="auto"        # CPU 温度来源：auto / package(MSR 0x1B1) / core(全核最大, MSR 0x19C)
+ec_backend="auto"             # 风扇控制后端：auto（WMI 优先，失败回退 PawnIO）/ wmi（只用 BIOS WMI，无驱动）/ pawnio
+temp_source="auto"            # CPU 温度后端：auto（MSR 优先，失败用 EC）/ pawnio（只用 MSR）/ wmi（只用 EC，无驱动）
+pcie_saving=false           # 南桥/硬盘降温（PCIe 省电）开关状态，启动时自动恢复
+
+# 独显空闲检测：连续 gpu_sleep_delay 秒没有程序使用独显时，暂停 nvidia-smi 轮询，
+# 让 Windows 有机会让独显进入低功耗状态；期间 GPU 风扇改用 [gpu_cpu_only] 曲线。
+# Windows 没有 Linux 那种免费的 runtime_status 读取，所以默认关闭：nvidia-smi
+# 本身会唤醒独显，如果你在意待机功耗可以打开，并用 gpu_proc_exclude 排除
+# 桌面合成进程（dwm.exe 等）。
+[gpu_detect]
+gpu_sleep_detect_enabled=false
+gpu_sleep_delay=30
+gpu_proc_exclude=["dwm.exe","explorer.exe"]
+gpu_sleep_temp=60
+
+# CPU 风扇
+[cpu]
+min_speed_list=[[1,20],[20,25],[40,30],[50,40]]
+power_sample_count=5
+target_temp=70
+target_temp_offset=2
+ctrl_step=3
+ctrl_interval=1.0
+max_speed=100
+
+# GPU 风扇（独显工作时）
+[gpu]
+min_speed_list=[[1,20],[40,25],[70,40]]
+power_sample_count=5
+target_temp=70
+target_temp_offset=2
+ctrl_step=2
+ctrl_interval=1.0
+max_speed=100
+
+# GPU 风扇（仅 CPU 模式，独显空闲时）
+[gpu_cpu_only]
+min_speed_list=[[40,20],[60,30],[65,35],[70,40]]
+power_sample_count=5
+target_temp=100
+target_temp_offset=2
+ctrl_step=5
+ctrl_interval=2.0
+max_speed=100
+
+
