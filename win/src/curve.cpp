@@ -265,7 +265,7 @@ Curves default_curves() {
     c.gpu.points = {{30, 8},   {45, 15}, {50, 23}, {55, 30}, {60, 38}, {65, 45},
                     {70, 58},  {75, 70}, {80, 82}, {85, 95}, {87, 100}, {100, 100}};
     c.cpu.safety_temp = 95;
-    c.gpu.safety_temp = 95;
+    c.gpu.safety_temp = 87; // force 100% immediately from 87 C, matching the default GPU curve peak
     return c;
 }
 

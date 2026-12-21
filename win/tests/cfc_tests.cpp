@@ -256,6 +256,8 @@ void test_curves(const std::filesystem::path& dir) {
     check(!defaults.show_rpm && !defaults.show_power, "detail rows default to hidden");
     check(!defaults.fan_assist.enabled && !defaults.force_cooling.enabled,
           "Fan Assist and Force Cooling default to off");
+    check(defaults.cpu.safety_temp == 95, "CPU default safety temperature remains 95 C");
+    check(defaults.gpu.safety_temp == 87, "GPU default safety temperature is 87 C");
     check(defaults.cpu.speed_at(0) == 8 && defaults.cpu.points.front().second == 8,
           "CPU default curve has an 8% minimum below 30 C");
     check(defaults.gpu.speed_at(0) == 8 && defaults.gpu.points.front().second == 8,
