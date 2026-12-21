@@ -38,10 +38,12 @@
 namespace {
 
 constexpr wchar_t kClassName[] = L"CfcMainWnd";
+constexpr wchar_t kSimClassName[] = L"CfcMainWndSim";
 constexpr wchar_t kAppName[] = L"Clevo 风扇控制";
-constexpr wchar_t kAppVersion[] = L"2.9.0";
+constexpr wchar_t kAppVersion[] = L"2.10.0";
 constexpr wchar_t kTaskName[] = L"ClevoFanControl";
 constexpr wchar_t kMutexName[] = L"ClevoFanControl.Win.3";
+constexpr wchar_t kSimMutexName[] = L"ClevoFanControl.Win.3.Sim";
 
 constexpr UINT WM_TRAY = WM_APP + 1;
 constexpr UINT WM_START_ENGINE = WM_APP + 2;
@@ -116,15 +118,20 @@ bool g_show_disk = true;
 std::unique_ptr<cfc::DisplaySensors> g_display;
 RECT g_auto_rect{};
 RECT g_pcie_rect{};
+RECT g_assist_rect{};
+RECT g_force_rect{};
+bool g_fan_assist_enabled = false;
+bool g_force_cooling_enabled = false;
 bool g_pcie_wanted = false;
 bool g_pcie_restore_scheduled = false;
 HWND g_tooltip = nullptr;
 
 struct Layout {
     RECT cpu;
-    RECT gpu;
-    RECT temps;
-    RECT footer;
+     RECT gpu;
+     RECT temps;
+     RECT help;
+     RECT footer;
 };
 
 Layout g_layout{};
@@ -319,6 +326,9 @@ int detail_rows() { return 1 + (g_show_rpm ? 1 : 0) + (g_show_power ? 1 : 0); }
 
 int card_height_dip() { return 110 + detail_rows() * 22; }
 
+constexpr int kPolicyHelpDip = 64;
+constexpr int kPolicyExtraDip = kPolicyHelpDip + 12;
+
 void compute_layout(HWND hwnd) {
     RECT rc{};
     ::GetClientRect(hwnd, &rc);
@@ -335,10 +345,19 @@ void compute_layout(HWND hwnd) {
     g_layout.temps = {pad, temp_y, rc.right - pad, temp_y + temp_h};
 
     const int toggle_y = temp_y + temp_h + s(12);
-    g_auto_rect = {pad, toggle_y, pad + s(130), toggle_y + s(24)};
-    g_pcie_rect = {pad + s(150), toggle_y, pad + s(150) + s(170), toggle_y + s(24)};
+    const int toggle_gap = s(16);
+    int x = pad;
+    g_auto_rect = {x, toggle_y, x + s(96), toggle_y + s(24)};
+    x += s(96) + toggle_gap;
+    g_pcie_rect = {x, toggle_y, x + s(134), toggle_y + s(24)};
+    x += s(134) + toggle_gap;
+    g_assist_rect = {x, toggle_y, x + s(132), toggle_y + s(24)};
+    x += s(132) + toggle_gap;
+    g_force_rect = {x, toggle_y, x + s(104), toggle_y + s(24)};
 
-    const int btn_y = toggle_y + s(36);
+    const int help_y = toggle_y + s(36);
+    g_layout.help = {pad, help_y, rc.right - pad, help_y + s(kPolicyHelpDip)};
+    const int btn_y = help_y + s(kPolicyHelpDip + 12);
     const int btn_h = s(32);
     g_layout.footer = {pad, rc.bottom - s(24), rc.right - pad, rc.bottom - s(4)};
 
@@ -364,7 +383,7 @@ void compute_layout(HWND hwnd) {
 
 // Resizes the window when RPM/power rows are shown or hidden.
 void resize_for_mode(HWND hwnd) {
-    RECT rc{0, 0, s(600), s(280 + card_height_dip())};
+    RECT rc{0, 0, s(600), s(280 + card_height_dip() + kPolicyExtraDip)};
     ::AdjustWindowRectEx(&rc, WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX & ~WS_THICKFRAME, FALSE, 0);
     ::SetWindowPos(hwnd, nullptr, 0, 0, rc.right - rc.left, rc.bottom - rc.top,
                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -464,6 +483,24 @@ void draw_toggle(HDC dc, RECT r, bool checked, const wchar_t* label) {
               DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
 }
 
+void paint_policy_help(HDC dc, RECT r) {
+    fill_round(dc, r, s(8), kCard, kBorder);
+    const int pad = s(12);
+    const int left = r.left + pad;
+    const int right = r.right - pad;
+    RECT heading{left, r.top + s(5), right, r.top + s(22)};
+    draw_text(dc, L"功能说明", heading, g_font_card, kText);
+    RECT line1{left, r.top + s(22), right, r.top + s(40)};
+    draw_text(dc,
+              L"风扇联动辅助：主风扇接近满转且另一侧较凉时，为较凉侧风扇额外增加 5/10/15% PWM。",
+              line1, g_font_small, kMuted,
+              DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+    RECT line2{left, r.top + s(40), right, r.top + s(59)};
+    draw_text(dc, L"强制冷却：CPU 或 GPU 达到设定温度后双风扇满速，降温并持续满足退出条件后恢复。",
+              line2, g_font_small, kMuted,
+              DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+}
+
 void paint_temps(HDC dc, RECT r, const cfc::DisplaySnapshot& display) {
     struct Cell {
         std::wstring label;
@@ -545,6 +582,9 @@ void paint(HDC dc, const RECT& rc) {
 
     draw_toggle(dc, g_auto_rect, g_autostart, L"开机自启");
     draw_toggle(dc, g_pcie_rect, display.pcie_on, L"PCH 硬盘降温");
+    draw_toggle(dc, g_assist_rect, g_fan_assist_enabled, L"风扇联动辅助");
+    draw_toggle(dc, g_force_rect, g_force_cooling_enabled, L"强制冷却");
+    paint_policy_help(dc, g_layout.help);
 
     std::wstring footer;
     if (g_error) {
@@ -715,6 +755,8 @@ void start_engine(HWND hwnd) {
     if (auto c = cfc::load_curves(cfc::to_utf8(g_curve_path))) {
         g_show_pch = c->show_pch;
         g_show_disk = c->show_disk;
+        g_fan_assist_enabled = c->fan_assist.enabled;
+        g_force_cooling_enabled = c->force_cooling.enabled;
         if (g_display)
             g_display->configure(*c);
     }
@@ -788,6 +830,26 @@ void toggle_compact(HWND hwnd) {
     const bool hide = curves->show_rpm || curves->show_power;
     curves->show_rpm = !hide;
     curves->show_power = !hide;
+    if (!cfc::save_curves(cfc::to_utf8(g_curve_path), *curves)) {
+        ::MessageBoxW(hwnd, L"无法写入 curve.toml。", kAppName, MB_ICONERROR | MB_OK);
+        return;
+    }
+    reload_config(hwnd);
+}
+
+// Main-window policy switches persist to curve.toml, then reload the engine so
+// the pure policy layer and the curve editor see the same enabled state.
+void toggle_policy(HWND hwnd, bool assist) {
+    auto curves = cfc::load_curves(cfc::to_utf8(g_curve_path));
+    if (!curves) {
+        ::MessageBoxW(hwnd, L"curve.toml 无法读取，未修改策略开关。", kAppName,
+                      MB_ICONERROR | MB_OK);
+        return;
+    }
+    if (assist)
+        curves->fan_assist.enabled = !curves->fan_assist.enabled;
+    else
+        curves->force_cooling.enabled = !curves->force_cooling.enabled;
     if (!cfc::save_curves(cfc::to_utf8(g_curve_path), *curves)) {
         ::MessageBoxW(hwnd, L"无法写入 curve.toml。", kAppName, MB_ICONERROR | MB_OK);
         return;
@@ -982,6 +1044,14 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (::PtInRect(&g_pcie_rect, pt)) {
             toggle_pcie_saving(hwnd);
+            return 0;
+        }
+        if (::PtInRect(&g_assist_rect, pt)) {
+            toggle_policy(hwnd, true);
+            return 0;
+        }
+        if (::PtInRect(&g_force_rect, pt)) {
+            toggle_policy(hwnd, false);
             return 0;
         }
         break;
@@ -1293,9 +1363,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
         return 0;
     }
 
-    HANDLE mutex = ::CreateMutexW(nullptr, FALSE, kMutexName);
+    // Simulation is a hardware-free preview and may coexist with one normal
+    // hardware instance. Both kinds still have their own single-instance guard.
+    const wchar_t* window_class = sim ? kSimClassName : kClassName;
+    HANDLE mutex = ::CreateMutexW(nullptr, FALSE, sim ? kSimMutexName : kMutexName);
     if (mutex && ::GetLastError() == ERROR_ALREADY_EXISTS) {
-        if (HWND existing = ::FindWindowW(kClassName, nullptr))
+        if (HWND existing = ::FindWindowW(window_class, nullptr))
             ::PostMessageW(existing, WM_SHOW_WINDOW, 0, 0);
         return 0;
     }
@@ -1334,14 +1407,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     wc.hIcon = g_icon;
     wc.hIconSm = g_icon;
     wc.hCursor = ::LoadCursorW(nullptr, IDC_ARROW);
-    wc.lpszClassName = kClassName;
+    wc.lpszClassName = window_class;
     wc.style = CS_HREDRAW | CS_VREDRAW;
     ::RegisterClassExW(&wc);
 
     // Fixed-size window: the cards are laid out for a known client area.
-    RECT rc{0, 0, s(600), s(430)};
+    RECT rc{0, 0, s(600), s(280 + card_height_dip() + kPolicyExtraDip)};
     ::AdjustWindowRectEx(&rc, WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX & ~WS_THICKFRAME, FALSE, 0);
-    HWND hwnd = ::CreateWindowExW(0, kClassName, kAppName,
+    HWND hwnd = ::CreateWindowExW(0, window_class, kAppName,
                                   (WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX & ~WS_THICKFRAME),
                                   CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left,
                                   rc.bottom - rc.top, nullptr, nullptr, inst, nullptr);
