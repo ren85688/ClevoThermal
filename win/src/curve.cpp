@@ -258,12 +258,12 @@ Curves default_curves() {
     c.tick_ms = 200;
     c.show_rpm = false;
     c.show_power = false;
-    // Values taken from the reference table: a smooth rise from 0% at 30 C to
-    // 100% at 100 C, with the CPU curve a little quieter than the GPU one.
-    c.cpu.points = {{30, 0},   {45, 15}, {50, 20}, {55, 26}, {60, 35}, {65, 45},
+    // Smooth rises with an 8% floor at 30 C. Both reach 100% at 100 C, while
+    // the default GPU curve reaches 100% earlier, at 87 C.
+    c.cpu.points = {{30, 8},   {45, 15}, {50, 20}, {55, 26}, {60, 35}, {65, 45},
                     {70, 58},  {75, 69}, {80, 82}, {85, 88}, {90, 95}, {100, 100}};
-    c.gpu.points = {{30, 0},   {45, 15}, {50, 23}, {55, 30}, {60, 38}, {65, 45},
-                    {70, 58},  {75, 70}, {80, 82}, {85, 95}, {90, 100}, {100, 100}};
+    c.gpu.points = {{30, 8},   {45, 15}, {50, 23}, {55, 30}, {60, 38}, {65, 45},
+                    {70, 58},  {75, 70}, {80, 82}, {85, 95}, {87, 100}, {100, 100}};
     c.cpu.safety_temp = 95;
     c.gpu.safety_temp = 95;
     return c;

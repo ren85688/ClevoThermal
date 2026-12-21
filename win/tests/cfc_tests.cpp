@@ -256,11 +256,19 @@ void test_curves(const std::filesystem::path& dir) {
     check(!defaults.show_rpm && !defaults.show_power, "detail rows default to hidden");
     check(!defaults.fan_assist.enabled && !defaults.force_cooling.enabled,
           "Fan Assist and Force Cooling default to off");
-    check(defaults.cpu.speed_at(30) == 0, "curve floor below the first point");
+    check(defaults.cpu.speed_at(0) == 8 && defaults.cpu.points.front().second == 8,
+          "CPU default curve has an 8% minimum below 30 C");
+    check(defaults.gpu.speed_at(0) == 8 && defaults.gpu.points.front().second == 8,
+          "GPU default curve has an 8% minimum below 30 C");
+    check(defaults.cpu.speed_at(30) == 8, "CPU default curve starts at 8% at 30 C");
+    check(defaults.gpu.speed_at(30) == 8, "GPU default curve starts at 8% at 30 C");
     check(defaults.cpu.speed_at(45) == 15, "curve on the first table point");
     check(defaults.cpu.speed_at(50) == 20, "curve on a table point");
     check(defaults.cpu.speed_at(55) == 26, "curve on another table point");
     check(defaults.cpu.speed_at(200) == 100, "curve above the last point uses its speed");
+    check(defaults.gpu.speed_at(87) == 100, "GPU default curve is 100% at 87 C");
+    check(defaults.gpu.speed_at(90) == 100, "GPU default curve stays 100% above 87 C");
+    check(defaults.gpu.speed_at(86) < 100, "GPU default curve is below 100% at 86 C");
 
     // Monotone cubic: passes through the points, stays monotone between them,
     // and a midpoint is close to the linear average (no overshoot).
