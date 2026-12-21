@@ -49,6 +49,7 @@ constexpr int ID_FAN_ASSIST = 4017;
 constexpr int ID_FORCE_COOLING = 4018;
 constexpr int ID_ASSIST_CPU_GPU = 4019;
 constexpr int ID_ASSIST_GPU_CPU = 4020;
+constexpr int ID_POLICY_TOGGLE = 4021;
 constexpr int ID_TABLE_BASE = 6000; // + row*2 + column (0 = CPU, 1 = GPU)
 constexpr int ID_POLICY_BASE = 7000;
 
@@ -118,6 +119,7 @@ struct Editor {
     POINT mouse{};
     bool saved = false;
     bool updating_table = false;
+    bool policy_expanded = false;
 
     HWND edit_safety = nullptr;
     HWND edit_interval = nullptr;
@@ -134,6 +136,7 @@ struct Editor {
     HWND chk_force = nullptr;
     HWND chk_assist_cpu_gpu = nullptr;
     HWND chk_assist_gpu_cpu = nullptr;
+    HWND btn_policy_toggle = nullptr;
     HWND edit_pch = nullptr;
     HWND edit_disk = nullptr;
     HWND policy_edits[static_cast<int>(PolicyField::Count)]{};
@@ -212,6 +215,16 @@ float g_scale = 1.0f;
 bool g_class_registered = false;
 
 int s(int v) { return static_cast<int>(std::lround(v * g_scale)); }
+
+int policy_row_y(const Editor& ed, const PolicyEditSpec& spec) {
+    // Force Cooling remains visible; its row moves up into the space left by
+    // the collapsed Fan Assist group.
+    return !spec.assist_member && !ed.policy_expanded ? 666 : spec.y;
+}
+
+int policy_buttons_y(const Editor& ed) { return ed.policy_expanded ? 746 : 702; }
+
+int editor_client_height(const Editor& ed) { return ed.policy_expanded ? 786 : 742; }
 
 HFONT make_font(int px, int weight) {
     return CreateFontW(-s(px), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
@@ -523,17 +536,19 @@ void draw_table(HDC dc, Editor& ed) {
 }
 
 void draw_policy_fields(HDC dc, const Editor& ed) {
-    const RECT panel{s(16), s(660), s(964), s(738)};
+    const RECT panel{s(16), s(660), s(964), s(ed.policy_expanded ? 738 : 694)};
     fill_round(dc, panel, s(8), kCard, kBorder);
     for (const auto& spec : kPolicyEdits) {
+        if (spec.assist_member && !ed.policy_expanded)
+            continue;
+        const int y = policy_row_y(ed, spec);
         if (spec.label) {
-            RECT label{s(spec.label_x), s(spec.y), s(spec.label_x + spec.label_w),
-                       s(spec.y + 20)};
+            RECT label{s(spec.label_x), s(y), s(spec.label_x + spec.label_w), s(y + 20)};
             text(dc, spec.label, label, ed.font_small, kText,
                  DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
         }
         if (spec.unit) {
-            RECT unit{s(spec.unit_x), s(spec.y), s(spec.unit_x + 36), s(spec.y + 20)};
+            RECT unit{s(spec.unit_x), s(y), s(spec.unit_x + 36), s(y + 20)};
             text(dc, spec.unit, unit, ed.font_small, kMuted,
                  DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
         }
@@ -783,6 +798,45 @@ void sync_edits(Editor& ed) {
     refresh_table(ed);
 }
 
+void move_child_y(HWND parent, HWND child, int y) {
+    RECT r{};
+    ::GetWindowRect(child, &r);
+    POINT top_left{r.left, r.top};
+    ::ScreenToClient(parent, &top_left);
+    ::SetWindowPos(child, nullptr, top_left.x, y, 0, 0,
+                   SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void apply_policy_expansion(Editor& ed) {
+    for (const auto& spec : kPolicyEdits) {
+        HWND edit = ed.policy_edits[static_cast<int>(spec.field)];
+        if (spec.assist_member) {
+            ::ShowWindow(edit, ed.policy_expanded ? SW_SHOW : SW_HIDE);
+        } else {
+            move_child_y(ed.hwnd, edit, s(policy_row_y(ed, spec)));
+        }
+    }
+    for (HWND chk : {ed.chk_assist_cpu_gpu, ed.chk_assist_gpu_cpu})
+        ::ShowWindow(chk, ed.policy_expanded ? SW_SHOW : SW_HIDE);
+
+    const int btn_y = s(policy_buttons_y(ed));
+    for (int id : {ID_SAVE, ID_DEFAULT, ID_CANCEL}) {
+        if (HWND button = ::GetDlgItem(ed.hwnd, id))
+            move_child_y(ed.hwnd, button, btn_y);
+    }
+    ::SetWindowTextW(ed.btn_policy_toggle,
+                     ed.policy_expanded ? L"▼ 收起联动参数" : L"▶ 展开联动参数");
+
+    RECT rc{0, 0, s(980), s(editor_client_height(ed))};
+    ::AdjustWindowRectEx(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, FALSE,
+                         WS_EX_CONTROLPARENT);
+    RECT wr{};
+    ::GetWindowRect(ed.hwnd, &wr);
+    ::SetWindowPos(ed.hwnd, nullptr, wr.left, wr.top, rc.right - rc.left, rc.bottom - rc.top,
+                   SWP_NOZORDER | SWP_NOACTIVATE);
+    ::InvalidateRect(ed.hwnd, nullptr, FALSE);
+}
+
 LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     auto* ed = reinterpret_cast<Editor*>(::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
 
@@ -852,6 +906,8 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                          s(632), s(140), s(24), ID_ASSIST_CPU_GPU);
         ed->chk_assist_gpu_cpu = mk_child(L"BUTTON", L"GPU→CPU 方向", BS_AUTOCHECKBOX, s(610),
                                          s(632), s(140), s(24), ID_ASSIST_GPU_CPU);
+        ed->btn_policy_toggle = mk_child(L"BUTTON", L"▶ 展开联动参数", WS_TABSTOP, s(770),
+                                        s(632), s(186), s(24), ID_POLICY_TOGGLE);
         for (const auto& spec : kPolicyEdits) {
             ed->policy_edits[static_cast<int>(spec.field)] = mk_child(
                 L"EDIT", L"0", WS_BORDER | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL,
@@ -884,6 +940,7 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (c)
                 ::SetWindowTheme(c, L"", L"");
         }
+        apply_policy_expansion(*ed);
         return 0;
     }
 
@@ -1027,6 +1084,10 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_CANCEL:
             ::DestroyWindow(hwnd);
             return 0;
+        case ID_POLICY_TOGGLE:
+            ed->policy_expanded = !ed->policy_expanded;
+            apply_policy_expansion(*ed);
+            return 0;
         case ID_ENABLE:
         case ID_RPM:
         case ID_POWER:
@@ -1081,6 +1142,8 @@ bool show_curve_editor(HWND owner, HINSTANCE inst, const std::wstring& path) {
         g_class_registered = true;
     }
 
+    // Center using the tallest (expanded) size so opening the collapsible
+    // Fan Assist section grows downward without moving controls off-screen.
     RECT rc{0, 0, s(980), s(786)};
     ::AdjustWindowRectEx(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_CONTROLPARENT);
     MONITORINFO monitor_info{};
@@ -1099,8 +1162,12 @@ bool show_curve_editor(HWND owner, HINSTANCE inst, const std::wstring& path) {
     int y = work_top + (work_height - height) / 2;
     x = width <= work_width ? std::clamp(x, work_left, work_left + work_width - width) : work_left;
     y = height <= work_height ? std::clamp(y, work_top, work_top + work_height - height) : work_top;
+    RECT compact{0, 0, s(980), s(editor_client_height(ed))};
+    ::AdjustWindowRectEx(&compact, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, FALSE,
+                         WS_EX_CONTROLPARENT);
     HWND hwnd = ::CreateWindowExW(WS_EX_CONTROLPARENT | WS_EX_DLGMODALFRAME, kClass, kTitle,
-                                  WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, x, y, width, height,
+                                  WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, x, y,
+                                  compact.right - compact.left, compact.bottom - compact.top,
                                   owner, nullptr, inst, &ed);
     if (!hwnd)
         return false;

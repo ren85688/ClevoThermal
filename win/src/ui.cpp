@@ -40,7 +40,7 @@ namespace {
 constexpr wchar_t kClassName[] = L"CfcMainWnd";
 constexpr wchar_t kSimClassName[] = L"CfcMainWndSim";
 constexpr wchar_t kAppName[] = L"Clevo 风扇控制";
-constexpr wchar_t kAppVersion[] = L"2.11.1";
+constexpr wchar_t kAppVersion[] = L"2.12.0";
 constexpr wchar_t kTaskName[] = L"ClevoFanControl";
 constexpr wchar_t kMutexName[] = L"ClevoFanControl.Win.3";
 constexpr wchar_t kSimMutexName[] = L"ClevoFanControl.Win.3.Sim";
@@ -128,10 +128,9 @@ HWND g_tooltip = nullptr;
 
 struct Layout {
     RECT cpu;
-     RECT gpu;
-     RECT temps;
-     RECT help;
-     RECT footer;
+    RECT gpu;
+    RECT temps;
+    RECT footer;
 };
 
 Layout g_layout{};
@@ -326,9 +325,6 @@ int detail_rows() { return 1 + (g_show_rpm ? 1 : 0) + (g_show_power ? 1 : 0); }
 
 int card_height_dip() { return 110 + detail_rows() * 22; }
 
-constexpr int kPolicyHelpDip = 64;
-constexpr int kPolicyExtraDip = kPolicyHelpDip + 12;
-
 void compute_layout(HWND hwnd) {
     RECT rc{};
     ::GetClientRect(hwnd, &rc);
@@ -355,9 +351,7 @@ void compute_layout(HWND hwnd) {
     x += s(132) + toggle_gap;
     g_force_rect = {x, toggle_y, x + s(104), toggle_y + s(24)};
 
-    const int help_y = toggle_y + s(36);
-    g_layout.help = {pad, help_y, rc.right - pad, help_y + s(kPolicyHelpDip)};
-    const int btn_y = help_y + s(kPolicyHelpDip + 12);
+    const int btn_y = toggle_y + s(36);
     const int btn_h = s(32);
     g_layout.footer = {pad, rc.bottom - s(24), rc.right - pad, rc.bottom - s(4)};
 
@@ -372,18 +366,21 @@ void compute_layout(HWND hwnd) {
     }
 
     if (g_tooltip) {
-        TOOLINFOW ti{};
-        ti.cbSize = sizeof(ti);
-        ti.hwnd = hwnd;
-        ti.uId = 1;
-        ti.rect = g_pcie_rect;
-        ::SendMessageW(g_tooltip, TTM_NEWTOOLRECTW, 0, reinterpret_cast<LPARAM>(&ti));
+        const RECT* rects[] = {&g_auto_rect, &g_pcie_rect, &g_assist_rect, &g_force_rect};
+        for (UINT i = 0; i < static_cast<UINT>(std::size(rects)); ++i) {
+            TOOLINFOW ti{};
+            ti.cbSize = sizeof(ti);
+            ti.hwnd = hwnd;
+            ti.uId = i + 1;
+            ti.rect = *rects[i];
+            ::SendMessageW(g_tooltip, TTM_NEWTOOLRECTW, 0, reinterpret_cast<LPARAM>(&ti));
+        }
     }
 }
 
 // Resizes the window when RPM/power rows are shown or hidden.
 void resize_for_mode(HWND hwnd) {
-    RECT rc{0, 0, s(600), s(280 + card_height_dip() + kPolicyExtraDip)};
+    RECT rc{0, 0, s(600), s(280 + card_height_dip())};
     ::AdjustWindowRectEx(&rc, WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX & ~WS_THICKFRAME, FALSE, 0);
     ::SetWindowPos(hwnd, nullptr, 0, 0, rc.right - rc.left, rc.bottom - rc.top,
                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -483,24 +480,6 @@ void draw_toggle(HDC dc, RECT r, bool checked, const wchar_t* label) {
               DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
 }
 
-void paint_policy_help(HDC dc, RECT r) {
-    fill_round(dc, r, s(8), kCard, kBorder);
-    const int pad = s(12);
-    const int left = r.left + pad;
-    const int right = r.right - pad;
-    RECT heading{left, r.top + s(5), right, r.top + s(22)};
-    draw_text(dc, L"功能说明", heading, g_font_card, kText);
-    RECT line1{left, r.top + s(22), right, r.top + s(40)};
-    draw_text(dc,
-              L"风扇联动辅助：主风扇接近满转且另一侧较凉时，为较凉侧风扇额外增加 5/10/15% PWM。",
-              line1, g_font_small, kMuted,
-              DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
-    RECT line2{left, r.top + s(40), right, r.top + s(59)};
-    draw_text(dc, L"强制冷却：CPU 或 GPU 达到设定温度后双风扇满速，降温并持续满足退出条件后恢复。",
-              line2, g_font_small, kMuted,
-              DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
-}
-
 void paint_temps(HDC dc, RECT r, const cfc::DisplaySnapshot& display) {
     struct Cell {
         std::wstring label;
@@ -584,7 +563,6 @@ void paint(HDC dc, const RECT& rc) {
     draw_toggle(dc, g_pcie_rect, display.pcie_on, L"PCH 硬盘降温");
     draw_toggle(dc, g_assist_rect, g_fan_assist_enabled, L"风扇联动辅助");
     draw_toggle(dc, g_force_rect, g_force_cooling_enabled, L"强制冷却");
-    paint_policy_help(dc, g_layout.help);
 
     std::wstring footer;
     if (g_error) {
@@ -917,22 +895,34 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                       WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, CW_USEDEFAULT,
                                       CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, hwnd, nullptr,
                                       g_inst, nullptr);
+        compute_layout(hwnd);
         if (g_tooltip) {
             ::SendMessageW(g_tooltip, TTM_SETMAXTIPWIDTH, 0, s(420));
-            TOOLINFOW ti{};
-            ti.cbSize = sizeof(ti);
-            ti.uFlags = TTF_SUBCLASS;
-            ti.hwnd = hwnd;
-            ti.uId = 1;
-            ti.rect = g_pcie_rect;
-            ti.lpszText = const_cast<wchar_t*>(
-                L"PCH 硬盘降温：把当前电源计划的「PCI Express → 链接状态电源管理」设为"
-                L"「最大电源节省量」（AC 与电池都设），并自动切换一次电源计划使其立即生效；"
-                L"可降低 PCH（南桥）和硬盘温度。再次点击开关恢复原来的值。");
-            ::SendMessageW(g_tooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+            auto add_tip = [&](UINT id, const RECT& rect, const wchar_t* text) {
+                TOOLINFOW ti{};
+                ti.cbSize = sizeof(ti);
+                ti.uFlags = TTF_SUBCLASS;
+                ti.hwnd = hwnd;
+                ti.uId = id;
+                ti.rect = rect;
+                ti.lpszText = const_cast<wchar_t*>(text);
+                ::SendMessageW(g_tooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+            };
+            add_tip(1, g_auto_rect,
+                    L"开机自启：登录 Windows 后以最高可用权限自动启动 Clevo 风扇控制。");
+            add_tip(2, g_pcie_rect,
+                    L"PCH 硬盘降温：把当前电源计划的「PCI Express → 链接状态电源管理」设为"
+                    L"「最大电源节省量」（AC 与电池都设），并自动切换一次电源计划使其立即生效；"
+                    L"可降低 PCH（南桥）和硬盘温度。再次点击开关恢复原来的值。");
+            add_tip(3, g_assist_rect,
+                    L"风扇联动辅助：当一侧风扇已接近满转、另一侧热源仍较凉时，为较凉一侧风扇"
+                    L"额外增加 5/10/15% PWM，帮助整机排热。只在曲线模式生效；详细阈值、方向"
+                    L"和补偿可在「风扇曲线」里展开「联动参数」调整。");
+            add_tip(4, g_force_rect,
+                    L"强制冷却：CPU 或 GPU 达到设定温度后，两个风扇强制 100% 全速运行；温度"
+                    L"降到退出阈值并持续一段时间后恢复曲线控制。具体温度与回差可在「风扇曲线」"
+                    L"中调整。");
         }
-
-        compute_layout(hwnd);
 
         ::SendMessageW(hwnd, WM_SETICON, ICON_BIG,
                        reinterpret_cast<LPARAM>(::LoadImageW(g_inst, MAKEINTRESOURCEW(1), IMAGE_ICON,
@@ -1412,7 +1402,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     ::RegisterClassExW(&wc);
 
     // Fixed-size window: the cards are laid out for a known client area.
-    RECT rc{0, 0, s(600), s(280 + card_height_dip() + kPolicyExtraDip)};
+    RECT rc{0, 0, s(600), s(280 + card_height_dip())};
     ::AdjustWindowRectEx(&rc, WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX & ~WS_THICKFRAME, FALSE, 0);
     HWND hwnd = ::CreateWindowExW(0, window_class, kAppName,
                                   (WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX & ~WS_THICKFRAME),
