@@ -1,6 +1,7 @@
 // Integration tests for Control's scheduling, RPM gating and GPU process-query
 // throttle. No hardware or driver is touched: the backends are small fakes.
 #include "control.hpp"
+#include "display_sensors.hpp"
 #include "log.hpp"
 
 #include <atomic>
@@ -12,6 +13,42 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+// Link-time fakes for the display worker test. display_sensors.cpp only calls
+// these three functions; no real PawnIO, disk or power-plan code is linked into
+// this test executable.
+namespace cfc::pch {
+std::atomic<int> g_fake_pch_reads{0};
+bool read(int* celsius, std::string* why, unsigned) {
+    ++g_fake_pch_reads;
+    if (celsius)
+        *celsius = 77;
+    if (why)
+        why->clear();
+    return true;
+}
+void shutdown() {}
+} // namespace cfc::pch
+
+namespace cfc::disk {
+std::atomic<int> g_fake_disk_reads{0};
+bool read_all(std::vector<DiskTemp>* out, std::string* why, unsigned) {
+    ++g_fake_disk_reads;
+    if (out)
+        out->assign(1, DiskTemp{0, 48, L"Fake NVMe"});
+    if (why)
+        why->clear();
+    return true;
+}
+} // namespace cfc::disk
+
+namespace cfc::power {
+std::atomic<int> g_fake_pcie_reads{0};
+bool pcie_saving_active() {
+    ++g_fake_pcie_reads;
+    return true;
+}
+} // namespace cfc::power
 
 namespace {
 
@@ -117,9 +154,9 @@ public:
     bool gpu_present() const override { return gpu_is_present.load(); }
 
     cfc::QueryStatus gpu_meter(cfc::GpuMeter* out) override {
-        out->temp_c = 50;
+        out->temp_c = gpu_temp.load();
         out->power_w = 20.0;
-        out->util_pct = 0;
+        out->util_pct = gpu_util.load();
         return cfc::QueryStatus::Ok;
     }
 
@@ -130,12 +167,15 @@ public:
         out->unidentified = false;
         // Keep the GPU active so this test observes query throttling, not the
         // idle-pause state transition that follows an empty process list.
-        out->in_use = true;
+        out->in_use = gpu_clients_in_use.load();
         return cfc::QueryStatus::Ok;
     }
 
     std::atomic<int> cpu_temp{50};
     std::atomic<bool> gpu_is_present{false};
+    std::atomic<int> gpu_temp{50};
+    std::atomic<int> gpu_util{0};
+    std::atomic<bool> gpu_clients_in_use{true};
     std::atomic<int> cpu_reads{0};
     std::atomic<int> gpu_client_reads{0};
     std::atomic<std::uint64_t> energy{0};
@@ -301,6 +341,150 @@ void test_curve_ramp_continues_until_target() {
     control.stop();
 }
 
+void test_force_cooling_overrides_rate_limit() {
+    const auto cfg = make_config(200);
+    auto curves = cfc::default_curves();
+    curves.enabled = true;
+    curves.interval_sec = 1;
+    curves.rate_limit = true;
+    curves.up_rate = 1;
+    curves.down_rate = 1;
+    curves.tick_ms = 200;
+    curves.show_rpm = false;
+    curves.show_power = false;
+    curves.force_cooling.enabled = true;
+    curves.force_cooling.cpu_temp = 90;
+    curves.force_cooling.gpu_temp = 85;
+    curves.force_cooling.hysteresis = 5;
+    curves.force_cooling.trigger_delay_ms = 0;
+    curves.force_cooling.release_delay_ms = 0;
+
+    FakeEc ec;
+    FakeSensors sensors;
+    sensors.cpu_temp = 90; // below the curve's 95 C safety override, at Force Cooling threshold
+    cfc::Control control(cfg, ec, sensors, &curves);
+    std::string err;
+    check(control.probe(&err), "probe for Force Cooling integration case");
+    control.start();
+    const bool cpu_full = ec.wait_for_speed(1, 100, 3000ms);
+    const bool gpu_full = ec.wait_for_speed(2, 100, 1000ms);
+    check(cpu_full && gpu_full,
+          "Force Cooling drives both fans to 100% despite a 1 %/s slew limit");
+    check(control.snapshot().policy.force_cooling,
+          "Force Cooling state is published for UI status");
+
+    sensors.cpu_temp = 70;
+    const bool released = wait_until(
+        [&] { return !control.snapshot().policy.force_cooling; }, 2500ms);
+    const bool dropping = wait_until([&] { return ec.speed(1) < 100; }, 800ms);
+    check(released && dropping && ec.speed(1) > 90,
+          "Force Cooling release returns to the normal slew-limited curve");
+    control.stop();
+}
+
+void test_fan_assist_raises_auxiliary_fan_only() {
+    const auto cfg = make_config(200);
+    auto curves = cfc::default_curves();
+    curves.enabled = true;
+    curves.interval_sec = 1;
+    curves.rate_limit = false;
+    curves.show_rpm = false;
+    curves.show_power = false;
+    curves.cpu.points = {{0, 100}, {100, 100}}; // unassisted CPU fan at 100%
+    curves.gpu.points = {{0, 40}, {100, 40}};   // cool GPU fan's own curve is 40%
+    curves.fan_assist.enabled = true;
+    curves.fan_assist.cpu_to_gpu = true;
+    curves.fan_assist.gpu_to_cpu = true;
+    curves.fan_assist.cpu_temp_trigger = 85;
+    curves.fan_assist.gpu_assist_max_temp = 70;
+    curves.fan_assist.trigger_delay_ms = 0;
+    curves.fan_assist.release_delay_ms = 0;
+
+    FakeEc ec;
+    FakeSensors sensors;
+    sensors.gpu_is_present = true;
+    sensors.cpu_temp = 90;
+    sensors.gpu_temp = 50;
+    sensors.gpu_util = 30; // busy, so no idle-pause transition in this test
+    cfc::Control control(cfg, ec, sensors, &curves);
+    std::string err;
+    check(control.probe(&err), "probe for Fan Assist integration case");
+    control.start();
+    const bool base_reached = ec.wait_for_speed(1, 100, 2500ms) &&
+                              ec.wait_for_speed(2, 40, 500ms);
+    check(base_reached, "unassisted curve targets are applied before Fan Assist");
+    const bool assisted = ec.wait_for_speed(2, 55, 3500ms);
+    const auto snap = control.snapshot();
+    check(assisted,
+          "CPU->GPU Fan Assist adds +15 PWM points to the cool GPU fan's 40% curve");
+    check(snap.policy.assist_active[1] && snap.policy.assist_add[1] == 15 &&
+              !snap.policy.assist_active[0] && snap.policy.assist_add[0] == 0,
+          "Fan Assist policy is directional and publishes its active tier");
+    check(ec.speed(1) == 100, "Fan Assist never lowers the primary CPU fan's target");
+    control.stop();
+}
+
+void test_display_worker_is_visible_only() {
+    namespace pch = cfc::pch;
+    namespace disk = cfc::disk;
+    namespace power = cfc::power;
+    pch::g_fake_pch_reads = 0;
+    disk::g_fake_disk_reads = 0;
+    power::g_fake_pcie_reads = 0;
+
+    auto curves = cfc::default_curves();
+    curves.show_pch = true;
+    curves.show_disk = true;
+    curves.pch_refresh_ms = 50;
+    curves.disk_refresh_ms = 60;
+
+    cfc::DisplaySensors display;
+    display.configure(curves);
+    std::this_thread::sleep_for(200ms);
+    check(pch::g_fake_pch_reads.load() == 0 && disk::g_fake_disk_reads.load() == 0 &&
+              power::g_fake_pcie_reads.load() == 0,
+          "display worker performs no sensor reads before the window is visible");
+
+    display.set_visible(true);
+    const bool initial_published = wait_until(
+        [&] {
+            const auto snap = display.snapshot();
+            return pch::g_fake_pch_reads.load() >= 1 && disk::g_fake_disk_reads.load() >= 1 &&
+                   power::g_fake_pcie_reads.load() >= 1 && snap.pch_ok && snap.pch_c == 77 &&
+                   snap.disks.size() == 1 && snap.disks[0].celsius == 48 && snap.pcie_on;
+        },
+        1000ms);
+    check(initial_published,
+          "visible display worker publishes independent PCH, disk and PCIe snapshots");
+
+    const int pch_before = pch::g_fake_pch_reads.load();
+    const bool refreshed = wait_until(
+        [&] { return pch::g_fake_pch_reads.load() >= pch_before + 2; }, 1000ms);
+    check(refreshed, "visible display worker respects the configured refresh interval");
+
+    display.set_visible(false);
+    std::this_thread::sleep_for(100ms); // allow any already-started read to finish
+    const int pch_hidden = pch::g_fake_pch_reads.load();
+    const int disk_hidden = disk::g_fake_disk_reads.load();
+    const int pcie_hidden = power::g_fake_pcie_reads.load();
+    std::this_thread::sleep_for(240ms);
+    check(pch::g_fake_pch_reads.load() == pch_hidden &&
+              disk::g_fake_disk_reads.load() == disk_hidden &&
+              power::g_fake_pcie_reads.load() == pcie_hidden,
+          "hidden display worker performs no PCH, disk or PCIe polling");
+
+    display.set_visible(true);
+    const bool shown_again = wait_until(
+        [&] {
+            return pch::g_fake_pch_reads.load() > pch_hidden &&
+                   disk::g_fake_disk_reads.load() > disk_hidden &&
+                   power::g_fake_pcie_reads.load() > pcie_hidden;
+        },
+        1000ms);
+    check(shown_again, "re-showing the window refreshes all display sensors immediately");
+    display.stop();
+}
+
 } // namespace
 
 int main() {
@@ -314,6 +498,9 @@ int main() {
     test_rpm_reads_follow_display_setting();
     test_gpu_process_queries_are_throttled();
     test_curve_ramp_continues_until_target();
+    test_force_cooling_overrides_rate_limit();
+    test_fan_assist_raises_auxiliary_fan_only();
+    test_display_worker_is_visible_only();
 
     std::printf("\n%s (%d failure%s)\n", g_failures == 0 ? "PASS" : "FAIL", g_failures,
                 g_failures == 1 ? "" : "s");

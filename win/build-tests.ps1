@@ -16,6 +16,7 @@ $src = @(
     (Join-Path $win 'tests\cfc_tests.cpp'),
     (Join-Path $win 'src\config.cpp'),
     (Join-Path $win 'src\curve.cpp'),
+    (Join-Path $win 'src\fan_policy.cpp'),
     (Join-Path $win 'src\log.cpp'),
     (Join-Path $win 'src\platform.cpp')
 )
@@ -30,6 +31,8 @@ $controlSrc = @(
     (Join-Path $win 'tests\control_tests.cpp'),
     (Join-Path $win 'src\control.cpp'),
     (Join-Path $win 'src\curve.cpp'),
+    (Join-Path $win 'src\display_sensors.cpp'),
+    (Join-Path $win 'src\fan_policy.cpp'),
     (Join-Path $win 'src\log.cpp')
 )
 

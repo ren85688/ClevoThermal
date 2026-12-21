@@ -1,5 +1,7 @@
 #include "disk.hpp"
 
+#include "disk_cache.hpp"
+
 #include <windows.h>
 #include <winioctl.h>
 
@@ -84,7 +86,7 @@ struct Cache {
     };
 
     ULONGLONG at = 0;
-    ULONGLONG discovered_at = 0;
+    EnumerationPolicy enumeration;
     std::vector<Device> devices;
     std::vector<DiskTemp> disks;
     std::string why;
@@ -251,15 +253,12 @@ bool read_all(std::vector<DiskTemp>* out, std::string* why, unsigned cache_ms) {
     }
     g_cache.disks.clear();
 
-    // Opening PhysicalDrive0..15, querying the model and probing SMART are
-    // enumeration work, not sampling work. Keep the discovered temperature-
-    // capable devices and repeat enumeration only occasionally (or earlier if
-    // every cached device disappeared). A newly attached disk is picked up by
-    // the periodic rediscovery.
-    const ULONGLONG rediscover_after = std::max<ULONGLONG>(30000, cache * 4ULL);
-    const bool rediscover = g_cache.discovered_at == 0 || now < g_cache.discovered_at ||
-                            now - g_cache.discovered_at >= rediscover_after;
-    if (rediscover) {
+    // Opening PhysicalDrive0..15, querying model strings and probing SMART are
+    // enumeration work. The policy times enumeration separately from temperature
+    // sampling: an empty result (e.g. drives that do not expose temperature) is
+    // retried only every kEmptyRetryMs, never once per refresh/fallback query.
+    const bool have_devices = !g_cache.devices.empty();
+    if (g_cache.enumeration.due(now, have_devices)) {
         g_cache.devices.clear();
         std::vector<int> order;
         const int sys = system_disk();
@@ -277,15 +276,22 @@ bool read_all(std::vector<DiskTemp>* out, std::string* why, unsigned cache_ms) {
                 {number, t.model, L"\\\\.\\PhysicalDrive" + std::to_wstring(number)});
             g_cache.disks.push_back(std::move(t));
         }
-        g_cache.discovered_at = g_cache.disks.empty() ? 0 : now;
+        // Record the attempt even when it found nothing. This is what prevents
+        // repeated enumeration on machines without temperature-capable disks.
+        g_cache.enumeration.note_attempt(now);
     } else {
-        for (const auto& device : g_cache.devices) {
-            int celsius = 0;
-            if (read_temperature(device.path, &celsius))
-                g_cache.disks.push_back({device.index, celsius, device.model});
+        if (have_devices) {
+            for (const auto& device : g_cache.devices) {
+                int celsius = 0;
+                if (read_temperature(device.path, &celsius))
+                    g_cache.disks.push_back({device.index, celsius, device.model});
+            }
+            // All known disks vanished or failed once: allow one early topology
+            // refresh on the next uncached call. If that attempt again yields no
+            // devices it is recorded and waits kEmptyRetryMs instead of looping.
+            if (g_cache.disks.empty())
+                g_cache.enumeration.note_all_samples_failed();
         }
-        if (g_cache.disks.empty())
-            g_cache.discovered_at = 0;
     }
 
     g_cache.at = now;

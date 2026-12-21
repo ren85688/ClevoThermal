@@ -1,9 +1,12 @@
 // Unit tests for the pieces that do not need a driver: the speed law and the
 // configuration parser. Built and run by win\build-tests.ps1.
 #include "config.hpp"
+#include "config_util.hpp"
 #include "control_law.hpp"
 #include "curve.hpp"
+#include "disk_cache.hpp"
 #include "dts.hpp"
+#include "fan_policy.hpp"
 #include "log.hpp"
 #include "platform.hpp"
 
@@ -97,6 +100,34 @@ void test_law() {
     check(slew_step(50, 50, 60, 20, 1.0) == 50, "steady state does not move");
 }
 
+void test_configuration_boundaries() {
+    check(cfc::checked_int(100, 0, 100) == 100, "checked_int accepts its inclusive upper bound");
+    check(!cfc::checked_int(101, 0, 100), "checked_int rejects one above the upper bound");
+    check(!cfc::checked_int(INT64_MAX, 0, 150),
+          "checked_int rejects a huge value before narrowing");
+    check(!cfc::checked_int(INT64_MIN, -150, 150),
+          "checked_int rejects a huge negative value before narrowing");
+
+    cfc::disk::EnumerationPolicy policy;
+    check(policy.due(1000, false), "initial disk enumeration is due");
+    policy.note_attempt(1000);
+    check(!policy.due(1000 + cfc::disk::kEmptyRetryMs - 1, false),
+          "empty disk result is not enumerated again before the retry interval");
+    check(policy.due(1000 + cfc::disk::kEmptyRetryMs, false),
+          "empty disk result is retried after the retry interval");
+    policy.note_attempt(2000);
+    check(!policy.due(2000 + cfc::disk::kDeviceRefreshMs - 1, true),
+          "known disks do not trigger full enumeration at sample frequency");
+    check(policy.due(2000 + cfc::disk::kDeviceRefreshMs, true),
+          "known disks are periodically rediscovered");
+    policy.note_attempt(3000);
+    policy.note_all_samples_failed();
+    check(policy.due(3001, true), "all known disks failing allows an early rediscovery");
+    policy.note_attempt(4000);
+    check(!policy.due(4001, false),
+          "an empty rediscovery returns to the low-frequency retry policy");
+}
+
 void write_file(const std::filesystem::path& p, const std::string& text) {
     std::ofstream f(p, std::ios::binary | std::ios::trunc);
     f << text;
@@ -180,6 +211,39 @@ void test_config(const std::filesystem::path& dir) {
         check(!cfc::load_config(too_many.string()).has_value(),
               "power_sample_count above the hard limit is rejected before narrowing");
     }
+
+    const auto rejects_replacement = [&](const char* what, const std::string& from,
+                                         const std::string& to, const char* label) {
+        const auto at = text.find(from);
+        if (at == std::string::npos) {
+            check(false, what);
+            return;
+        }
+        std::string bad = text;
+        bad.replace(at, from.size(), to);
+        const auto path = dir / (std::string("bad_") + label + ".toml");
+        write_file(path, bad);
+        check(!cfc::load_config(path.string()).has_value(), what);
+    };
+    rejects_replacement("a huge target_temp_offset is rejected before narrowing",
+                        "target_temp_offset=2", "target_temp_offset=9223372036854775807",
+                        "offset_huge");
+    rejects_replacement("a huge ctrl_step is rejected before narrowing", "ctrl_step=3",
+                        "ctrl_step=9223372036854775807", "step_huge");
+    rejects_replacement("a huge min_speed_list power is rejected before narrowing",
+                        "min_speed_list=[[1,20],[20,25],[40,30],[50,40]]",
+                        "min_speed_list=[[9223372036854775807,20]]", "floor_power_huge");
+    rejects_replacement("an overly large ctrl_interval is rejected before millisecond conversion",
+                        "ctrl_interval=1.0", "ctrl_interval=1e100", "ctrl_interval_huge");
+    rejects_replacement("an overly large hw_detect_interval is rejected before conversion",
+                        "hw_detect_interval=2.0", "hw_detect_interval=1e100",
+                        "detect_interval_huge");
+    rejects_replacement("a huge gpu_sleep_delay is rejected before millisecond multiplication",
+                        "gpu_sleep_delay=30", "gpu_sleep_delay=9223372036854775807",
+                        "gpu_delay_huge");
+    rejects_replacement("a huge gpu_sleep_temp is rejected before narrowing",
+                        "gpu_sleep_temp=60", "gpu_sleep_temp=9223372036854775807",
+                        "gpu_temp_huge");
 }
 
 void test_curves(const std::filesystem::path& dir) {
@@ -190,6 +254,8 @@ void test_curves(const std::filesystem::path& dir) {
     check(defaults.tick_ms == 200, "default curve tick");
     check(defaults.transition_c == 3, "default transition temperature");
     check(!defaults.show_rpm && !defaults.show_power, "detail rows default to hidden");
+    check(!defaults.fan_assist.enabled && !defaults.force_cooling.enabled,
+          "Fan Assist and Force Cooling default to off");
     check(defaults.cpu.speed_at(30) == 0, "curve floor below the first point");
     check(defaults.cpu.speed_at(45) == 15, "curve on the first table point");
     check(defaults.cpu.speed_at(50) == 20, "curve on a table point");
@@ -224,6 +290,14 @@ void test_curves(const std::filesystem::path& dir) {
     custom.tick_ms = 150;
     custom.show_rpm = true;
     custom.show_power = true;
+    custom.fan_assist.enabled = true;
+    custom.fan_assist.gpu_to_cpu = false;
+    custom.fan_assist.cpu_temp_trigger = 83;
+    custom.fan_assist.cpu_to_gpu_level3 = 12;
+    custom.fan_assist.release_delay_ms = 7000;
+    custom.force_cooling.enabled = true;
+    custom.force_cooling.cpu_temp = 92;
+    custom.force_cooling.hysteresis = 4;
     custom.cpu.points = {{35, 10}, {60, 40}, {80, 90}};
     custom.cpu.safety_temp = 95;
     custom.gpu.points = {{30, 0}, {70, 60}, {90, 100}};
@@ -245,6 +319,15 @@ void test_curves(const std::filesystem::path& dir) {
         check(loaded->cpu.safety_temp == 95, "cpu safety temperature round-trips");
         check(loaded->gpu.safety_temp == 88, "gpu safety temperature round-trips");
         check(loaded->gpu.speed_at(70) == 60, "gpu curve interpolates after reload");
+        check(loaded->fan_assist.enabled && !loaded->fan_assist.gpu_to_cpu,
+              "Fan Assist switches round-trip");
+        check(loaded->fan_assist.cpu_temp_trigger == 83 &&
+                  loaded->fan_assist.cpu_to_gpu_level3 == 12 &&
+                  loaded->fan_assist.release_delay_ms == 7000,
+              "Fan Assist tuning round-trips");
+        check(loaded->force_cooling.enabled && loaded->force_cooling.cpu_temp == 92 &&
+                  loaded->force_cooling.hysteresis == 4,
+              "Force Cooling tuning round-trips");
     }
 
     // An old file (no settings_version) had the rows shown by default; the new
@@ -263,6 +346,52 @@ void test_curves(const std::filesystem::path& dir) {
     auto legacy_loaded = cfc::load_curves(legacy.string());
     check(legacy_loaded && !legacy_loaded->show_rpm && !legacy_loaded->show_power,
           "old curve.toml gets the hidden-by-default rows once");
+
+    std::string raw_curve;
+    {
+        std::ifstream in(path, std::ios::binary);
+        raw_curve.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    const auto rejects_curve_replacement = [&](const char* what, const std::string& from,
+                                               const std::string& to, const char* label) {
+        const auto at = raw_curve.find(from);
+        if (at == std::string::npos) {
+            check(false, what);
+            return;
+        }
+        std::string bad_text = raw_curve;
+        bad_text.replace(at, from.size(), to);
+        const auto bad_path = dir / (std::string("curve_bad_") + label + ".toml");
+        write_file(bad_path, bad_text);
+        check(!cfc::load_curves(bad_path.string()).has_value(), what);
+    };
+    rejects_curve_replacement("a huge curve temperature is rejected before narrowing",
+                              "points = [[35, 10]", "points = [[9223372036854775807, 10]",
+                              "point_temp_huge");
+    rejects_curve_replacement("a huge curve speed is rejected before narrowing",
+                              "points = [[35, 10]", "points = [[35, 9223372036854775807]",
+                              "point_speed_huge");
+    rejects_curve_replacement("a huge safety_temp is rejected before narrowing",
+                              "safety_temp = 95", "safety_temp = 9223372036854775807",
+                              "safety_huge");
+    rejects_curve_replacement("a huge curve interval is rejected before narrowing",
+                              "interval = 3", "interval = 9223372036854775807", "interval_huge");
+    rejects_curve_replacement("a huge curve transition is rejected before narrowing",
+                              "transition = 4", "transition = 9223372036854775807",
+                              "transition_huge");
+    rejects_curve_replacement("a huge curve slew rate is rejected before narrowing",
+                              "up_rate = 80", "up_rate = 9223372036854775807", "up_rate_huge");
+    rejects_curve_replacement("a huge curve tick is rejected before narrowing",
+                              "tick_ms = 150", "tick_ms = 9223372036854775807", "tick_huge");
+    rejects_curve_replacement("an out-of-range Fan Assist level is rejected before narrowing",
+                              "cpu_to_gpu_level3 = 12", "cpu_to_gpu_level3 = 9223372036854775807",
+                              "assist_level_huge");
+    rejects_curve_replacement("invalid Fan Assist level ordering is rejected",
+                              "cpu_to_gpu_level2 = 10", "cpu_to_gpu_level2 = 3",
+                              "assist_level_order");
+    rejects_curve_replacement("an out-of-range Force Cooling threshold is rejected",
+                              "gpu_temp = 85", "gpu_temp = 9223372036854775807",
+                              "force_temp_huge");
 
     const auto bad = dir / L"curve_bad.toml";
     std::ofstream f(bad, std::ios::binary | std::ios::trunc);
@@ -301,6 +430,146 @@ void test_curves(const std::filesystem::path& dir) {
     check(edited.speed_at_f(57.5) == before, "restoring a point restores the interpolation");
 }
 
+cfc::FanPolicyInput healthy_policy_input() {
+    cfc::FanPolicyInput in;
+    in.curve_mode = true;
+    in.cpu_state = cfc::TempReadState::Fresh;
+    in.gpu_state = cfc::TempReadState::Fresh;
+    in.cpu_temp = 90;
+    in.gpu_temp = 50;
+    in.cpu_base_target = 100;
+    in.gpu_base_target = 40;
+    return in;
+}
+
+void test_fan_policy() {
+    constexpr std::uint64_t ms = 1'000'000;
+    cfc::FanAssistConfig assist;
+    assist.enabled = true;
+    cfc::ForceCoolingConfig force;
+    cfc::FanPolicy policy;
+    auto in = healthy_policy_input();
+
+    auto out = policy.evaluate(assist, force, in, 1000 * ms);
+    check(!out.assist_active[1] && out.assist_add[1] == 0,
+          "Fan Assist does not trigger before its delay");
+    out = policy.evaluate(assist, force, in, 2999 * ms);
+    check(!out.assist_active[1], "Fan Assist still waits just before 2 s");
+    out = policy.evaluate(assist, force, in, 3000 * ms);
+    check(out.assist_active[1] && out.assist_add[1] == 15 &&
+              !out.assist_active[0] && out.assist_add[0] == 0,
+          "CPU->GPU Fan Assist activates at 2 s and adds the 100% tier");
+
+    in.cpu_base_target = 88;
+    in.cpu_temp = 84;
+    out = policy.evaluate(assist, force, in, 4000 * ms);
+    check(out.assist_active[1] && out.assist_add[1] == 5,
+          "active assist stays latched by hysteresis and drops to the 90% tier");
+
+    in.cpu_base_target = 85;
+    out = policy.evaluate(assist, force, in, 5000 * ms);
+    check(out.assist_active[1], "assist remains active during the release delay");
+    out = policy.evaluate(assist, force, in, 9999 * ms);
+    check(out.assist_active[1], "assist waits the full 5 s release delay");
+    out = policy.evaluate(assist, force, in, 10000 * ms);
+    check(!out.assist_active[1] && out.assist_add[1] == 0,
+          "assist releases after 5 s below the hysteresis band");
+
+    // A stale auxiliary sensor is not low temperature: it must not start assist.
+    cfc::FanPolicy fresh_policy;
+    in = healthy_policy_input();
+    in.gpu_state = cfc::TempReadState::Stale;
+    out = fresh_policy.evaluate(assist, force, in, 0);
+    out = fresh_policy.evaluate(assist, force, in, 50000 * ms);
+    check(!out.assist_active[1], "stale auxiliary temperature cannot trigger Fan Assist");
+    in.curve_mode = false;
+    in.gpu_state = cfc::TempReadState::Fresh;
+    out = fresh_policy.evaluate(assist, force, in, 60000 * ms);
+    check(!out.assist_active[1], "Fan Assist is inert when curve mode is disabled");
+
+    // The opposite direction uses its own independent level settings.
+    cfc::FanPolicy reverse_policy;
+    cfc::FanAssistConfig reverse;
+    reverse.enabled = true;
+    reverse.cpu_to_gpu = false;
+    reverse.gpu_to_cpu_level3 = 11;
+    in = healthy_policy_input();
+    in.cpu_temp = 60;
+    in.gpu_temp = 90;
+    in.cpu_base_target = 40;
+    in.gpu_base_target = 100;
+    out = reverse_policy.evaluate(reverse, force, in, 0);
+    check(out.assist_add[0] == 0, "reverse assist has a trigger delay too");
+    out = reverse_policy.evaluate(reverse, force, in, 2000 * ms);
+    check(out.assist_active[0] && out.assist_add[0] == 11 && out.assist_add[1] == 0,
+          "GPU->CPU assist uses its independent PWM level");
+    auto stale_primary = in;
+    stale_primary.gpu_state = cfc::TempReadState::Stale;
+    out = reverse_policy.evaluate(reverse, force, stale_primary, 3100 * ms);
+    check(out.assist_active[0],
+          "a stale primary GPU reading does not instantly drop an active assist");
+
+    // Force Cooling: OR trigger, both-fan override, hysteresis and delays.
+    cfc::FanPolicy force_policy;
+    force.enabled = true;
+    in = healthy_policy_input();
+    in.gpu_state = cfc::TempReadState::Absent;
+    in.cpu_temp = 95;
+    out = force_policy.evaluate(assist, force, in, 20000 * ms);
+    check(!out.force_cooling, "Force Cooling waits for its trigger delay");
+    out = force_policy.evaluate(assist, force, in, 21000 * ms);
+    check(out.force_cooling, "CPU at its threshold activates Force Cooling after 1 s");
+    out = force_policy.evaluate(assist, force, in, 22000 * ms);
+    check(out.force_cooling, "Force Cooling stays active while temperature is high");
+
+    in.cpu_temp = 86; // above 90 - 5: not cool enough to start release
+    out = force_policy.evaluate(assist, force, in, 23000 * ms);
+    check(out.force_cooling, "Force Cooling hysteresis rejects 86 C");
+    in.cpu_temp = 85; // boundary is safe
+    out = force_policy.evaluate(assist, force, in, 24000 * ms);
+    check(out.force_cooling, "Force Cooling remains on at the start of release delay");
+    out = force_policy.evaluate(assist, force, in, 28999 * ms);
+    check(out.force_cooling, "Force Cooling waits the full release delay");
+    out = force_policy.evaluate(assist, force, in, 29000 * ms);
+    check(!out.force_cooling, "Force Cooling releases after 5 s at or below threshold-hysteresis");
+
+    // Stale CPU after activation: retain protection instead of treating null as cold.
+    cfc::FanPolicy stale_policy;
+    in = healthy_policy_input();
+    in.gpu_state = cfc::TempReadState::Absent;
+    in.cpu_temp = 95;
+    out = stale_policy.evaluate(assist, force, in, 0);
+    out = stale_policy.evaluate(assist, force, in, 1000 * ms);
+    check(out.force_cooling, "stale-policy test arms Force Cooling");
+    in.cpu_state = cfc::TempReadState::Stale;
+    in.cpu_temp = 70;
+    for (int step = 1; step <= 20; ++step)
+        out = stale_policy.evaluate(assist, force, in, 1000 * ms + step * 1000ULL * ms);
+    check(out.force_cooling, "a stale CPU reading never releases Force Cooling");
+
+    // A monitored but stale GPU also blocks release; an absent GPU does not.
+    cfc::FanPolicy gpu_stale_policy;
+    in = healthy_policy_input();
+    in.cpu_temp = 95;
+    in.gpu_temp = 50;
+    out = gpu_stale_policy.evaluate(assist, force, in, 0);
+    out = gpu_stale_policy.evaluate(assist, force, in, 1000 * ms);
+    in.cpu_temp = 70;
+    in.gpu_state = cfc::TempReadState::Stale;
+    for (int step = 1; step <= 20; ++step)
+        out = gpu_stale_policy.evaluate(assist, force, in, 1000 * ms + step * 1000ULL * ms);
+    check(out.force_cooling, "a stale GPU reading blocks Force Cooling release");
+    in.gpu_state = cfc::TempReadState::IdleKnown;
+    in.gpu_temp = 50;
+    out = gpu_stale_policy.evaluate(assist, force, in, 22000 * ms);
+    out = gpu_stale_policy.evaluate(assist, force, in, 27000 * ms);
+    check(!out.force_cooling, "a known-cool idle GPU permits late release");
+
+    force.enabled = false;
+    out = gpu_stale_policy.evaluate(assist, force, in, 28000 * ms);
+    check(!out.force_cooling, "disabling Force Cooling releases the override immediately");
+}
+
 void test_dts() {
     // The classic "100 - 21 = 79" case from the field: a 21 C margin on a
     // 100 C TjMax must read 79 C, not 21 C.
@@ -319,8 +588,10 @@ int main() {
     cfc::init_log((dir / "cfc_test.log").string());
 
     test_law();
+    test_configuration_boundaries();
     test_config(dir);
     test_curves(dir);
+    test_fan_policy();
     test_dts();
 
     std::printf("\n%s (%d failure%s)\n", g_failures == 0 ? "PASS" : "FAIL", g_failures,

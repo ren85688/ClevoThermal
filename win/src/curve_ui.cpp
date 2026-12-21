@@ -45,6 +45,8 @@ constexpr int ID_CHK_PCH = 4013;
 constexpr int ID_CHK_DISK = 4014;
 constexpr int ID_EDIT_PCH = 4015;
 constexpr int ID_EDIT_DISK = 4016;
+constexpr int ID_FAN_ASSIST = 4017;
+constexpr int ID_FORCE_COOLING = 4018;
 constexpr int ID_TABLE_BASE = 6000; // + row*2 + column (0 = CPU, 1 = GPU)
 
 constexpr int kTempMin = 30;
@@ -95,6 +97,8 @@ struct Editor {
     HWND chk_rate = nullptr;
     HWND chk_pch = nullptr;
     HWND chk_disk = nullptr;
+    HWND chk_assist = nullptr;
+    HWND chk_force = nullptr;
     HWND edit_pch = nullptr;
     HWND edit_disk = nullptr;
     HWND table_cpu[kTableRows]{};
@@ -418,8 +422,8 @@ void paint(HDC dc, Editor& ed, const RECT& rc) {
     text(dc, kTitle, title, ed.font_title, kText, DT_LEFT | DT_SINGLELINE | DT_TOP | DT_NOPREFIX);
 
     RECT hint{s(24), s(50), s(700), s(72)};
-    text(dc, L"拖动圆点调整；空白处双击添加；右键删除；悬停可预览。", hint, ed.font_small, kMuted,
-         DT_LEFT | DT_SINGLELINE | DT_TOP | DT_NOPREFIX);
+    text(dc, L"拖动圆点调整；空白处双击添加；右键删除；悬停可预览。联动/强制冷却参数见 curve.toml。",
+         hint, ed.font_small, kMuted, DT_LEFT | DT_SINGLELINE | DT_TOP | DT_NOPREFIX);
 
     // Row 1: safety temperature, sampling interval.
     RECT safety_label{s(24), s(498), s(124), s(522)};
@@ -574,6 +578,10 @@ bool save(Editor& ed) {
     ed.curves.show_power = ::SendMessageW(ed.chk_power, BM_GETCHECK, 0, 0) == BST_CHECKED;
     ed.curves.show_pch = ::SendMessageW(ed.chk_pch, BM_GETCHECK, 0, 0) == BST_CHECKED;
     ed.curves.show_disk = ::SendMessageW(ed.chk_disk, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    ed.curves.fan_assist.enabled =
+        ::SendMessageW(ed.chk_assist, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    ed.curves.force_cooling.enabled =
+        ::SendMessageW(ed.chk_force, BM_GETCHECK, 0, 0) == BST_CHECKED;
     const int pch_s = get_edit_int(ed.edit_pch);
     const int disk_s = get_edit_int(ed.edit_disk);
     if (pch_s < 1 || pch_s > 60 || disk_s < 1 || disk_s > 60) {
@@ -607,6 +615,10 @@ void sync_edits(Editor& ed) {
                    0);
     ::SendMessageW(ed.chk_pch, BM_SETCHECK, ed.curves.show_pch ? BST_CHECKED : BST_UNCHECKED, 0);
     ::SendMessageW(ed.chk_disk, BM_SETCHECK, ed.curves.show_disk ? BST_CHECKED : BST_UNCHECKED, 0);
+    ::SendMessageW(ed.chk_assist, BM_SETCHECK,
+                   ed.curves.fan_assist.enabled ? BST_CHECKED : BST_UNCHECKED, 0);
+    ::SendMessageW(ed.chk_force, BM_SETCHECK,
+                   ed.curves.force_cooling.enabled ? BST_CHECKED : BST_UNCHECKED, 0);
     set_edit_int(ed.edit_pch, ed.curves.pch_refresh_ms / 1000);
     set_edit_int(ed.edit_disk, ed.curves.disk_refresh_ms / 1000);
     refresh_table(ed);
@@ -673,6 +685,11 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                  s(600), s(44), s(24), ID_EDIT_DISK);
         mk_child(L"STATIC", L"秒（刷新间隔）", SS_LEFT, s(508), s(600), s(140), s(24), 0);
 
+        ed->chk_assist = mk_child(L"BUTTON", L"风扇联动辅助", BS_AUTOCHECKBOX, s(24), s(632),
+                                  s(170), s(24), ID_FAN_ASSIST);
+        ed->chk_force = mk_child(L"BUTTON", L"强制冷却（双风扇满速）", BS_AUTOCHECKBOX, s(220),
+                                 s(632), s(220), s(24), ID_FORCE_COOLING);
+
         for (int row = 0; row < kTableRows; row++) {
             const int y = s(143 + row * 30);
             ed->table_cpu[row] =
@@ -684,7 +701,7 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         auto button = [&](int id, const wchar_t* label, int x, int w) {
-            mk_child(L"BUTTON", label, WS_TABSTOP, s(x), s(644), s(w), s(32), id);
+            mk_child(L"BUTTON", label, WS_TABSTOP, s(x), s(672), s(w), s(32), id);
         };
         button(ID_SAVE, L"保存并应用", 24, 140);
         button(ID_DEFAULT, L"恢复默认", 176, 120);
@@ -694,7 +711,7 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         // Themed checkboxes paint an opaque white strip over the custom
         // background; the classic rendering honours WM_CTLCOLORBTN instead.
         for (HWND c : {ed->chk_enable, ed->chk_rate, ed->chk_rpm, ed->chk_power, ed->chk_pch,
-                   ed->chk_disk}) {
+                   ed->chk_disk, ed->chk_assist, ed->chk_force}) {
             if (c)
                 ::SetWindowTheme(c, L"", L"");
         }
@@ -717,7 +734,8 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         // painted background; blend them into the page colour instead.
         const int id = ::GetDlgCtrlID(reinterpret_cast<HWND>(lp));
         if (id == ID_ENABLE || id == ID_RPM || id == ID_POWER || id == ID_RATE ||
-            id == ID_CHK_PCH || id == ID_CHK_DISK) {
+            id == ID_CHK_PCH || id == ID_CHK_DISK || id == ID_FAN_ASSIST ||
+            id == ID_FORCE_COOLING) {
             HDC dc = reinterpret_cast<HDC>(wp);
             ::SetBkColor(dc, kBg);
             ::SetTextColor(dc, kText);
@@ -845,6 +863,8 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_RATE:
         case ID_CHK_PCH:
         case ID_CHK_DISK:
+        case ID_FAN_ASSIST:
+        case ID_FORCE_COOLING:
             return 0; // read on save
         default:
             return 0;
@@ -889,7 +909,7 @@ bool show_curve_editor(HWND owner, HINSTANCE inst, const std::wstring& path) {
         g_class_registered = true;
     }
 
-    RECT rc{0, 0, s(980), s(690)};
+    RECT rc{0, 0, s(980), s(720)};
     ::AdjustWindowRectEx(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_CONTROLPARENT);
     HWND hwnd = ::CreateWindowExW(WS_EX_CONTROLPARENT | WS_EX_DLGMODALFRAME, kClass, kTitle,
                                   WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT,
@@ -918,10 +938,6 @@ bool show_curve_editor(HWND owner, HINSTANCE inst, const std::wstring& path) {
 }
 
 } // namespace cfc
-
-
-
-
 
 
 

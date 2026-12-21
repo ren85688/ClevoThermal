@@ -1,5 +1,6 @@
 #include "curve.hpp"
 
+#include "config_util.hpp"
 #include "log.hpp"
 
 #include <toml.hpp>
@@ -61,10 +62,23 @@ std::optional<FanCurve> parse_curve(const toml::table& t, std::string_view name)
         auto speed = (*pair)[1].value<int64_t>();
         if (!temp || !speed)
             return std::nullopt;
-        c.points.emplace_back(static_cast<int>(*temp), static_cast<int>(*speed));
+        const auto checked_temp = checked_int(*temp, 0, 120);
+        const auto checked_speed = checked_int(*speed, 0, 100);
+        if (!checked_temp || !checked_speed) {
+            logf("[{}] curve point is outside temperature 0-120 C or speed 0-100%", name);
+            return std::nullopt;
+        }
+        c.points.emplace_back(*checked_temp, *checked_speed);
     }
-    if (auto s = t["safety_temp"].value<int64_t>())
-        c.safety_temp = static_cast<int>(*s);
+    if (t.contains("safety_temp")) {
+        const auto raw = t["safety_temp"].value<int64_t>();
+        const auto checked = raw ? checked_int(*raw, 0, 120) : std::nullopt;
+        if (!checked) {
+            logf("[{}] safety_temp must be an integer within 0-120 C", name);
+            return std::nullopt;
+        }
+        c.safety_temp = *checked;
+    }
     if (!validate(c, name))
         return std::nullopt;
     return c;
@@ -80,6 +94,74 @@ void write_curve(std::ostream& out, const char* name, const FanCurve& c) {
         out << "[" << c.points[i].first << ", " << c.points[i].second << "]";
     }
     out << "]\n";
+}
+
+bool read_optional_bool(const toml::table& t, std::string_view key, bool& out) {
+    if (!t.contains(key))
+        return true;
+    if (!t[key].is_boolean()) {
+        logf("curve.toml: '{}' must be a boolean", key);
+        return false;
+    }
+    out = *t[key].value<bool>();
+    return true;
+}
+
+bool read_optional_int(const toml::table& t, std::string_view key, int low, int high, int& out) {
+    if (!t.contains(key))
+        return true;
+    const auto raw = t[key].value<int64_t>();
+    const auto checked = raw ? checked_int(*raw, low, high) : std::nullopt;
+    if (!checked) {
+        logf("curve.toml: '{}' must be an integer within {}-{}", key, low, high);
+        return false;
+    }
+    out = *checked;
+    return true;
+}
+
+bool parse_assist(const toml::table& t, FanAssistConfig& c) {
+    const bool ok =
+        read_optional_bool(t, "enabled", c.enabled) &&
+        read_optional_bool(t, "cpu_to_gpu", c.cpu_to_gpu) &&
+        read_optional_bool(t, "gpu_to_cpu", c.gpu_to_cpu) &&
+        read_optional_int(t, "cpu_temp_trigger", 0, 120, c.cpu_temp_trigger) &&
+        read_optional_int(t, "gpu_temp_trigger", 0, 120, c.gpu_temp_trigger) &&
+        read_optional_int(t, "cpu_duty_trigger", 1, 100, c.cpu_duty_trigger) &&
+        read_optional_int(t, "gpu_duty_trigger", 1, 100, c.gpu_duty_trigger) &&
+        read_optional_int(t, "gpu_assist_max_temp", 0, 120, c.gpu_assist_max_temp) &&
+        read_optional_int(t, "cpu_assist_max_temp", 0, 120, c.cpu_assist_max_temp) &&
+        read_optional_int(t, "level2_duty", 1, 100, c.level2_duty) &&
+        read_optional_int(t, "level3_duty", 1, 100, c.level3_duty) &&
+        read_optional_int(t, "cpu_to_gpu_level1", 0, 50, c.cpu_to_gpu_level1) &&
+        read_optional_int(t, "cpu_to_gpu_level2", 0, 50, c.cpu_to_gpu_level2) &&
+        read_optional_int(t, "cpu_to_gpu_level3", 0, 50, c.cpu_to_gpu_level3) &&
+        read_optional_int(t, "gpu_to_cpu_level1", 0, 50, c.gpu_to_cpu_level1) &&
+        read_optional_int(t, "gpu_to_cpu_level2", 0, 50, c.gpu_to_cpu_level2) &&
+        read_optional_int(t, "gpu_to_cpu_level3", 0, 50, c.gpu_to_cpu_level3) &&
+        read_optional_int(t, "trigger_delay_ms", 0, 600000, c.trigger_delay_ms) &&
+        read_optional_int(t, "release_delay_ms", 0, 600000, c.release_delay_ms) &&
+        read_optional_int(t, "release_hysteresis", 0, 30, c.release_hysteresis);
+    if (!ok || !valid_fan_assist(c)) {
+        log("curve.toml: [fan_assist] is invalid (check level ordering and thresholds)");
+        return false;
+    }
+    return true;
+}
+
+bool parse_force_cooling(const toml::table& t, ForceCoolingConfig& c) {
+    const bool ok =
+        read_optional_bool(t, "enabled", c.enabled) &&
+        read_optional_int(t, "cpu_temp", 0, 150, c.cpu_temp) &&
+        read_optional_int(t, "gpu_temp", 0, 150, c.gpu_temp) &&
+        read_optional_int(t, "hysteresis", 0, 50, c.hysteresis) &&
+        read_optional_int(t, "trigger_delay_ms", 0, 600000, c.trigger_delay_ms) &&
+        read_optional_int(t, "release_delay_ms", 0, 600000, c.release_delay_ms);
+    if (!ok || !valid_force_cooling(c)) {
+        log("curve.toml: [force_cooling] is invalid");
+        return false;
+    }
+    return true;
 }
 
 } // namespace
@@ -211,35 +293,27 @@ std::optional<Curves> load_curves(const std::string& path) {
     if (auto ev = root["enabled"].value<bool>(); ev && root["enabled"].is_boolean())
         c.enabled = *ev;
 
-    if (auto iv = root["interval"].value<int64_t>())
-        c.interval_sec = static_cast<int>(*iv);
-    if (auto tv = root["transition"].value<int64_t>())
-        c.transition_c = static_cast<int>(*tv);
-    if (auto uv = root["up_rate"].value<int64_t>())
-        c.up_rate = static_cast<int>(*uv);
-    if (auto dv = root["down_rate"].value<int64_t>())
-        c.down_rate = static_cast<int>(*dv);
-    if (auto rl = root["rate_limit"].value<bool>(); rl && root["rate_limit"].is_boolean())
-        c.rate_limit = *rl;
-    if (auto kv = root["tick_ms"].value<int64_t>())
-        c.tick_ms = static_cast<int>(*kv);
-    // Older files used one flag for both; honour it, then let the newer keys win.
+    // Older files used one flag for both; apply it before the newer keys so
+    // explicit show_rpm/show_power values win when both are present.
     if (auto sv = root["show_details"].value<bool>(); sv && root["show_details"].is_boolean()) {
         c.show_rpm = *sv;
         c.show_power = *sv;
     }
-    if (auto rv = root["show_rpm"].value<bool>(); rv && root["show_rpm"].is_boolean())
-        c.show_rpm = *rv;
-    if (auto pv = root["show_power"].value<bool>(); pv && root["show_power"].is_boolean())
-        c.show_power = *pv;
-    if (auto v = root["show_pch"].value<bool>(); v && root["show_pch"].is_boolean())
-        c.show_pch = *v;
-    if (auto v = root["show_disk"].value<bool>(); v && root["show_disk"].is_boolean())
-        c.show_disk = *v;
-    if (auto v = root["pch_refresh_ms"].value<int64_t>())
-        c.pch_refresh_ms = static_cast<int>(*v);
-    if (auto v = root["disk_refresh_ms"].value<int64_t>())
-        c.disk_refresh_ms = static_cast<int>(*v);
+    if (!read_optional_int(root, "interval", 1, 10, c.interval_sec) ||
+        !read_optional_int(root, "transition", 0, 20, c.transition_c) ||
+        !read_optional_int(root, "up_rate", 1, 100, c.up_rate) ||
+        !read_optional_int(root, "down_rate", 1, 100, c.down_rate) ||
+        !read_optional_bool(root, "rate_limit", c.rate_limit) ||
+        !read_optional_int(root, "tick_ms", 50, 1000, c.tick_ms) ||
+        !read_optional_bool(root, "show_rpm", c.show_rpm) ||
+        !read_optional_bool(root, "show_power", c.show_power) ||
+        !read_optional_bool(root, "show_pch", c.show_pch) ||
+        !read_optional_bool(root, "show_disk", c.show_disk) ||
+        !read_optional_int(root, "pch_refresh_ms", 500, 60000, c.pch_refresh_ms) ||
+        !read_optional_int(root, "disk_refresh_ms", 500, 60000, c.disk_refresh_ms)) {
+        errorf("{} contains an out-of-range or mistyped setting", path);
+        return std::nullopt;
+    }
 
     // Files written before settings_version existed carry the old default
     // (both shown). Apply the new default once, so updating actually hides the
@@ -247,29 +321,6 @@ std::optional<Curves> load_curves(const std::string& path) {
     if (!root.contains("settings_version")) {
         c.show_rpm = false;
         c.show_power = false;
-    }
-
-    if (c.interval_sec < 1 || c.interval_sec > 10) {
-        errorf("{}: interval must be 1-10 s, got {}", path, c.interval_sec);
-        return std::nullopt;
-    }
-    if (c.transition_c < 0 || c.transition_c > 20) {
-        errorf("{}: transition must be 0-20 C, got {}", path, c.transition_c);
-        return std::nullopt;
-    }
-    if (c.up_rate < 1 || c.up_rate > 100 || c.down_rate < 1 || c.down_rate > 100) {
-        errorf("{}: up_rate/down_rate must be 1-100 %/s, got {}/{}", path, c.up_rate,
-               c.down_rate);
-        return std::nullopt;
-    }
-    if (c.tick_ms < 50 || c.tick_ms > 1000) {
-        errorf("{}: tick_ms must be 50-1000 ms, got {}", path, c.tick_ms);
-        return std::nullopt;
-    }
-    if (c.pch_refresh_ms < 500 || c.pch_refresh_ms > 60000 || c.disk_refresh_ms < 500 ||
-        c.disk_refresh_ms > 60000) {
-        errorf("{}: pch_refresh_ms/disk_refresh_ms must be 500-60000", path);
-        return std::nullopt;
     }
 
     auto* cpu = root["cpu"].as_table();
@@ -286,6 +337,21 @@ std::optional<Curves> load_curves(const std::string& path) {
     }
     c.cpu = std::move(*pc);
     c.gpu = std::move(*pg);
+
+    if (root.contains("fan_assist")) {
+        const auto* assist = root["fan_assist"].as_table();
+        if (!assist || !parse_assist(*assist, c.fan_assist)) {
+            errorf("{} contains an invalid [fan_assist] section", path);
+            return std::nullopt;
+        }
+    }
+    if (root.contains("force_cooling")) {
+        const auto* force = root["force_cooling"].as_table();
+        if (!force || !parse_force_cooling(*force, c.force_cooling)) {
+            errorf("{} contains an invalid [force_cooling] section", path);
+            return std::nullopt;
+        }
+    }
     return c;
 }
 
@@ -300,6 +366,11 @@ bool save_curves(const std::string& path, const Curves& curves) {
         curves.down_rate > 100)
         return false;
     if (curves.tick_ms < 50 || curves.tick_ms > 1000)
+        return false;
+    if (curves.pch_refresh_ms < 500 || curves.pch_refresh_ms > 60000 ||
+        curves.disk_refresh_ms < 500 || curves.disk_refresh_ms > 60000)
+        return false;
+    if (!valid_fan_assist(curves.fan_assist) || !valid_force_cooling(curves.force_cooling))
         return false;
 
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
@@ -325,6 +396,36 @@ bool save_curves(const std::string& path, const Curves& curves) {
     out << "disk_refresh_ms = " << curves.disk_refresh_ms << "\n";
     write_curve(out, "cpu", curves.cpu);
     write_curve(out, "gpu", curves.gpu);
+    const auto& a = curves.fan_assist;
+    out << "\n[fan_assist]\n";
+    out << "enabled = " << (a.enabled ? "true" : "false") << "\n";
+    out << "cpu_to_gpu = " << (a.cpu_to_gpu ? "true" : "false") << "\n";
+    out << "gpu_to_cpu = " << (a.gpu_to_cpu ? "true" : "false") << "\n";
+    out << "cpu_temp_trigger = " << a.cpu_temp_trigger << "\n";
+    out << "gpu_temp_trigger = " << a.gpu_temp_trigger << "\n";
+    out << "cpu_duty_trigger = " << a.cpu_duty_trigger << "\n";
+    out << "gpu_duty_trigger = " << a.gpu_duty_trigger << "\n";
+    out << "gpu_assist_max_temp = " << a.gpu_assist_max_temp << "\n";
+    out << "cpu_assist_max_temp = " << a.cpu_assist_max_temp << "\n";
+    out << "level2_duty = " << a.level2_duty << "\n";
+    out << "level3_duty = " << a.level3_duty << "\n";
+    out << "cpu_to_gpu_level1 = " << a.cpu_to_gpu_level1 << "\n";
+    out << "cpu_to_gpu_level2 = " << a.cpu_to_gpu_level2 << "\n";
+    out << "cpu_to_gpu_level3 = " << a.cpu_to_gpu_level3 << "\n";
+    out << "gpu_to_cpu_level1 = " << a.gpu_to_cpu_level1 << "\n";
+    out << "gpu_to_cpu_level2 = " << a.gpu_to_cpu_level2 << "\n";
+    out << "gpu_to_cpu_level3 = " << a.gpu_to_cpu_level3 << "\n";
+    out << "trigger_delay_ms = " << a.trigger_delay_ms << "\n";
+    out << "release_delay_ms = " << a.release_delay_ms << "\n";
+    out << "release_hysteresis = " << a.release_hysteresis << "\n";
+    const auto& f = curves.force_cooling;
+    out << "\n[force_cooling]\n";
+    out << "enabled = " << (f.enabled ? "true" : "false") << "\n";
+    out << "cpu_temp = " << f.cpu_temp << "\n";
+    out << "gpu_temp = " << f.gpu_temp << "\n";
+    out << "hysteresis = " << f.hysteresis << "\n";
+    out << "trigger_delay_ms = " << f.trigger_delay_ms << "\n";
+    out << "release_delay_ms = " << f.release_delay_ms << "\n";
     return static_cast<bool>(out);
 }
 

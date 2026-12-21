@@ -2,6 +2,8 @@
 // control loop when enabled. Stored in curve.toml next to config.toml.
 #pragma once
 
+#include "fan_policy.hpp"
+
 #include <optional>
 #include <string>
 #include <utility>
@@ -72,6 +74,12 @@ struct Curves {
     bool show_disk = true;
     int pch_refresh_ms = 2000;
     int disk_refresh_ms = 5000;
+
+    // Optional policy layer applied after the curves. Both default off so
+    // upgrading does not change fan behaviour. Stored in curve.toml beside the
+    // curve tuning and editable as switches in the curve window.
+    FanAssistConfig fan_assist;
+    ForceCoolingConfig force_cooling;
 };
 
 Curves default_curves();

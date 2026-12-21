@@ -154,9 +154,11 @@ void Control::sampler_loop(std::stop_token stop) {
         last_tp = now_tp;
 
         int cpu_temp_now = last_cpu_temp_;
+        bool cpu_temp_fresh = false;
         if (auto t = sensors_.cpu_temp_c()) {
             last_cpu_temp_ = *t;
             cpu_temp_now = *t;
+            cpu_temp_fresh = true;
         }
         cpu_hist_.push(cpu_power);
 
@@ -171,6 +173,7 @@ void Control::sampler_loop(std::stop_token stop) {
         bool fresh_reading = false;
         bool timeout_now = false;
         int util = 0;
+        TempReadState gpu_read_state = TempReadState::Absent;
 
         if (sensors_.gpu_present()) {
             const bool pausing = pause_until_ns_.has_value() && now_ns < *pause_until_ns_;
@@ -185,6 +188,7 @@ void Control::sampler_loop(std::stop_token stop) {
                 // the Linux runtime_status read. So fan 2 temporarily follows the
                 // CPU-only table instead of steering on a frozen GPU reading.
                 used_real_gpu = false;
+                gpu_read_state = have_gpu_ ? TempReadState::IdleKnown : TempReadState::Stale;
             } else {
                 GpuMeter m{};
                 const auto st = sensors_.gpu_meter(&m);
@@ -194,14 +198,17 @@ void Control::sampler_loop(std::stop_token stop) {
                     have_gpu_ = true;
                     fresh_reading = true;
                     util = m.util_pct;
+                    gpu_read_state = TempReadState::Fresh;
                 } else if (st == QueryStatus::Timeout) {
                     // A timeout is a late reading, not a broken one: this cycle
                     // reuses the last good values.
                     timeout_now = true;
                     if (have_gpu_)
                         fresh_reading = true;
+                    gpu_read_state = TempReadState::Stale;
                 } else {
                     debug("nvidia-smi query failed; keeping last reading");
+                    gpu_read_state = TempReadState::Stale;
                 }
                 used_real_gpu = have_gpu_;
 
@@ -223,6 +230,7 @@ void Control::sampler_loop(std::stop_token stop) {
                         logf("GPU has no client processes: pausing nvidia-smi for {} s",
                              cfg_.gpu_detect.delay_ms / 1000);
                         used_real_gpu = false;
+                        gpu_read_state = TempReadState::IdleKnown;
                     }
                 }
             }
@@ -250,9 +258,36 @@ void Control::sampler_loop(std::stop_token stop) {
             prev_timeout_ = timeout_now;
         }
 
+        // The policy sees unassisted/unforced targets reported by the fan
+        // threads. Reading base_target here is intentional: assist must not feed
+        // on its own PWM boost and keep itself latched forever.
+        int cpu_base_target = 0;
+        int gpu_base_target = 0;
+        {
+            std::lock_guard lock(mu_);
+            cpu_base_target = snap_.fans[0].base_target;
+            gpu_base_target = snap_.fans[1].base_target;
+        }
+        PolicyOutput policy_out;
+        if (curves_) {
+            FanPolicyInput policy_in;
+            policy_in.curve_mode = curve_mode;
+            policy_in.cpu_state = cpu_temp_fresh ? TempReadState::Fresh : TempReadState::Stale;
+            policy_in.gpu_state = gpu_read_state;
+            policy_in.cpu_temp = cpu_temp_now;
+            policy_in.gpu_temp = last_gpu_temp_;
+            policy_in.cpu_base_target = cpu_base_target;
+            policy_in.gpu_base_target = gpu_base_target;
+            policy_out = fan_policy_.evaluate(curves_->fan_assist, curves_->force_cooling, policy_in,
+                                               now_ns);
+        } else {
+            fan_policy_.reset();
+        }
+
         Snapshot next;
         next.gpu_mode = used_real_gpu;
         next.gpu_present = sensors_.gpu_present();
+        next.policy = policy_out;
 
         next.fans[0].temp = cpu_temp_now;
         next.fans[0].avg_power = cpu_hist_.average_tail(cpu_window);
@@ -275,7 +310,6 @@ void Control::sampler_loop(std::stop_token stop) {
         // Curve mode: hand each fan the table that applies to it. Fan 2 follows
         // the GPU curve while the dGPU drives it and the CPU curve when it is in
         // CPU-only mode, so a machine without a dGPU still has a sensible curve.
-        const bool curve_mode = curves_ != nullptr && curves_->enabled;
         if (curve_mode) {
             next.fans[0].curve = &curves_->cpu;
             next.fans[0].curve_target = curves_->cpu.speed_at(cpu_temp_now);
@@ -288,6 +322,8 @@ void Control::sampler_loop(std::stop_token stop) {
             // The fan threads own speed; keep what they last wrote.
             next.fans[0].speed = snap_.fans[0].speed;
             next.fans[1].speed = snap_.fans[1].speed;
+            next.fans[0].base_target = snap_.fans[0].base_target;
+            next.fans[1].base_target = snap_.fans[1].base_target;
             snap_ = next;
             ++snapshot_seq_;
         }
@@ -314,6 +350,7 @@ void Control::fan_loop(std::stop_token stop, int fan) {
     {
         std::lock_guard lock(mu_);
         snap_.fans[index].speed = cur_speed;
+        snap_.fans[index].base_target = cur_speed;
     }
 
     auto last_tick = std::chrono::steady_clock::now();
@@ -327,6 +364,7 @@ void Control::fan_loop(std::stop_token stop, int fan) {
 
     while (!stop.stop_requested()) {
         FanInput in;
+        PolicyOutput policy;
         bool woken_by_sample = false;
         const bool had_periodic_wait = periodic_wait.has_value();
         {
@@ -341,6 +379,7 @@ void Control::fan_loop(std::stop_token stop, int fan) {
             woken_by_sample = snapshot_seq_ != seen_seq;
             seen_seq = snapshot_seq_;
             in = snap_.fans[index];
+            policy = snap_.policy;
         }
 
         const auto now = std::chrono::steady_clock::now();
@@ -357,8 +396,8 @@ void Control::fan_loop(std::stop_token stop, int fan) {
         // max_speed is a hard ceiling. A floor above it is possible in a
         // hand-written config; the ceiling wins so clamp() never gets low > high.
         const int max_speed = p.max_speed;
-        int target = cur_speed;
-        int desired = cur_speed;
+        int base_target = cur_speed;
+        bool curve_safety = false;
 
         if (in.curve != nullptr) {
             // Curve mode: the temperature selects the duty directly. The slew
@@ -367,57 +406,74 @@ void Control::fan_loop(std::stop_token stop, int fan) {
             // made a 60% jump take half a minute. safety_temp jumps to 100%
             // without any limiting.
             const int hysteresis = curves_->transition_c;
-            const bool safety = in.temp >= in.curve->safety_temp;
+            curve_safety = in.temp >= in.curve->safety_temp;
             const bool big_enough = !have_curve_temp_[index] || hysteresis == 0 ||
                                     std::abs(in.temp - last_curve_temp_[index]) >= hysteresis;
 
-            if (safety || big_enough) {
-                target = safety ? 100 : in.curve->speed_at(in.temp);
+            if (curve_safety || big_enough) {
+                base_target = curve_safety ? 100 : in.curve->speed_at(in.temp);
                 last_curve_temp_[index] = in.temp;
                 have_curve_temp_[index] = true;
-                curve_target_[index] = target;
+                curve_target_[index] = base_target;
                 have_curve_target_[index] = true;
             } else if (have_curve_target_[index]) {
                 // Inside the hysteresis band: keep moving toward the target the
                 // curve produced last time. Freezing at the current duty here was
                 // a bug: the fan stopped after one step until the temperature
                 // moved by another whole transition band.
-                target = curve_target_[index];
+                base_target = curve_target_[index];
             }
 
-            desired = std::clamp(target, 0, max_speed);
-            target = desired;
-            if (!safety && curves_->rate_limit)
-                target = slew_step(cur_speed, target, curves_->up_rate, curves_->down_rate, dt);
-
-            if (target != cur_speed)
-                debugf("fan {}: {} -> {} curve-driven (temp {}, safety {}, dt {:.2f}s)", fan,
-                       cur_speed, target, in.temp, in.curve->safety_temp, dt);
+            base_target = std::clamp(base_target, 0, max_speed);
         } else {
             const int min_speed =
                 std::min(lookup_min_speed(p.min_speed_list, in.avg_power), max_speed);
 
             if (cur_speed < min_speed) {
                 // Rule 1: never sit below the current allowed floor.
-                target = std::min(cur_speed + p.step, min_speed);
+                base_target = std::min(cur_speed + p.step, min_speed);
                 debugf("fan {}: {} -> {} min-driven (temp {}, pwr {:.1f}, min {}, max {})", fan,
-                       cur_speed, target, in.temp, in.avg_power, min_speed, max_speed);
+                       cur_speed, base_target, in.temp, in.avg_power, min_speed, max_speed);
             } else {
                 // Rule 2: move toward the target temperature band.
                 if (in.temp > p.target_temp + p.temp_offset)
-                    target = cur_speed + p.step;
+                    base_target = cur_speed + p.step;
                 else if (in.temp < p.target_temp - p.temp_offset)
-                    target = cur_speed - p.step;
-                target = std::clamp(target, min_speed, max_speed);
+                    base_target = cur_speed - p.step;
+                base_target = std::clamp(base_target, min_speed, max_speed);
 
-                if (target != cur_speed) {
-                    const int delta = target - cur_speed;
+                if (base_target != cur_speed) {
+                    const int delta = base_target - cur_speed;
                     debugf("fan {}: {} -> {} {}{} temp-driven (temp {}, pwr {:.1f}, min {}, max {})",
-                           fan, cur_speed, target, delta > 0 ? "+" : "-", std::abs(delta), in.temp,
-                           in.avg_power, min_speed, max_speed);
+                           fan, cur_speed, base_target, delta > 0 ? "+" : "-", std::abs(delta),
+                           in.temp, in.avg_power, min_speed, max_speed);
                 }
             }
         }
+
+        // Unified policy layer: Fan Assist can only raise the curve target;
+        // Force Cooling overrides both fans to legal 100% and bypasses slew.
+        int final_desired = base_target;
+        int target = base_target;
+        if (policy.force_cooling) {
+            final_desired = 100;
+            target = 100;
+        } else {
+            final_desired =
+                std::clamp(base_target + policy.assist_add[index], 0, max_speed);
+            target = final_desired;
+            if (in.curve != nullptr && !curve_safety && curves_->rate_limit)
+                target = slew_step(cur_speed, target, curves_->up_rate, curves_->down_rate, dt);
+        }
+
+        if (in.curve != nullptr && target != cur_speed)
+            debugf("fan {}: {} -> {} curve-driven (temp {}, safety {}, dt {:.2f}s, assist +{}, "
+                   "force {})",
+                   fan, cur_speed, target, in.temp, in.curve->safety_temp, dt,
+                   policy.assist_add[index], policy.force_cooling);
+        else if (!in.curve && target != cur_speed && target != base_target)
+            debugf("fan {}: base {} + assist {} -> {}", fan, base_target, policy.assist_add[index],
+                   target);
 
         if (target != cur_speed && now >= write_pause_until) {
             // Only advance the applied speed after the EC accepted the write.
@@ -434,10 +490,11 @@ void Control::fan_loop(std::stop_token stop, int fan) {
         {
             std::lock_guard lock(mu_);
             snap_.fans[index].speed = cur_speed;
+            snap_.fans[index].base_target = base_target;
         }
 
         if (in.curve != nullptr) {
-            if (desired == cur_speed) {
+            if (final_desired == cur_speed) {
                 periodic_wait.reset();
             } else if (now < write_pause_until) {
                 periodic_wait = std::max(

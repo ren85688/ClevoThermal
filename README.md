@@ -105,10 +105,85 @@ temp_source="auto"   # auto（MSR 优先，失败用 EC）/ pawnio / wmi
 pcie_saving=false    # 南桥（PCH）降温开关状态，启动时自动恢复
 ```
 
-风扇曲线与温度显示设置保存在 `curve.toml`。
+风扇曲线、温度显示和两个风扇策略的开关保存在 `curve.toml`。
 
 各风扇配置里的 `power_sample_count` 是功耗平均窗口，范围 1–120（默认 5）；
 历史数据用固定容量的环形缓冲保存，超出上限的配置会在启动时被拒绝。
+
+## 风扇联动辅助与强制冷却（v2.9）
+
+两个功能都默认关闭，升级不会改变原来的风扇行为。它们在“曲线风扇”窗口里各有一个独立开关；
+更细的参数直接编辑 `curve.toml` 的 `[fan_assist]` / `[force_cooling]` 后保存并重载即可。
+
+### 风扇联动辅助（Fan Assist）
+
+当一侧热源温度高、对应风扇的基础目标已经接近满转，而另一侧热源仍然较凉时，给较凉一侧的
+风扇额外增加 PWM 百分点，帮助整机排热。它只增加自己的曲线目标，不会降低原本的曲线要求。
+
+- 依赖曲线模式（`enabled=true`）；原始 `config.toml` 控制律下此功能不生效。
+- `cpu_to_gpu`、`gpu_to_cpu` 可分别关闭两个方向，两个方向的补偿幅度也各自配置。
+- 触发要求：主热源温度与主风扇“未叠加联动的目标转速”达到阈值、辅助热源温度有效且不高于上限，
+  条件持续 `trigger_delay_ms`。辅助温度失效时不会把它当作低温来触发。
+- 开启后使用 `release_hysteresis` 保持；条件解除并持续 `release_delay_ms` 才关闭。
+- 默认在目标 ≥90% 加一级、≥95% 加二级、≥100% 加三级；最终 PWM 不超过 `max_speed` 和 100%。
+
+默认参数（`curve.toml`）：
+
+```toml
+[fan_assist]
+enabled = false
+cpu_to_gpu = true
+gpu_to_cpu = true
+cpu_temp_trigger = 85      # CPU 热源温度 °C
+gpu_temp_trigger = 78      # GPU 热源温度 °C
+cpu_duty_trigger = 90      # CPU 风扇未辅助目标 %
+gpu_duty_trigger = 90      # GPU 风扇未辅助目标 %
+gpu_assist_max_temp = 70   # CPU→GPU 辅助时 GPU 温度上限 °C
+cpu_assist_max_temp = 70   # GPU→CPU 辅助时 CPU 温度上限 °C
+level2_duty = 95
+level3_duty = 100
+cpu_to_gpu_level1 = 5      # 百分点，下同
+cpu_to_gpu_level2 = 10
+cpu_to_gpu_level3 = 15
+gpu_to_cpu_level1 = 5
+gpu_to_cpu_level2 = 10
+gpu_to_cpu_level3 = 15
+trigger_delay_ms = 2000
+release_delay_ms = 5000
+release_hysteresis = 5     # 主风扇占空比与主热源温度的解除回差
+```
+
+### 强制冷却（Force Cooling）
+
+CPU 或 GPU **任一**有效温度达到阈值并持续 `trigger_delay_ms` 后，两个风扇都请求 100% PWM；
+触发时绕过普通升降速限制。退出需要所有实际存在的热源持续 `release_delay_ms` 都降到
+“阈值 − `hysteresis`”以下。
+
+- 默认 CPU 90°C、GPU 85°C，回差 5°C，触发延迟 1 秒、解除延迟 5 秒。
+- CPU 读取失效会保守地保持已开启的强制冷却，不把失效当成低温；存在 GPU 但读取失效时同样不会解除。
+  没有独显时不要求 GPU 读数；因空闲检测主动暂停 nvidia-smi 时，其最后一次低温读数仍可用于解除判断。
+- 强制 100% 是保护性覆盖，优先于 `max_speed` 和普通升降速；后端仍只会收到合法的 0–100% 请求。
+- 关闭开关（或重载为 `enabled=false`）会立即取消覆盖，之后回到普通曲线控制。
+- 激活时主界面状态会显示「强制冷却」，底部状态栏与托盘提示也会标注；Fan Assist 激活时显示「联动辅助」。
+
+```toml
+[force_cooling]
+enabled = false
+cpu_temp = 90
+gpu_temp = 85
+hysteresis = 5
+trigger_delay_ms = 1000
+release_delay_ms = 5000
+```
+
+两个策略由同一个纯策略层统一计算，先得到未辅助的风扇目标，再叠加联动补偿，最后应用强制冷却
+覆盖；不会各自直接写 EC。新策略的实际温控效果和阈值适配仍应在对应机型上验证。
+
+## 健壮性与后台采集（v2.9）
+
+- 配置中的整数先按原始 `int64_t` 检查范围，再转成 `int`；浮点时间先检查上下限再换算毫秒。
+- 磁盘枚举时间与温度采样时间分开：没有可读温度的磁盘时每 30 秒才重新枚举一次，不再随每次刷新重扫。
+- PCH、硬盘温度和 PCIe 省电状态由独立后台显示线程采集，UI 只绘制快照；窗口隐藏时该线程不轮询。
 
 ## 性能与资源优化（v2.8）
 
@@ -119,7 +194,7 @@ pcie_saving=false    # 南桥（PCH）降温开关状态，启动时自动恢复
 - 缓存磁盘枚举与型号，改用固定栈缓冲区；功耗历史与主界面绘制减少动态分配。
 - PawnIO、AcpiBridge、DCHU、MSR/PCH 和曲线编辑器字体等资源补齐失败/退出清理。
 
-完整改动、明确未做的事项与验证方式见 [v2.8 更新记录](win/CHANGELOG-Windows.md)。
+完整改动、明确未做的事项与验证方式见 [更新记录](win/CHANGELOG-Windows.md)。
 这些改动没有改动默认温控策略；CPU `auto` 仍会同时读取 Package 和最热核心温度。
 
 ## 从源码构建
@@ -170,7 +245,7 @@ WMI 方法号与返回格式依 BIOS 版本而变，其他机型请先跑 `/prob
 
 ## 作者
 
-**浮生如梦三千** — Windows 移植与维护（WMI 后端、界面、PCH / 硬盘温度功能）。当前版本 **v2.8.0**。
+**浮生如梦三千** — Windows 移植与维护（WMI 后端、界面、PCH / 硬盘温度功能）。当前版本 **v2.9.0**。
 
 ## 致谢与协议来源
 

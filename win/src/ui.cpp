@@ -11,6 +11,7 @@
 #include "curve.hpp"
 #include "curve_ui.hpp"
 #include "disk.hpp"
+#include "display_sensors.hpp"
 #include "engine.hpp"
 #include "log.hpp"
 #include "pch.hpp"
@@ -30,6 +31,7 @@
 #include <cstdio>
 #include <cwchar>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -37,7 +39,7 @@ namespace {
 
 constexpr wchar_t kClassName[] = L"CfcMainWnd";
 constexpr wchar_t kAppName[] = L"Clevo 风扇控制";
-constexpr wchar_t kAppVersion[] = L"2.8.0";
+constexpr wchar_t kAppVersion[] = L"2.9.0";
 constexpr wchar_t kTaskName[] = L"ClevoFanControl";
 constexpr wchar_t kMutexName[] = L"ClevoFanControl.Win.3";
 
@@ -111,16 +113,9 @@ std::wstring g_exe_path;
 float g_scale = 1.0f;
 bool g_show_pch = true;
 bool g_show_disk = true;
-int g_pch_refresh_ms = 2000;
-int g_disk_refresh_ms = 5000;
-int g_pch_c = 0;
-bool g_pch_ok = false;
-std::vector<cfc::disk::DiskTemp> g_disks;
-ULONGLONG g_pch_at = 0;
-ULONGLONG g_disk_at = 0;
+std::unique_ptr<cfc::DisplaySensors> g_display;
 RECT g_auto_rect{};
 RECT g_pcie_rect{};
-bool g_pcie_on = false;
 bool g_pcie_wanted = false;
 bool g_pcie_restore_scheduled = false;
 HWND g_tooltip = nullptr;
@@ -469,7 +464,7 @@ void draw_toggle(HDC dc, RECT r, bool checked, const wchar_t* label) {
               DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
 }
 
-void paint_temps(HDC dc, RECT r) {
+void paint_temps(HDC dc, RECT r, const cfc::DisplaySnapshot& display) {
     struct Cell {
         std::wstring label;
         bool ok;
@@ -478,14 +473,14 @@ void paint_temps(HDC dc, RECT r) {
     std::array<Cell, 4> cells{};
     int cell_count = 0;
     if (g_show_pch)
-        cells[cell_count++] = {L"PCH（南桥）", g_pch_ok, g_pch_c};
+        cells[cell_count++] = {L"PCH（南桥）", display.pch_ok, display.pch_c};
     if (g_show_disk) {
-        for (const auto& d : g_disks) {
+        for (const auto& d : display.disks) {
             if (cell_count >= static_cast<int>(cells.size()))
                 break;
             cells[cell_count++] = {d.model.empty() ? L"硬盘" : d.model, true, d.celsius};
         }
-        if (g_disks.empty() && cell_count < static_cast<int>(cells.size()))
+        if (display.disks.empty() && cell_count < static_cast<int>(cells.size()))
             cells[cell_count++] = {L"硬盘", false, 0};
     }
     if (cell_count == 0)
@@ -520,24 +515,36 @@ void paint(HDC dc, const RECT& rc) {
         g_machine.empty() ? L"双风扇自动调速" : g_machine + L" · 双风扇自动调速";
     draw_text(dc, subtitle, sub, g_font_sub, kMuted);
 
-    // Status pill.
-    const std::wstring status =
-        g_starting ? L"启动中…" : g_error ? L"错误" : g_paused ? L"已暂停" : L"运行中";
-    const COLORREF pill = g_error ? kRed : (g_paused || g_starting) ? kMuted : kGreen;
+    const cfc::Snapshot snap = g_engine.snapshot();
+    const cfc::DisplaySnapshot display =
+        g_display ? g_display->snapshot() : cfc::DisplaySnapshot{};
+    const bool running = g_engine.running() && !g_error && !g_starting;
+    const bool forced = running && snap.policy.force_cooling;
+    const bool assisted =
+        running && !forced && (snap.policy.assist_active[0] || snap.policy.assist_active[1]);
+
+    // Status pill. Force Cooling is intentionally visible: it explains why both
+    // fans may jump to full speed despite a cool secondary heat source.
+    const std::wstring status = g_starting   ? L"启动中…"
+                                : g_error    ? L"错误"
+                                : g_paused   ? L"已暂停"
+                                : forced     ? L"强制冷却"
+                                : assisted   ? L"联动辅助"
+                                             : L"运行中";
+    const COLORREF pill =
+        g_error ? kRed : (g_paused || g_starting) ? kMuted : forced ? kOrange : assisted ? kAccent : kGreen;
     const int pill_w = s(88);
     RECT pill_rect{rc.right - s(20) - pill_w, s(20), rc.right - s(20), s(46)};
     fill_round(dc, pill_rect, s(13), pill, pill);
     draw_text(dc, status, pill_rect, g_font_small, RGB(255, 255, 255),
               DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
 
-    const cfc::Snapshot snap = g_engine.snapshot();
-    const bool running = g_engine.running() && !g_error && !g_starting;
     paint_card(dc, g_layout.cpu, L"CPU 风扇", snap.fans[0], false, snap, running);
     paint_card(dc, g_layout.gpu, L"GPU 风扇", snap.fans[1], true, snap, running);
-    paint_temps(dc, g_layout.temps);
+    paint_temps(dc, g_layout.temps, display);
 
     draw_toggle(dc, g_auto_rect, g_autostart, L"开机自启");
-    draw_toggle(dc, g_pcie_rect, g_pcie_on, L"PCH 硬盘降温");
+    draw_toggle(dc, g_pcie_rect, display.pcie_on, L"PCH 硬盘降温");
 
     std::wstring footer;
     if (g_error) {
@@ -550,6 +557,10 @@ void paint(HDC dc, const RECT& rc) {
             footer += L" / " + temp;
         footer += g_engine.curve_mode() ? L" · 曲线调速"
                                         : L" · 原始算法";
+        if (forced)
+            footer += L" · 强制冷却中";
+        else if (assisted)
+            footer += L" · 联动辅助中";
         footer += L" · 日志 cfc.log";
         if (g_paused)
             footer += L" · 已暂停";
@@ -641,11 +652,20 @@ void tray_update(HWND hwnd) {
         tip = g_error_text.empty() ? L"Clevo 风扇控制：错误" : L"Clevo 风扇控制：" + g_error_text;
     else if (g_paused || !g_engine.running())
         tip = L"Clevo 风扇控制：已暂停";
-    else if (!g_show_rpm)
-        tip = wfmt(L"CPU %d°C · GPU %d°C", snap.fans[0].temp, snap.fans[1].temp);
-    else
-        tip = wfmt(L"CPU %d°C %dRPM · GPU %d°C %dRPM", snap.fans[0].temp, snap.fans[0].rpm,
-                   snap.fans[1].temp, snap.fans[1].rpm);
+    else {
+        const wchar_t* state = snap.policy.force_cooling
+                                   ? L"强制冷却 · "
+                                   : (snap.policy.assist_active[0] || snap.policy.assist_active[1])
+                                         ? L"联动辅助 · "
+                                         : L"";
+        if (!g_show_rpm)
+            tip = std::wstring(state) + wfmt(L"CPU %d°C · GPU %d°C", snap.fans[0].temp,
+                                             snap.fans[1].temp);
+        else
+            tip = std::wstring(state) + wfmt(L"CPU %d°C %dRPM · GPU %d°C %dRPM",
+                                             snap.fans[0].temp, snap.fans[0].rpm,
+                                             snap.fans[1].temp, snap.fans[1].rpm);
+    }
     if (tip.size() > 127)
         tip.resize(127);
 
@@ -661,10 +681,8 @@ void tray_update(HWND hwnd) {
 void show_window(HWND hwnd) {
     ::ShowWindow(hwnd, SW_SHOW);
     ::SetForegroundWindow(hwnd);
-    // PCH/disk reads are display-only and paused while hidden. Forget their last
-    // timestamps so the next timer tick refreshes the newly visible window.
-    g_pch_at = 0;
-    g_disk_at = 0;
+    if (g_display)
+        g_display->set_visible(true);
     ::InvalidateRect(hwnd, nullptr, FALSE);
 }
 
@@ -697,8 +715,8 @@ void start_engine(HWND hwnd) {
     if (auto c = cfc::load_curves(cfc::to_utf8(g_curve_path))) {
         g_show_pch = c->show_pch;
         g_show_disk = c->show_disk;
-        g_pch_refresh_ms = c->pch_refresh_ms;
-        g_disk_refresh_ms = c->disk_refresh_ms;
+        if (g_display)
+            g_display->configure(*c);
     }
 
     // Restore the PCIe power saving switch if it was on last time. Wait 10 s
@@ -871,6 +889,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         g_autostart = autostart_query();
 
+        g_display = std::make_unique<cfc::DisplaySensors>();
         ::SetTimer(hwnd, 1, 1000, nullptr);
         ::PostMessageW(hwnd, WM_START_ENGINE, 0, 0);
         return 0;
@@ -924,30 +943,16 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 ::KillTimer(hwnd, 2);
             return 0;
         }
-        // Everything in this block paints the window or collects data used only
-        // by the window/tooltip. PCH/disk/PCIe-status reads are unnecessary while
-        // hidden in the tray; fan control runs on its own worker threads.
+        // PCH/disk/PCIe status is collected by DisplaySensors on a background
+        // thread only while this window is visible. The UI timer now just paints
+        // and updates the tray tooltip; it never calls hardware/system sensors.
         {
             static int ticks = 0;
-            if (::IsWindowVisible(hwnd)) {
+            const bool visible = ::IsWindowVisible(hwnd) != FALSE;
+            if (g_display)
+                g_display->set_visible(visible);
+            if (visible)
                 ::InvalidateRect(hwnd, nullptr, FALSE);
-                // Sensor polling uses the intervals set in the curve editor.
-                const ULONGLONG now = ::GetTickCount64();
-                if (g_show_pch && now - g_pch_at >= static_cast<ULONGLONG>(g_pch_refresh_ms)) {
-                    g_pch_at = now;
-                    std::string why;
-                    g_pch_ok = cfc::pch::read(&g_pch_c, &why, 500);
-                }
-                if (g_show_disk &&
-                    now - g_disk_at >= static_cast<ULONGLONG>(g_disk_refresh_ms)) {
-                    g_disk_at = now;
-                    std::string why;
-                    cfc::disk::read_all(&g_disks, &why,
-                                        static_cast<unsigned>(g_disk_refresh_ms));
-                }
-                if (ticks % 2 == 0)
-                    g_pcie_on = cfc::power::pcie_saving_active();
-            }
             if (++ticks % 5 == 0)
                 tray_update(hwnd);
         }
@@ -1109,6 +1114,8 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         // Hide to the tray: the fans must keep being controlled.
         ::ShowWindow(hwnd, SW_HIDE);
+        if (g_display)
+            g_display->set_visible(false);
         if (!g_balloon_shown) {
             tray_balloon(hwnd, L"Clevo 风扇控制",
                          L"程序仍在托盘运行并继续调速，右键图标可退出。");
@@ -1345,6 +1352,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
 
     if (!autostart)
         ::ShowWindow(hwnd, SW_SHOW);
+    if (g_display)
+        g_display->set_visible(!autostart);
     ::UpdateWindow(hwnd);
 
     MSG msg{};
@@ -1354,6 +1363,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     }
 
     g_engine.stop();
+    if (g_display)
+        g_display->stop();
     cfc::pch::shutdown();
     if (mutex)
         ::CloseHandle(mutex);

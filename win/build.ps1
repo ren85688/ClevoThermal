@@ -1,4 +1,4 @@
-﻿# Builds cfc.exe (x64) with the MinGW-w64 toolchain downloaded into
+# Builds cfc.exe (x64) with the MinGW-w64 toolchain downloaded into
 # ..\toolchain\mingw64. Run from any directory:
 #     powershell -ExecutionPolicy Bypass -File win\build.ps1
 param(
@@ -43,7 +43,8 @@ try {
 $sources = @(
     'platform.cpp', 'log.cpp', 'wmi_acpi.cpp', 'ec_wmi.cpp', 'ec_win.cpp', 'msr_pawnio.cpp',
     'sensors_win.cpp', 'config.cpp', 'curve.cpp', 'control.cpp', 'engine.cpp', 'ui.cpp',
-    'curve_ui.cpp', 'screenshot.cpp', 'pch.cpp', 'power.cpp', 'disk.cpp'
+    'curve_ui.cpp', 'screenshot.cpp', 'pch.cpp', 'power.cpp', 'disk.cpp',
+    'fan_policy.cpp', 'display_sensors.cpp'
 ) | ForEach-Object { Join-Path $win "src\$_" }
 
 $flags = @(
@@ -77,5 +78,4 @@ try {
 
 Write-Host "built: $out" -ForegroundColor Green
 Get-Item $out | Select-Object FullName, Length, LastWriteTime | Format-List
-
 

@@ -1,5 +1,6 @@
 #include "config.hpp"
 
+#include "config_util.hpp"
 #include "control_law.hpp"
 #include "log.hpp"
 
@@ -16,7 +17,17 @@ namespace cfc {
 namespace {
 
 constexpr int kMinIntervalMs = 100; // below this the EC is driven too fast
+constexpr int kMaxIntervalMs = 3600 * 1000; // one hour is already a dead control loop
 constexpr double kMinIntervalSec = kMinIntervalMs / 1000.0;
+constexpr double kMaxIntervalSec = kMaxIntervalMs / 1000.0;
+
+// Upper bounds are deliberately generous but keep every later int operation out
+// of overflow range. Values are checked while still int64_t/double.
+constexpr int kMaxTargetTempOffset = 50;
+constexpr int kMaxCtrlStep = 100;
+constexpr int kMaxMinSpeedPowerW = 100000;
+constexpr std::size_t kMaxMinSpeedEntries = 256;
+constexpr int64_t kMaxGpuSleepDelaySec = 86400;
 
 // Default configuration, materialised at build time from win/config.toml by
 // build.ps1 into default_config.inc (a plain byte array). The Linux build uses
@@ -72,6 +83,9 @@ std::optional<FanParams> parse_fan(const toml::table& t, std::string_view name) 
     auto* list = t["min_speed_list"].as_array();
     if (!list || list->empty())
         return fail("'min_speed_list' must be a non-empty array");
+    if (list->size() > kMaxMinSpeedEntries)
+        return fail(std::format("'min_speed_list' can have at most {} entries",
+                                kMaxMinSpeedEntries));
 
     p.min_speed_list.reserve(list->size());
     for (const auto& node : *list) {
@@ -82,40 +96,44 @@ std::optional<FanParams> parse_fan(const toml::table& t, std::string_view name) 
         auto speed = (*pair)[1].value<int64_t>();
         if (!power || !speed)
             return fail("'min_speed_list' entries must be integers");
-        p.min_speed_list.emplace_back(static_cast<int>(*power), static_cast<int>(*speed));
+        const auto checked_power = checked_int(*power, 0, kMaxMinSpeedPowerW);
+        const auto checked_speed = checked_int(*speed, 0, 100);
+        if (!checked_power)
+            return fail(std::format("'min_speed_list' power must be within 0-{} W",
+                                    kMaxMinSpeedPowerW));
+        if (!checked_speed)
+            return fail("'min_speed_list' speed values must be within 0-100");
+        p.min_speed_list.emplace_back(*checked_power, *checked_speed);
     }
 
     for (std::size_t i = 1; i < p.min_speed_list.size(); i++) {
         if (p.min_speed_list[i].first <= p.min_speed_list[i - 1].first)
             return fail("'min_speed_list' power values must be strictly ascending");
     }
-    for (const auto& [power, speed] : p.min_speed_list) {
-        if (power < 0)
-            return fail("'min_speed_list' power values must be >= 0");
-        if (speed < 0 || speed > 100)
-            return fail("'min_speed_list' speed values must be within 0-100");
-    }
-
-    if (*count < 1)
-        return fail("'power_sample_count' must be >= 1");
-    if (*count > static_cast<int64_t>(kMaxPowerSamples))
-        return fail(std::format("'power_sample_count' must be <= {}", kMaxPowerSamples));
-    if (*target < 0 || *target > 150)
+    const auto target_value = checked_int(*target, 0, 150);
+    const auto offset_value = checked_int(*offset, 0, kMaxTargetTempOffset);
+    const auto step_value = checked_int(*step, 1, kMaxCtrlStep);
+    const auto count_value = checked_int(*count, 1, static_cast<int>(kMaxPowerSamples));
+    const auto max_speed_value = checked_int(*max_speed, 0, 100);
+    if (!target_value)
         return fail("'target_temp' must be within 0-150 C");
-    if (*offset < 0)
-        return fail("'target_temp_offset' must be >= 0");
-    if (*step < 1)
-        return fail("'ctrl_step' must be >= 1");
-    if (*max_speed < 0 || *max_speed > 100)
+    if (!offset_value)
+        return fail(std::format("'target_temp_offset' must be within 0-{} C", kMaxTargetTempOffset));
+    if (!step_value)
+        return fail(std::format("'ctrl_step' must be within 1-{} percent", kMaxCtrlStep));
+    if (!count_value)
+        return fail(std::format("'power_sample_count' must be within 1-{}", kMaxPowerSamples));
+    if (!max_speed_value)
         return fail("'max_speed' must be within 0-100");
-    if (!std::isfinite(*interval) || *interval < kMinIntervalSec)
-        return fail(std::format("'ctrl_interval' must be >= {} s", kMinIntervalSec));
+    if (!std::isfinite(*interval) || *interval < kMinIntervalSec || *interval > kMaxIntervalSec)
+        return fail(std::format("'ctrl_interval' must be within {}-{} s", kMinIntervalSec,
+                                kMaxIntervalSec));
 
-    p.target_temp = static_cast<int>(*target);
-    p.temp_offset = static_cast<int>(*offset);
-    p.step = static_cast<int>(*step);
-    p.max_speed = static_cast<int>(*max_speed);
-    p.power_sample_count = static_cast<int>(*count);
+    p.target_temp = *target_value;
+    p.temp_offset = *offset_value;
+    p.step = *step_value;
+    p.max_speed = *max_speed_value;
+    p.power_sample_count = *count_value;
     p.interval_ms = static_cast<int>(std::llround(*interval * 1000.0));
     return p;
 }
@@ -305,8 +323,9 @@ std::optional<Config> load_config(const std::string& path) {
     }
 
     if (auto iv = (*general)["hw_detect_interval"].value<double>()) {
-        if (!std::isfinite(*iv) || *iv < kMinDetectIntervalSec) {
-            logf("[general] 'hw_detect_interval' must be >= {} s", kMinDetectIntervalSec);
+        if (!std::isfinite(*iv) || *iv < kMinDetectIntervalSec || *iv > kMaxIntervalSec) {
+            logf("[general] 'hw_detect_interval' must be within {}-{} s", kMinDetectIntervalSec,
+                 kMaxIntervalSec);
             ok = false;
         } else {
             cfg.hw_detect_interval_ms = static_cast<int>(std::llround(*iv * 1000.0));
@@ -369,8 +388,8 @@ std::optional<Config> load_config(const std::string& path) {
     }
 
     if (auto dv = (*detect)["gpu_sleep_delay"].value<int64_t>()) {
-        if (*dv < 1) {
-            log("[gpu_detect] 'gpu_sleep_delay' must be >= 1 s");
+        if (*dv < 1 || *dv > kMaxGpuSleepDelaySec) {
+            logf("[gpu_detect] 'gpu_sleep_delay' must be within 1-{} s", kMaxGpuSleepDelaySec);
             ok = false;
         } else {
             cfg.gpu_detect.delay_ms = *dv * 1000;
@@ -381,11 +400,12 @@ std::optional<Config> load_config(const std::string& path) {
     }
 
     if (auto tv = (*detect)["gpu_sleep_temp"].value<int64_t>()) {
-        if (*tv < 0) {
-            log("[gpu_detect] 'gpu_sleep_temp' must be >= 0 C");
+        const auto value = checked_int(*tv, 0, 150);
+        if (!value) {
+            log("[gpu_detect] 'gpu_sleep_temp' must be within 0-150 C");
             ok = false;
         } else {
-            cfg.gpu_detect.sleep_temp = static_cast<int>(*tv);
+            cfg.gpu_detect.sleep_temp = *value;
         }
     } else {
         log("[gpu_detect] missing or non-integer key 'gpu_sleep_temp'");

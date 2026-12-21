@@ -24,6 +24,7 @@ struct FanInput {
     const FanParams* params = nullptr;
     int speed = 0; // percent, last duty written
     int rpm = 0;   // measured
+    int base_target = 0; // unassisted/unforced target; feeds Fan Assist, not its output
 
     // Curve mode (curve.toml): the temperature -> speed table that applies to
     // this fan, and the duty it selects right now. curve is null when the curve
@@ -36,6 +37,7 @@ struct Snapshot {
     FanInput fans[2];        // index 0 = fan 1 (CPU), 1 = fan 2 (GPU)
     bool gpu_mode = false;   // fan 2 is following the dGPU
     bool gpu_present = false;
+    PolicyOutput policy;     // evaluated once per sampler snapshot
 };
 
 class Control {
@@ -100,6 +102,7 @@ private:
     // read. Only check for clients on this cadence while the GPU stays idle.
     std::optional<std::uint64_t> last_gpu_clients_check_ns_;
 
+    FanPolicy fan_policy_;
     std::vector<std::jthread> threads_;
 };
 
