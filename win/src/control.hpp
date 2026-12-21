@@ -1,11 +1,13 @@
 #pragma once
 
 #include "config.hpp"
+#include "control_law.hpp"
 #include "curve.hpp"
 #include "ec.hpp"
 #include "sensors.hpp"
 
 #include <condition_variable>
+#include <cstdint>
 #include <mutex>
 #include <optional>
 #include <stop_token>
@@ -60,14 +62,18 @@ private:
 
     mutable std::mutex mu_;
     Snapshot snap_;
+    // Incremented after every published sampler snapshot. Fan threads wait on
+    // this sequence with mu_; condition_variable_any lets the same wait also
+    // observe std::stop_token, so stop() never waits for a sampling period.
+    std::uint64_t snapshot_seq_ = 0;
+    std::condition_variable_any data_cv_;
 
-    // Separate lock for the period wait: a fan thread must not hold the lock
-    // that guards snap_ while it sleeps.
-    std::mutex wait_mu_;
-    std::condition_variable_any wait_cv_;
+    // The sampler's timer has its own lock; it never holds mu_ while sleeping.
+    std::mutex sampler_mu_;
+    std::condition_variable_any sampler_cv_;
 
-    std::vector<double> cpu_hist_;
-    std::vector<double> gpu_hist_;
+    PowerHistory cpu_hist_;
+    PowerHistory gpu_hist_;
 
     int last_gpu_temp_ = 0;
     double last_gpu_power_ = 0.0;
@@ -90,6 +96,9 @@ private:
 
     // Monotonic ns until which nvidia-smi is skipped so the dGPU can power down.
     std::optional<std::uint64_t> pause_until_ns_;
+    // nvidia-smi --query-compute-apps is much more expensive than an NVML meter
+    // read. Only check for clients on this cadence while the GPU stays idle.
+    std::optional<std::uint64_t> last_gpu_clients_check_ns_;
 
     std::vector<std::jthread> threads_;
 };

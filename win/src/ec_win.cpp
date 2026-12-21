@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <setupapi.h>
 
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -67,12 +68,13 @@ HANDLE open_bridge() {
                          FILE_ATTRIBUTE_NORMAL, nullptr);
 }
 
-bool dsm_live(HANDLE dev, std::vector<unsigned char>& out) {
-    if (dev == INVALID_HANDLE_VALUE)
+constexpr DWORD kDsmInSize = 0x420;
+constexpr DWORD kDsmOutSize = 0x40c;
+
+bool dsm_live(HANDLE dev, std::array<unsigned char, kDsmOutSize>& out, DWORD* out_len) {
+    if (dev == INVALID_HANDLE_VALUE || dev == nullptr)
         return false;
-    constexpr DWORD kIn = 0x420;
-    constexpr DWORD kOut = 0x40c;
-    std::vector<unsigned char> in(kIn, 0);
+    std::array<unsigned char, kDsmInSize> in{};
     std::memcpy(in.data(), &kDchuUuid, sizeof(GUID));
     unsigned long revision = 0;
     std::memcpy(in.data() + 0x10, &revision, 4);
@@ -81,50 +83,123 @@ bool dsm_live(HANDLE dev, std::vector<unsigned char>& out) {
     unsigned long fn = 12;
     std::memcpy(in.data() + 0x18, &fn, 4);
 
-    out.assign(kOut, 0);
     DWORD returned = 0;
-    if (!::DeviceIoControl(dev, 0x322400, in.data(), kIn, out.data(), kOut, &returned,
-                           nullptr))
+    if (!::DeviceIoControl(dev, 0x322400, in.data(), kDsmInSize, out.data(), kDsmOutSize,
+                           &returned, nullptr) ||
+        returned < 20)
         return false;
-    out.resize(returned);
-    return out.size() >= 20;
+    if (out_len)
+        *out_len = returned;
+    return true;
 }
+
+// Small RAII wrappers for the three resource kinds used by the hybrid backend.
+// They make every early-return in init() clean up what was acquired so far.
+class ModuleHandle {
+public:
+    ModuleHandle() = default;
+    ~ModuleHandle() { reset(); }
+    ModuleHandle(const ModuleHandle&) = delete;
+    ModuleHandle& operator=(const ModuleHandle&) = delete;
+
+    void reset(HMODULE module = nullptr) {
+        if (module_)
+            ::FreeLibrary(module_);
+        module_ = module;
+    }
+    HMODULE get() const { return module_; }
+    explicit operator bool() const { return module_ != nullptr; }
+
+private:
+    HMODULE module_ = nullptr;
+};
+
+class FileHandle {
+public:
+    FileHandle() = default;
+    ~FileHandle() { reset(); }
+    FileHandle(const FileHandle&) = delete;
+    FileHandle& operator=(const FileHandle&) = delete;
+
+    void reset(HANDLE handle = INVALID_HANDLE_VALUE) {
+        if (valid())
+            ::CloseHandle(handle_);
+        handle_ = handle;
+    }
+    HANDLE get() const { return handle_; }
+    bool valid() const { return handle_ != nullptr && handle_ != INVALID_HANDLE_VALUE; }
+
+private:
+    HANDLE handle_ = INVALID_HANDLE_VALUE;
+};
+
+class PawnDevice {
+public:
+    PawnDevice() = default;
+    ~PawnDevice() { reset(); }
+    PawnDevice(const PawnDevice&) = delete;
+    PawnDevice& operator=(const PawnDevice&) = delete;
+
+    void adopt(HANDLE handle, pfn_close closer) {
+        reset();
+        handle_ = handle;
+        close_ = closer;
+    }
+    void reset() {
+        if (handle_) {
+            if (close_)
+                close_(handle_);
+            handle_ = nullptr;
+        }
+        close_ = nullptr;
+    }
+    HANDLE get() const { return handle_; }
+
+private:
+    HANDLE handle_ = nullptr;
+    pfn_close close_ = nullptr;
+};
 
 class HybridEc final : public IEc {
 public:
+    ~HybridEc() override { release_resources(); }
+
     bool init(std::string* err) override {
         if (inited_)
             return true;
 
-        lib_ = ::LoadLibraryW(L"C:\\Program Files\\PawnIO\\PawnIOLib.dll");
+        lib_.reset(::LoadLibraryW(L"C:\\Program Files\\PawnIO\\PawnIOLib.dll"));
         if (!lib_) {
             if (err)
                 *err = "PawnIOLib.dll 未安装（需要 PawnIO）";
             return false;
         }
-        open_ = reinterpret_cast<pfn_open>(::GetProcAddress(lib_, "pawnio_open"));
-        load_ = reinterpret_cast<pfn_load>(::GetProcAddress(lib_, "pawnio_load"));
-        exec_ = reinterpret_cast<pfn_exec>(::GetProcAddress(lib_, "pawnio_execute"));
-        close_ = reinterpret_cast<pfn_close>(::GetProcAddress(lib_, "pawnio_close"));
+        open_ = reinterpret_cast<pfn_open>(::GetProcAddress(lib_.get(), "pawnio_open"));
+        load_ = reinterpret_cast<pfn_load>(::GetProcAddress(lib_.get(), "pawnio_load"));
+        exec_ = reinterpret_cast<pfn_exec>(::GetProcAddress(lib_.get(), "pawnio_execute"));
+        close_ = reinterpret_cast<pfn_close>(::GetProcAddress(lib_.get(), "pawnio_close"));
         if (!open_ || !load_ || !exec_ || !close_) {
             if (err)
                 *err = "PawnIOLib 导出缺失";
+            release_resources();
             return false;
         }
 
-        const HRESULT hr = open_(&pawn_);
+        HANDLE pawn = nullptr;
+        const HRESULT hr = open_(&pawn);
         if (FAILED(hr)) {
             if (err)
                 *err = "pawnio_open 失败，请用管理员运行";
+            release_resources();
             return false;
         }
+        pawn_.adopt(pawn, close_);
 
         const std::wstring dir = exe_dir_w();
         const std::wstring candidates[] = {
             dir + L"\\LpcACPIEC.bin",
             L"C:\\Program Files\\PawnIO\\LpcACPIEC.bin",
             L"C:\\Program Files\\PawnIO\\modules\\LpcACPIEC.bin",
-            L"C:\\Users\\Ren\\Documents\\deepseek-harness\\default-workspace\\clevo\\pawnio\\release_0_2_11\\LpcACPIEC.bin",
         };
         std::vector<UCHAR> blob;
         for (const auto& p : candidates) {
@@ -142,16 +217,18 @@ public:
         if (blob.empty()) {
             if (err)
                 *err = "LpcACPIEC.bin 未找到";
+            release_resources();
             return false;
         }
-        if (FAILED(load_(pawn_, blob.data(), blob.size()))) {
+        if (FAILED(load_(pawn_.get(), blob.data(), blob.size()))) {
             if (err)
                 *err = "LpcACPIEC.bin 加载失败";
+            release_resources();
             return false;
         }
 
-        bridge_ = open_bridge();
-        if (bridge_ == INVALID_HANDLE_VALUE)
+        bridge_.reset(open_bridge());
+        if (!bridge_.valid())
             log("DCHU AcpiBridge 不可用，RPM 读取会失败");
         else
             log("hybrid EC: PawnIO duty + DCHU _DSM RPM");
@@ -159,10 +236,12 @@ public:
         // 0x99 manual duty only takes effect in the EC's Custom fan mode.
         // Without this, a fresh boot stays in Auto and every 0x99 write is
         // ignored (high temperature, still 0 RPM).
-        HMODULE dchu = ::LoadLibraryW(L"C:\\Program Files (x86)\\ControlCenter\\InsydeDCHU.dll");
+        ModuleHandle dchu;
+        dchu.reset(::LoadLibraryW(L"C:\\Program Files (x86)\\ControlCenter\\InsydeDCHU.dll"));
         if (dchu) {
             using set_fn = int(__cdecl*)(int, unsigned char*, int);
-            auto set_data = reinterpret_cast<set_fn>(::GetProcAddress(dchu, "SetDCHU_Data"));
+            auto set_data =
+                reinterpret_cast<set_fn>(::GetProcAddress(dchu.get(), "SetDCHU_Data"));
             if (set_data) {
                 unsigned char custom[4] = {6, 0, 0, 1}; // FanMode 6 = Custom
                 const int r = set_data(121, custom, 4);
@@ -207,27 +286,33 @@ public:
         return 0;
     }
 
-    int rpm(int fan) override {
-        if (fan != 1 && fan != 2)
-            return -1;
+    bool read_rpms(int* fan1_rpm, int* fan2_rpm) override {
+        if (!fan1_rpm || !fan2_rpm)
+            return false;
+        *fan1_rpm = -1;
+        *fan2_rpm = -1;
         std::lock_guard lock(mu_);
-        std::vector<unsigned char> out;
-        if (!dsm_live(bridge_, out)) {
+        std::array<unsigned char, kDsmOutSize> out{};
+        DWORD got = 0;
+        if (!dsm_live(bridge_.get(), out, &got)) {
             note_failure("rpm dsm");
-            return -1;
+            return false;
         }
         // ACPI_EVAL_OUTPUT_BUFFER header is 16 bytes; PK0C payload starts at +16.
         const size_t base = 16;
-        const size_t off = base + (fan == 1 ? 2 : 4);
-        if (out.size() < off + 2) {
+        if (got < base + 6) {
             note_failure("rpm short");
-            return -1;
+            return false;
         }
-        const unsigned raw = (static_cast<unsigned>(out[off]) << 8) | out[off + 1];
+        const auto raw_at = [&](size_t off) {
+            return (static_cast<unsigned>(out[off]) << 8) | out[off + 1];
+        };
+        *fan1_rpm = static_cast<int>(raw_at(base + 2));
+        *fan2_rpm = static_cast<int>(raw_at(base + 4));
         note_success();
         // GetCpuFanRpm in ClevoEcInfo.dll returns this 16-bit EC value directly;
         // there is no tach division on this firmware.
-        return static_cast<int>(raw);
+        return true;
     }
 
     const char* backend() const override { return "PawnIO-DCHU"; }
@@ -237,7 +322,7 @@ private:
         ULONG64 in[1] = {static_cast<ULONG64>(port)};
         ULONG64 out[1] = {0};
         SIZE_T ret = 0;
-        const HRESULT hr = exec_(pawn_, "ioctl_pio_read", in, 1, out, 1, &ret);
+        const HRESULT hr = exec_(pawn_.get(), "ioctl_pio_read", in, 1, out, 1, &ret);
         if (val)
             *val = out[0];
         return hr;
@@ -247,7 +332,7 @@ private:
         ULONG64 in[2] = {static_cast<ULONG64>(port), static_cast<ULONG64>(value)};
         ULONG64 out[1] = {0};
         SIZE_T ret = 0;
-        return exec_(pawn_, "ioctl_pio_write", in, 2, out, 0, &ret);
+        return exec_(pawn_.get(), "ioctl_pio_write", in, 2, out, 0, &ret);
     }
 
     bool wait_ibf() {
@@ -311,9 +396,22 @@ private:
         }
     }
 
-    HMODULE lib_ = nullptr;
-    HANDLE pawn_ = nullptr;
-    HANDLE bridge_ = INVALID_HANDLE_VALUE;
+    // Close child resources before unloading the libraries that implement them.
+    void release_resources() {
+        pawn_.reset();
+        bridge_.reset();
+        lib_.reset();
+        open_ = nullptr;
+        load_ = nullptr;
+        exec_ = nullptr;
+        close_ = nullptr;
+        inited_ = false;
+        degraded_ = false;
+    }
+
+    ModuleHandle lib_;
+    PawnDevice pawn_;
+    FileHandle bridge_;
     pfn_open open_ = nullptr;
     pfn_load load_ = nullptr;
     pfn_exec exec_ = nullptr;
@@ -344,11 +442,18 @@ public:
         return 0;
     }
 
-    int rpm(int fan) override {
+    bool read_rpms(int* fan1_rpm, int* fan2_rpm) override {
+        if (!fan1_rpm || !fan2_rpm)
+            return false;
         std::lock_guard lock(mu_);
         // A plausible tachometer: fans stall below ~10% duty.
-        const int speed = auto_[fan - 1] ? 20 : speed_[fan - 1];
-        return speed < 10 ? 0 : speed * 38;
+        const auto rpm_of = [&](int index) {
+            const int duty = auto_[index] ? 20 : speed_[index];
+            return duty < 10 ? 0 : duty * 38;
+        };
+        *fan1_rpm = rpm_of(0);
+        *fan2_rpm = rpm_of(1);
+        return true;
     }
 
     const char* backend() const override { return "simulation"; }

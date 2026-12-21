@@ -17,6 +17,11 @@ using namespace std::chrono_literals;
 // picks one. 20% matches the Linux build and the old v2 default.
 constexpr int kInitialSpeed = 20;
 
+// Process-list queries spawn nvidia-smi even when NVML supplies the GPU meter.
+// While the GPU remains cool and idle, checking every 5 s is frequent enough to
+// notice a new client without paying for a child process on every sample.
+constexpr std::uint64_t kGpuClientsCheckIntervalNs = 5'000'000'000ULL;
+
 std::uint64_t monotonic_ns() {
     return static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -65,8 +70,10 @@ void Control::start() {
 void Control::stop() {
     for (auto& t : threads_)
         t.request_stop();
-    // jthread destructors join; wake the fan threads out of their period wait.
-    wait_cv_.notify_all();
+    // Request stop above wakes stop-token waits; the explicit notifies also cover
+    // any wait racing with the request.
+    data_cv_.notify_all();
+    sampler_cv_.notify_all();
     for (auto& t : threads_) {
         if (t.joinable())
             t.join();
@@ -84,7 +91,6 @@ bool Control::gpu_present() const { return sensors_.gpu_present(); }
 void Control::sampler_loop(std::stop_token stop) {
     const auto cpu_window = static_cast<std::size_t>(cfg_.cpu.power_sample_count);
     const auto cpu_only_window = static_cast<std::size_t>(cfg_.gpu_cpu_only.power_sample_count);
-    const auto cpu_hist_cap = std::max(cpu_window, cpu_only_window);
     const auto gpu_window = static_cast<std::size_t>(cfg_.gpu.power_sample_count);
 
     const bool curve_mode = curves_ != nullptr && curves_->enabled;
@@ -98,7 +104,10 @@ void Control::sampler_loop(std::stop_token stop) {
     // RPM and package power are independent readouts with independent costs:
     // RPM is four EC port transactions, power is one MSR. Hiding either stops
     // just that read. Outside curve mode the original law needs the power value.
-    const bool want_rpm = !curve_mode || curves_->show_rpm;
+    // RPM is display-only in both control modes. Respect the display switch even
+    // when curve mode is disabled, as the original config-law path kept reading
+    // both tachometers unconditionally.
+    const bool want_rpm = curves_ != nullptr && curves_->show_rpm;
     const bool want_power = !curve_mode || curves_->show_power;
 
     // First read establishes the baseline; the first sample inside the loop only
@@ -110,7 +119,11 @@ void Control::sampler_loop(std::stop_token stop) {
     bool baseline_pending = want_power;
 
     while (!stop.stop_requested()) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(sample_ms));
+        {
+            std::unique_lock lock(sampler_mu_);
+            sampler_cv_.wait_for(lock, stop, std::chrono::milliseconds(sample_ms),
+                                 [] { return false; });
+        }
         if (stop.stop_requested())
             break;
 
@@ -145,10 +158,14 @@ void Control::sampler_loop(std::stop_token stop) {
             last_cpu_temp_ = *t;
             cpu_temp_now = *t;
         }
-        push_window(cpu_hist_, cpu_power, cpu_hist_cap);
+        cpu_hist_.push(cpu_power);
 
-        const int rpm1 = want_rpm ? ec_.rpm(1) : -1;
-        const int rpm2 = want_rpm ? ec_.rpm(2) : -1;
+        int rpm1 = -1;
+        int rpm2 = -1;
+        if (want_rpm && !ec_.read_rpms(&rpm1, &rpm2)) {
+            rpm1 = -1;
+            rpm2 = -1;
+        }
 
         bool used_real_gpu = false;
         bool fresh_reading = false;
@@ -190,8 +207,12 @@ void Control::sampler_loop(std::stop_token stop) {
 
                 // A hot or busy GPU cannot be about to idle, so the process query
                 // is skipped in those cases.
+                const bool clients_due =
+                    !last_gpu_clients_check_ns_ ||
+                    now_ns - *last_gpu_clients_check_ns_ >= kGpuClientsCheckIntervalNs;
                 if (used_real_gpu && cfg_.gpu_detect.enabled &&
-                    last_gpu_temp_ < cfg_.gpu_detect.sleep_temp && util == 0) {
+                    last_gpu_temp_ < cfg_.gpu_detect.sleep_temp && util == 0 && clients_due) {
+                    last_gpu_clients_check_ns_ = now_ns;
                     GpuProcList procs{};
                     const auto pst = sensors_.gpu_clients(cfg_.gpu_detect.proc_exclude, &procs);
                     if (pst == QueryStatus::Timeout) {
@@ -208,7 +229,7 @@ void Control::sampler_loop(std::stop_token stop) {
         }
 
         if (used_real_gpu && fresh_reading)
-            push_window(gpu_hist_, last_gpu_power_, gpu_window);
+            gpu_hist_.push(last_gpu_power_);
         else if (!used_real_gpu)
             gpu_hist_.clear();
 
@@ -234,19 +255,19 @@ void Control::sampler_loop(std::stop_token stop) {
         next.gpu_present = sensors_.gpu_present();
 
         next.fans[0].temp = cpu_temp_now;
-        next.fans[0].avg_power = average_tail(cpu_hist_, cpu_window);
+        next.fans[0].avg_power = cpu_hist_.average_tail(cpu_window);
         next.fans[0].params = &cfg_.cpu;
         next.fans[0].rpm = rpm1;
 
         if (used_real_gpu) {
             next.fans[1].temp = last_gpu_temp_;
-            next.fans[1].avg_power = average_tail(gpu_hist_, gpu_window);
+            next.fans[1].avg_power = gpu_hist_.average_tail(gpu_window);
             next.fans[1].params = &cfg_.gpu;
         } else {
             // CPU-only mode: fan 2 borrows the CPU values but is tuned by
             // [gpu_cpu_only], including that table's sample count.
             next.fans[1].temp = cpu_temp_now;
-            next.fans[1].avg_power = average_tail(cpu_hist_, cpu_only_window);
+            next.fans[1].avg_power = cpu_hist_.average_tail(cpu_only_window);
             next.fans[1].params = &cfg_.gpu_cpu_only;
         }
         next.fans[1].rpm = rpm2;
@@ -268,16 +289,22 @@ void Control::sampler_loop(std::stop_token stop) {
             next.fans[0].speed = snap_.fans[0].speed;
             next.fans[1].speed = snap_.fans[1].speed;
             snap_ = next;
+            ++snapshot_seq_;
         }
+        data_cv_.notify_all();
     }
 }
 
 void Control::fan_loop(std::stop_token stop, int fan) {
     const int index = fan - 1;
     int cur_speed = 0;
+    std::uint64_t seen_seq = 0;
     {
         std::lock_guard lock(mu_);
         cur_speed = std::min(kInitialSpeed, snap_.fans[index].params->max_speed);
+        // If the sampler already published before this thread started, treat that
+        // snapshot as new instead of sleeping for an entire sample period.
+        seen_seq = snapshot_seq_ > 0 ? snapshot_seq_ - 1 : 0;
     }
 
     if (ec_.set_speed(fan, cur_speed) != 0) {
@@ -293,30 +320,45 @@ void Control::fan_loop(std::stop_token stop, int fan) {
     // Set after a failed EC write: retrying immediately would collide with the
     // ACPI EC driver while it is resetting the controller.
     auto write_pause_until = std::chrono::steady_clock::time_point{};
+    // Set only when the next control step needs a timer (a curve ramp, a pending
+    // retry, or the original config law). A curve fan that has reached its target
+    // is idle here and waits exclusively for the next temperature snapshot.
+    std::optional<std::chrono::milliseconds> periodic_wait;
 
     while (!stop.stop_requested()) {
+        FanInput in;
+        bool woken_by_sample = false;
+        const bool had_periodic_wait = periodic_wait.has_value();
+        {
+            std::unique_lock lock(mu_);
+            const auto new_sample = [&] { return snapshot_seq_ != seen_seq; };
+            if (periodic_wait)
+                data_cv_.wait_for(lock, stop, *periodic_wait, new_sample);
+            else
+                data_cv_.wait(lock, stop, new_sample);
+            if (stop.stop_requested())
+                break;
+            woken_by_sample = snapshot_seq_ != seen_seq;
+            seen_seq = snapshot_seq_;
+            in = snap_.fans[index];
+        }
+
         const auto now = std::chrono::steady_clock::now();
+        // Do not credit an idle wait at a stable curve target toward the next
+        // ramp: otherwise a 2 s sample period would turn a 10 %/s limit into a
+        // 20% instant jump when a new temperature finally asks for more speed.
+        if (woken_by_sample && !had_periodic_wait)
+            last_tick = now;
         const double dt =
             std::clamp(std::chrono::duration<double>(now - last_tick).count(), 0.05, 5.0);
         last_tick = now;
-
-        FanInput in;
-        int interval_ms = 0;
-        {
-            std::unique_lock lock(mu_);
-            in = snap_.fans[index];
-            interval_ms = in.params->interval_ms;
-        }
-        // Curve mode ticks faster than the config law: a 100 ms tick turns the
-        // same %/s ramp into small steps instead of one 60% jump per second.
-        const int wait_ms = in.curve != nullptr ? std::min(interval_ms, curves_->tick_ms)
-                                                : interval_ms;
 
         const FanParams& p = *in.params;
         // max_speed is a hard ceiling. A floor above it is possible in a
         // hand-written config; the ceiling wins so clamp() never gets low > high.
         const int max_speed = p.max_speed;
         int target = cur_speed;
+        int desired = cur_speed;
 
         if (in.curve != nullptr) {
             // Curve mode: the temperature selects the duty directly. The slew
@@ -343,7 +385,8 @@ void Control::fan_loop(std::stop_token stop, int fan) {
                 target = curve_target_[index];
             }
 
-            target = std::clamp(target, 0, max_speed);
+            desired = std::clamp(target, 0, max_speed);
+            target = desired;
             if (!safety && curves_->rate_limit)
                 target = slew_step(cur_speed, target, curves_->up_rate, curves_->down_rate, dt);
 
@@ -393,9 +436,23 @@ void Control::fan_loop(std::stop_token stop, int fan) {
             snap_.fans[index].speed = cur_speed;
         }
 
-        std::unique_lock lock(wait_mu_);
-        wait_cv_.wait_for(lock, stop, std::chrono::milliseconds(wait_ms),
-                          [] { return false; });
+        if (in.curve != nullptr) {
+            if (desired == cur_speed) {
+                periodic_wait.reset();
+            } else if (now < write_pause_until) {
+                periodic_wait = std::max(
+                    std::chrono::ceil<std::chrono::milliseconds>(write_pause_until - now),
+                    std::chrono::milliseconds(1));
+            } else {
+                // Continue a slew-limited ramp at tick_ms without needing a new
+                // temperature sample; a new sample still wakes the wait early.
+                periodic_wait = std::chrono::milliseconds(curves_->tick_ms);
+            }
+        } else {
+            // The original law is incremental and is not time-based like curve
+            // slew; keep its configured cadence even when the snapshot is old.
+            periodic_wait = std::chrono::milliseconds(std::max(p.interval_ms, 1));
+        }
     }
 }
 

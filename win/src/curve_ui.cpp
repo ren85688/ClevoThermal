@@ -64,6 +64,15 @@ constexpr COLORREF kGrid = RGB(233, 236, 240);
 constexpr COLORREF kSafety = RGB(198, 40, 40);
 
 struct Editor {
+    ~Editor() {
+        if (font_title)
+            ::DeleteObject(font_title);
+        if (font_body)
+            ::DeleteObject(font_body);
+        if (font_small)
+            ::DeleteObject(font_small);
+    }
+
     HWND hwnd = nullptr;
     HWND owner = nullptr;
     std::wstring path;
@@ -909,7 +918,6 @@ bool show_curve_editor(HWND owner, HINSTANCE inst, const std::wstring& path) {
 }
 
 } // namespace cfc
-
 
 
 

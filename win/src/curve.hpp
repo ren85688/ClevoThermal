@@ -1,4 +1,4 @@
-﻿// Fan curve: a temperature -> speed mapping edited by the GUI and used by the
+// Fan curve: a temperature -> speed mapping edited by the GUI and used by the
 // control loop when enabled. Stored in curve.toml next to config.toml.
 #pragma once
 
@@ -20,6 +20,21 @@ struct FanCurve {
     // the last point the last speed applies.
     double speed_at_f(double temp_c) const;
     int speed_at(int temp_c) const;
+
+private:
+    struct Segment {
+        double h = 0.0;
+        double m0 = 0.0;
+        double m1 = 0.0;
+    };
+
+    // points is intentionally editable by the curve UI. The cache carries a copy
+    // of the source points and is refreshed only when they differ, so a missed
+    // invalidation cannot return a stale fan speed. Repeated queries only compare
+    // at most 32 points and reuse these buffers.
+    void ensure_cache_() const;
+    mutable std::vector<std::pair<int, int>> cached_points_;
+    mutable std::vector<Segment> cached_segments_;
 };
 
 struct Curves {

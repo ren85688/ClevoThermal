@@ -1,5 +1,6 @@
 #include "config.hpp"
 
+#include "control_law.hpp"
 #include "log.hpp"
 
 #include <toml.hpp>
@@ -97,6 +98,8 @@ std::optional<FanParams> parse_fan(const toml::table& t, std::string_view name) 
 
     if (*count < 1)
         return fail("'power_sample_count' must be >= 1");
+    if (*count > static_cast<int64_t>(kMaxPowerSamples))
+        return fail(std::format("'power_sample_count' must be <= {}", kMaxPowerSamples));
     if (*target < 0 || *target > 150)
         return fail("'target_temp' must be within 0-150 C");
     if (*offset < 0)
@@ -412,4 +415,3 @@ std::optional<Config> load_config(const std::string& path) {
 }
 
 } // namespace cfc
-

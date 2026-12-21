@@ -4,9 +4,9 @@
 #include "log.hpp"
 #include "wmi_acpi.hpp"
 
-#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <mutex>
 #include <thread>
@@ -76,7 +76,10 @@ public:
         expect_[0] = duty_[0];
         expect_[1] = duty_[1];
         wrote_ = true;
-        write_at_ = clock::now();
+        // The BIOS/EC needs a moment to apply a new duty. Sleep until the first
+        // meaningful readback instead of waking the old worker every 500 ms.
+        next_check_at_ = clock::now() + std::chrono::milliseconds(1500);
+        wake_cv_.notify_all();
         return 0;
     }
 
@@ -86,20 +89,27 @@ public:
         std::lock_guard lock(mu_);
         wrote_ = false;
         duty_[fan - 1] = -1;
-        return wmi::set_auto(fan == 1 ? 0x1u : 0x2u) ? 0 : -1;
+        const bool ok = wmi::set_auto(fan == 1 ? 0x1u : 0x2u);
+        wake_cv_.notify_all();
+        return ok ? 0 : -1;
     }
 
-    int rpm(int fan) override {
-        if (fan != 1 && fan != 2)
-            return -1;
+    bool read_rpms(int* fan1_rpm, int* fan2_rpm) override {
+        if (!fan1_rpm || !fan2_rpm)
+            return false;
+        *fan1_rpm = -1;
+        *fan2_rpm = -1;
         std::uint8_t buf[256] = {};
         if (!wmi::read_device(buf, sizeof(buf)))
-            return -1;
-        const int off = fan == 1 ? 2 : 4;
-        const int count = (buf[off] << 8) | buf[off + 1];
-        if (count <= 0)
-            return 0;
-        return static_cast<int>(kRpmNumerator / count + 0.5);
+            return false;
+        const auto rpm_from_count = [](int count) {
+            return count <= 0 ? 0 : static_cast<int>(kRpmNumerator / count + 0.5);
+        };
+        const int count1 = (buf[2] << 8) | buf[3];
+        const int count2 = (buf[4] << 8) | buf[5];
+        *fan1_rpm = rpm_from_count(count1);
+        *fan2_rpm = rpm_from_count(count2);
+        return true;
     }
 
     const char* backend() const override { return "WMI"; }
@@ -110,6 +120,7 @@ private:
             std::lock_guard lock(mu_);
             running_ = false;
         }
+        wake_cv_.notify_all();
         if (worker_.joinable())
             worker_.join();
         std::lock_guard lock(mu_);
@@ -121,24 +132,30 @@ private:
         wrote_ = false;
         errorf("WMI fan write failed ({}); restoring EC auto", what);
         wmi::set_auto(0x0F);
+        wake_cv_.notify_all();
     }
 
     // The BIOS returns the method id even when it skipped the write (ECOK=0),
     // so a write is only trusted after a readback matches.
     void watchdog() {
-        for (;;) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
-            std::lock_guard lock(mu_);
-            if (!running_)
-                return;
-            if (failed_ || !wrote_)
+        std::unique_lock lock(mu_);
+        while (running_) {
+            // No verification is needed until a write is pending. Waiting on
+            // the condition variable also lets stop() join immediately.
+            if (failed_ || !wrote_) {
+                wake_cv_.wait(lock);
                 continue;
-            if (clock::now() - write_at_ < std::chrono::milliseconds(1500))
+            }
+            if (clock::now() < next_check_at_) {
+                wake_cv_.wait_until(lock, next_check_at_);
                 continue;
+            }
 
             wmi::FanInfo i1, i2;
-            if (!wmi::read_fan_info(1, &i1) || !wmi::read_fan_info(2, &i2))
+            if (!wmi::read_fan_info(1, &i1) || !wmi::read_fan_info(2, &i2)) {
+                next_check_at_ = clock::now() + std::chrono::milliseconds(500);
                 continue;
+            }
             const bool ok1 = std::abs(i1.duty - expect_[0]) <= kDutyTolerance;
             const bool ok2 = std::abs(i2.duty - expect_[1]) <= kDutyTolerance;
             if (ok1 && ok2) {
@@ -146,8 +163,10 @@ private:
                 wrote_ = false;
                 continue;
             }
-            if (++strikes_ < 2)
+            if (++strikes_ < 2) {
+                next_check_at_ = clock::now() + std::chrono::milliseconds(500);
                 continue;
+            }
             errorf("WMI duty readback mismatch (want {}/{}, got {}/{}); restoring EC auto",
                    expect_[0], expect_[1], i1.duty, i2.duty);
             wmi::set_auto(0x0F);
@@ -157,15 +176,16 @@ private:
     }
 
     std::mutex mu_;
+    std::condition_variable_any wake_cv_;
     std::thread worker_;
-    std::atomic<bool> running_{false};
+    bool running_ = false;
     bool inited_ = false;
     bool failed_ = false;
     bool wrote_ = false;
     int strikes_ = 0;
     int duty_[2] = {-1, -1};
     int expect_[2] = {-1, -1};
-    clock::time_point write_at_{};
+    clock::time_point next_check_at_{};
 };
 
 } // namespace

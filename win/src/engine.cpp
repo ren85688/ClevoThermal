@@ -39,11 +39,16 @@ bool Engine::start(const std::string& config_path, std::string* err) {
 
     set_level(cfg_.debug_log ? Level::Debug : Level::Norm);
 
+    backend_.clear();
+    temp_source_.clear();
     ec_ = simulation_mode() ? make_sim_ec() : make_real_ec(cfg_.ec_backend);
     std::string why;
     if (!ec_->init(&why)) {
         if (err)
             *err = why;
+        // A failed init must not leave a half-initialised backend owned by the
+        // engine until the next reload or process exit.
+        ec_.reset();
         return false;
     }
 
@@ -54,8 +59,11 @@ bool Engine::start(const std::string& config_path, std::string* err) {
     if (!control_->probe(&why)) {
         if (err)
             *err = why;
+        control_.reset();
         ec_->set_auto(1);
         ec_->set_auto(2);
+        ec_.reset();
+        sensors_.reset();
         return false;
     }
 
@@ -74,9 +82,14 @@ void Engine::stop() {
         control_.reset();
     }
     if (ec_) {
-        ec_->set_auto(1);
-        ec_->set_auto(2);
-        log("fans restored to EC auto");
+        // Only a backend that completed init/start may be handed back to auto.
+        // Calling set_auto on a half-initialised PawnIO backend would dereference
+        // a null execute entry point.
+        if (running_) {
+            ec_->set_auto(1);
+            ec_->set_auto(2);
+            log("fans restored to EC auto");
+        }
         ec_.reset();
     }
     sensors_.reset();

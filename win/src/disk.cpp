@@ -3,10 +3,13 @@
 #include <windows.h>
 #include <winioctl.h>
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace cfc::disk {
@@ -74,7 +77,15 @@ struct DeviceDescriptor {
 };
 
 struct Cache {
+    struct Device {
+        int index = 0;
+        std::wstring model;
+        std::wstring path;
+    };
+
     ULONGLONG at = 0;
+    ULONGLONG discovered_at = 0;
+    std::vector<Device> devices;
     std::vector<DiskTemp> disks;
     std::string why;
 };
@@ -85,7 +96,7 @@ Cache g_cache;
 std::wstring model_of(HANDLE h) {
     Query q{};
     q.PropertyId = 0; // StorageDeviceProperty
-    std::vector<unsigned char> buf(1024);
+    alignas(DeviceDescriptor) std::array<unsigned char, 1024> buf{};
     DWORD ret = 0;
     if (!::DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof(q), buf.data(),
                            static_cast<DWORD>(buf.size()), &ret, nullptr))
@@ -128,7 +139,7 @@ bool nvme_temperature(HANDLE h, int* celsius) {
     spec.DataLength = 512;
     std::memcpy(q.Parameters, &spec, sizeof(spec));
 
-    std::vector<unsigned char> out(64 + 512);
+    alignas(SpecIn) std::array<unsigned char, 64 + 512> out{};
     DWORD ret = 0;
     const DWORD in_size = 8 + sizeof(SpecIn);
     if (!::DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, in_size, out.data(),
@@ -215,36 +226,69 @@ bool read_disk(int number, DiskTemp* out) {
     return true;
 }
 
+bool read_temperature(const std::wstring& path, int* celsius) {
+    HANDLE h = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                             nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return false;
+    const bool ok = temperature_of(h, celsius);
+    ::CloseHandle(h);
+    return ok;
+}
+
 } // namespace
 
 bool read_all(std::vector<DiskTemp>* out, std::string* why, unsigned cache_ms) {
     std::lock_guard lock(g_mu);
     const ULONGLONG now = ::GetTickCount64();
     const unsigned cache = cache_ms < 500 ? 500 : cache_ms;
-    if (g_cache.at && now - g_cache.at < cache) {
+    if (g_cache.at && now >= g_cache.at && now - g_cache.at < cache) {
         if (out)
             *out = g_cache.disks;
         if (g_cache.disks.empty() && why)
             *why = g_cache.why;
         return !g_cache.disks.empty();
     }
-    g_cache.at = now;
     g_cache.disks.clear();
 
-    std::vector<int> order;
-    const int sys = system_disk();
-    if (sys >= 0)
-        order.push_back(sys);
-    for (int i = 0; i < 16; i++) {
-        if (i != sys)
-            order.push_back(i);
+    // Opening PhysicalDrive0..15, querying the model and probing SMART are
+    // enumeration work, not sampling work. Keep the discovered temperature-
+    // capable devices and repeat enumeration only occasionally (or earlier if
+    // every cached device disappeared). A newly attached disk is picked up by
+    // the periodic rediscovery.
+    const ULONGLONG rediscover_after = std::max<ULONGLONG>(30000, cache * 4ULL);
+    const bool rediscover = g_cache.discovered_at == 0 || now < g_cache.discovered_at ||
+                            now - g_cache.discovered_at >= rediscover_after;
+    if (rediscover) {
+        g_cache.devices.clear();
+        std::vector<int> order;
+        const int sys = system_disk();
+        if (sys >= 0)
+            order.push_back(sys);
+        for (int i = 0; i < 16; i++) {
+            if (i != sys)
+                order.push_back(i);
+        }
+        for (int number : order) {
+            DiskTemp t{};
+            if (!read_disk(number, &t))
+                continue;
+            g_cache.devices.push_back(
+                {number, t.model, L"\\\\.\\PhysicalDrive" + std::to_wstring(number)});
+            g_cache.disks.push_back(std::move(t));
+        }
+        g_cache.discovered_at = g_cache.disks.empty() ? 0 : now;
+    } else {
+        for (const auto& device : g_cache.devices) {
+            int celsius = 0;
+            if (read_temperature(device.path, &celsius))
+                g_cache.disks.push_back({device.index, celsius, device.model});
+        }
+        if (g_cache.disks.empty())
+            g_cache.discovered_at = 0;
     }
 
-    for (int number : order) {
-        DiskTemp t{};
-        if (read_disk(number, &t))
-            g_cache.disks.push_back(t);
-    }
+    g_cache.at = now;
     g_cache.why = g_cache.disks.empty() ? "没有硬盘报告温度" : std::string();
     if (why && !g_cache.why.empty())
         *why = g_cache.why;

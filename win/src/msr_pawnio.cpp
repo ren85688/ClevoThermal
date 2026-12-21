@@ -23,6 +23,20 @@ pfn_close g_close = nullptr;
 std::mutex g_mu;
 bool g_ready = false;
 
+void release_locked() {
+    if (g_handle && g_close)
+        g_close(g_handle);
+    g_handle = nullptr;
+    if (g_lib)
+        ::FreeLibrary(g_lib);
+    g_lib = nullptr;
+    g_open = nullptr;
+    g_load = nullptr;
+    g_exec = nullptr;
+    g_close = nullptr;
+    g_ready = false;
+}
+
 std::wstring exe_dir() {
     wchar_t buf[MAX_PATH] = {};
     ::GetModuleFileNameW(nullptr, buf, MAX_PATH);
@@ -51,13 +65,16 @@ bool init(std::string* err) {
     if (!g_open || !g_load || !g_exec || !g_close) {
         if (err)
             *err = "PawnIOLib 导出缺失";
+        release_locked();
         return false;
     }
 
     const HRESULT hr = g_open(&g_handle);
     if (FAILED(hr)) {
+        g_handle = nullptr;
         if (err)
             *err = "pawnio_open 失败，请用管理员运行";
+        release_locked();
         return false;
     }
 
@@ -66,7 +83,6 @@ bool init(std::string* err) {
         dir + L"\\IntelMSR.bin",
         L"C:\\Program Files\\PawnIO\\IntelMSR.bin",
         L"C:\\Program Files\\PawnIO\\modules\\IntelMSR.bin",
-        L"C:\\Users\\Ren\\Documents\\deepseek-harness\\default-workspace\\clevo\\pawnio\\release_0_2_11\\IntelMSR.bin",
     };
     std::vector<UCHAR> blob;
     for (const auto& p : candidates) {
@@ -84,11 +100,13 @@ bool init(std::string* err) {
     if (blob.empty()) {
         if (err)
             *err = "IntelMSR.bin 未找到";
+        release_locked();
         return false;
     }
     if (FAILED(g_load(g_handle, blob.data(), blob.size()))) {
         if (err)
             *err = "IntelMSR.bin 加载失败";
+        release_locked();
         return false;
     }
 

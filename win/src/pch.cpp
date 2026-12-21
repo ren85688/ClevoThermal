@@ -35,6 +35,17 @@ State& state() {
     return s;
 }
 
+void release(State& s) {
+    if (s.handle && s.close)
+        s.close(s.handle);
+    s.handle = nullptr;
+    if (s.lib)
+        ::FreeLibrary(s.lib);
+    s.lib = nullptr;
+    s.exec = nullptr;
+    s.close = nullptr;
+}
+
 std::mutex g_mu;
 int g_cache_c = -1;
 bool g_cache_ok = false;
@@ -103,6 +114,7 @@ bool init(std::string* why) {
         s.why = "PawnIOLib 导出缺失";
         if (why)
             *why = s.why;
+        release(s);
         return false;
     }
 
@@ -111,6 +123,7 @@ bool init(std::string* why) {
         s.failed = true;
         if (why)
             *why = s.why;
+        release(s);
         return false;
     }
     if (open(&s.handle) < 0) {
@@ -119,15 +132,15 @@ bool init(std::string* why) {
         s.why = "PawnIO 打开失败（需要管理员权限）";
         if (why)
             *why = s.why;
+        release(s);
         return false;
     }
     if (load(s.handle, blob.data(), blob.size()) < 0) {
-        s.close(s.handle);
-        s.handle = nullptr;
         s.failed = true;
         s.why = "IntelPCHThermal 模块加载失败";
         if (why)
             *why = s.why;
+        release(s);
         return false;
     }
     logf("PCH thermal module loaded");
@@ -218,10 +231,12 @@ bool read(int* celsius, std::string* why, unsigned cache_ms) {
 void shutdown() {
     std::lock_guard lock(g_mu);
     State& s = state();
-    if (s.handle && s.close) {
-        s.close(s.handle);
-        s.handle = nullptr;
-    }
+    release(s);
+    s.failed = false;
+    s.why.clear();
+    g_cache_at = 0;
+    g_cache_ok = false;
+    g_cache_why.clear();
 }
 
 } // namespace cfc::pch

@@ -7,12 +7,36 @@
 #include "log.hpp"
 #include "platform.hpp"
 
+#include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <new>
 #include <string>
+
+namespace {
+std::atomic<bool> g_count_allocations{false};
+std::atomic<std::size_t> g_allocations{0};
+} // namespace
+
+// The only global allocation hooks in the test executable. They let the curve
+// test prove that repeated interpolation calls allocate nothing, instead of
+// relying on a proxy metric. Everything still goes through malloc/free.
+void* operator new(std::size_t size) {
+    if (g_count_allocations.load(std::memory_order_relaxed))
+        g_allocations.fetch_add(1, std::memory_order_relaxed);
+    if (void* p = std::malloc(size == 0 ? 1 : size))
+        return p;
+    throw std::bad_alloc();
+}
+void* operator new[](std::size_t size) { return ::operator new(size); }
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 
 namespace {
 
@@ -24,10 +48,20 @@ void check(bool ok, const char* what) {
         g_failures++;
 }
 
-using cfc::average_tail;
 using cfc::lookup_min_speed;
-using cfc::push_window;
+using cfc::PowerHistory;
 using cfc::slew_step;
+
+bool curve_queries_do_not_allocate(const cfc::FanCurve& curve) {
+    (void)curve.speed_at_f(57.25); // build the cache once
+    g_allocations.store(0, std::memory_order_relaxed);
+    g_count_allocations.store(true, std::memory_order_relaxed);
+    double sum = 0.0;
+    for (int i = 0; i < 1000; ++i)
+        sum += curve.speed_at_f(30.0 + (i % 701) * 0.1);
+    g_count_allocations.store(false, std::memory_order_relaxed);
+    return sum > 0.0 && g_allocations.load(std::memory_order_relaxed) == 0;
+}
 
 void test_law() {
     const std::vector<std::pair<int, int>> table = {{1, 20}, {20, 25}, {40, 30}, {50, 40}};
@@ -38,14 +72,22 @@ void test_law() {
     check(lookup_min_speed(table, 45.0) == 30, "between rows");
     check(lookup_min_speed(table, 1e9) == 40, "above the last row uses the last speed");
 
-    std::vector<double> hist;
+    PowerHistory hist;
     for (int i = 0; i < 10; i++)
-        push_window(hist, i, 5);
-    check(hist.size() == 5, "window is capped");
-    check(hist.front() == 5.0 && hist.back() == 9.0, "window keeps the newest samples");
-    check(std::fabs(average_tail(hist, 5) - 7.0) < 1e-9, "average of the whole window");
-    check(std::fabs(average_tail(hist, 2) - 8.5) < 1e-9, "average of the tail");
-    check(average_tail({}, 3) == 0.0, "empty history averages to zero");
+        hist.push(i);
+    check(hist.size() == 10, "ring history tracks the number of samples");
+    check(std::fabs(hist.average_tail(5) - 7.0) < 1e-9, "average of the newest samples");
+    check(std::fabs(hist.average_tail(2) - 8.5) < 1e-9, "average of a shorter tail");
+    hist.clear();
+    check(hist.size() == 0 && hist.average_tail(3) == 0.0,
+          "cleared ring history averages to zero");
+    for (int i = 0; i < static_cast<int>(cfc::kMaxPowerSamples) + 10; ++i)
+        hist.push(i);
+    check(hist.size() == cfc::kMaxPowerSamples, "ring history is capped at its fixed capacity");
+    check(std::fabs(hist.average_tail(cfc::kMaxPowerSamples) - 69.5) < 1e-9,
+          "wrapped history averages the newest full window");
+    check(std::fabs(hist.average_tail(5) - 127.0) < 1e-9,
+          "wrapped history keeps newest samples in order");
 
     // Curve-mode slew limiting: 60 %/s up, 20 %/s down.
     check(slew_step(20, 89, 60, 20, 1.0) == 80, "up rate 60 %/s over 1 s");
@@ -125,6 +167,19 @@ void test_config(const std::filesystem::path& dir) {
     auto parsed = cfc::load_config(core_source.string());
     check(parsed.has_value() && parsed->cpu_temp_source == "core",
           "cpu_temp_source is read from config.toml");
+
+    const auto too_many = dir / L"too_many_samples.toml";
+    std::string oversized = text;
+    const std::string sample_key = "power_sample_count=5";
+    const auto sample_at = oversized.find(sample_key);
+    check(sample_at != std::string::npos, "default config contains power_sample_count");
+    if (sample_at != std::string::npos) {
+        oversized.replace(sample_at, sample_key.size(),
+                          "power_sample_count=" + std::to_string(cfc::kMaxPowerSamples + 1));
+        write_file(too_many, oversized);
+        check(!cfc::load_config(too_many.string()).has_value(),
+              "power_sample_count above the hard limit is rejected before narrowing");
+    }
 }
 
 void test_curves(const std::filesystem::path& dir) {
@@ -155,6 +210,8 @@ void test_curves(const std::filesystem::path& dir) {
     const double mid = defaults.cpu.speed_at_f(47.5);
     check(mid > 15.0 && mid < 20.0, "cubic midpoint stays between the surrounding points");
     check(std::abs(defaults.cpu.speed_at_f(60) - 35.0) < 1e-6, "cubic curve passes through a point");
+    check(curve_queries_do_not_allocate(defaults.cpu),
+          "1000 repeated curve interpolations allocate no heap memory");
 
     const auto path = dir / L"curve.toml";
     cfc::Curves custom = defaults;
@@ -220,6 +277,28 @@ void test_curves(const std::filesystem::path& dir) {
     auto created = cfc::load_curves(missing.string());
     check(created.has_value() && std::filesystem::exists(missing),
           "missing curve file is created from defaults");
+
+    const auto over_limit = dir / L"curve_too_many.toml";
+    cfc::Curves dense = defaults;
+    dense.cpu.points.clear();
+    for (int i = 0; i <= 32; ++i)
+        dense.cpu.points.emplace_back(i * 2, i * 3);
+    check(!cfc::save_curves(over_limit.string(), dense),
+          "a curve with more than 32 points is rejected");
+    dense.cpu.points.pop_back();
+    check(cfc::save_curves(over_limit.string(), dense),
+          "a curve with exactly 32 points is accepted");
+
+    // speed_at_f() is called hundreds of times while painting. The cache must be
+    // reused for repeated queries and invalidated when a control point changes.
+    const double before = defaults.cpu.speed_at_f(57.5);
+    cfc::FanCurve edited = defaults.cpu;
+    check(edited.speed_at_f(57.5) == before, "copied curve keeps the same interpolation");
+    edited.points[4].second = 80; // the control point at 60 C, next to 57.5 C
+    const double after = edited.speed_at_f(57.5);
+    check(after > before + 0.5, "editing a point invalidates the interpolation cache");
+    edited.points[4].second = defaults.cpu.points[4].second;
+    check(edited.speed_at_f(57.5) == before, "restoring a point restores the interpolation");
 }
 
 void test_dts() {
@@ -248,5 +327,3 @@ int main() {
                 g_failures == 1 ? "" : "s");
     return g_failures == 0 ? 0 : 1;
 }
-
-

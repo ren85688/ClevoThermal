@@ -18,7 +18,13 @@ public:
     // fan is 1 (CPU) or 2 (GPU); percent is 0-100.
     virtual int set_speed(int fan, int percent) = 0;
     virtual int set_auto(int fan) = 0;
-    virtual int rpm(int fan) = 0;
+
+    // Reads both tachometers in one backend transaction. Some interfaces (WMI
+    // 0x0C, DCHU _DSM) return both fans in the same buffer, so querying them
+    // separately used to duplicate the EC/ACPI round trip every sample. On
+    // failure both outputs are set to -1. A successful read may still report 0
+    // RPM for a stopped fan.
+    virtual bool read_rpms(int* fan1_rpm, int* fan2_rpm) = 0;
 
     virtual const char* backend() const = 0;
 };

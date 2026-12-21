@@ -1,4 +1,4 @@
-﻿#include "sensors.hpp"
+#include "sensors.hpp"
 
 #include "dts.hpp"
 #include "log.hpp"
@@ -161,6 +161,11 @@ public:
     bool open_msr(std::string* err, const std::string& source) {
         if (!msr::init(err))
             return false;
+        // Processor count is fixed for this sensor instance. GetSystemInfo used
+        // to run on every core scan (up to 24 times per temperature refresh).
+        SYSTEM_INFO si{};
+        ::GetSystemInfo(&si);
+        logical_processors_ = std::max<DWORD>(1, std::min<DWORD>(si.dwNumberOfProcessors, 64));
         std::uint64_t unit = 0;
         if (!msr::read(kMsrRaplPowerUnit, &unit)) {
             if (err)
@@ -370,21 +375,13 @@ private:
     // Reading it only on the calling thread's core was the reason a lightly
     // loaded machine could report a cold, idle core as "the CPU temperature".
     int read_max_core() const {
-        SYSTEM_INFO si{};
-        ::GetSystemInfo(&si);
-        DWORD count = si.dwNumberOfProcessors;
-        if (count == 0)
-            count = 1;
-        if (count > 64)
-            count = 64; // GetSystemInfo covers one processor group
-
         HANDLE thread = ::GetCurrentThread();
         DWORD_PTR old = ::SetThreadAffinityMask(thread, static_cast<DWORD_PTR>(1));
         if (old == 0)
             old = 1;
 
         int best = -1;
-        for (DWORD i = 0; i < count; i++) {
+        for (DWORD i = 0; i < logical_processors_; i++) {
             if (!::SetThreadAffinityMask(thread, static_cast<DWORD_PTR>(1) << i))
                 continue;
             std::uint64_t v = 0;
@@ -399,6 +396,10 @@ private:
     }
 
     bool use_ec_ = false;
+    // GetSystemInfo covers the current processor group, hence the 64 cap. The
+    // original scan used the same group; caching does not change which cores are
+    // sampled, only removes repeated topology queries.
+    DWORD logical_processors_ = 1;
     unsigned esu_ = 0;
     double uj_per_tick_ = 0.0;
     Source source_ = Source::Auto;
@@ -729,5 +730,4 @@ std::unique_ptr<ISensors> make_real_sensors(const std::string& cpu_temp_source,
 std::unique_ptr<ISensors> make_sim_sensors() { return std::make_unique<SimSensors>(); }
 
 } // namespace cfc
-
 

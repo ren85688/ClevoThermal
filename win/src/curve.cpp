@@ -1,4 +1,4 @@
-﻿#include "curve.hpp"
+#include "curve.hpp"
 
 #include "log.hpp"
 
@@ -19,6 +19,11 @@ constexpr int kMaxPoints = 32;
 bool validate(const FanCurve& c, std::string_view name) {
     if (static_cast<int>(c.points.size()) < kMinPoints) {
         logf("[{}] a curve needs at least {} points", name, kMinPoints);
+        return false;
+    }
+    if (static_cast<int>(c.points.size()) > kMaxPoints) {
+        logf("[{}] a curve can have at most {} points, got {}", name, kMaxPoints,
+             c.points.size());
         return false;
     }
     for (std::size_t i = 0; i < c.points.size(); i++) {
@@ -79,17 +84,17 @@ void write_curve(std::ostream& out, const char* name, const FanCurve& c) {
 
 } // namespace
 
-double FanCurve::speed_at_f(double temp_c) const {
-    if (points.empty())
-        return 0.0;
-    if (points.size() == 1)
-        return points.front().second;
-    if (temp_c <= points.front().first)
-        return points.front().second;
-    if (temp_c >= points.back().first)
-        return points.back().second;
+void FanCurve::ensure_cache_() const {
+    if (cached_points_.size() == points.size() &&
+        std::equal(points.begin(), points.end(), cached_points_.begin()))
+        return;
 
+    cached_points_ = points;
     const std::size_t n = points.size();
+    cached_segments_.clear();
+    if (n < 2)
+        return;
+
     std::vector<double> h(n - 1), delta(n - 1);
     for (std::size_t i = 0; i + 1 < n; i++) {
         h[i] = static_cast<double>(points[i + 1].first - points[i].first);
@@ -124,18 +129,35 @@ double FanCurve::speed_at_f(double temp_c) const {
             m[i + 1] = scale * b * delta[i];
         }
     }
+    cached_segments_.resize(n - 1);
+    for (std::size_t i = 0; i + 1 < n; i++)
+        cached_segments_[i] = {h[i], m[i], m[i + 1]};
+}
+
+double FanCurve::speed_at_f(double temp_c) const {
+    if (points.empty())
+        return 0.0;
+    if (points.size() == 1)
+        return points.front().second;
+    if (temp_c <= points.front().first)
+        return points.front().second;
+    if (temp_c >= points.back().first)
+        return points.back().second;
+
+    ensure_cache_();
 
     std::size_t i = 0;
-    while (i + 2 < n && temp_c > points[i + 1].first)
+    while (i + 1 < cached_segments_.size() && temp_c > points[i + 1].first)
         i++;
 
-    const double t = (temp_c - points[i].first) / h[i];
+    const Segment& segment = cached_segments_[i];
+    const double t = (temp_c - points[i].first) / segment.h;
     const double t2 = t * t;
     const double t3 = t2 * t;
     const double y = (2.0 * t3 - 3.0 * t2 + 1.0) * points[i].second +
-                     (t3 - 2.0 * t2 + t) * h[i] * m[i] +
+                     (t3 - 2.0 * t2 + t) * segment.h * segment.m0 +
                      (-2.0 * t3 + 3.0 * t2) * points[i + 1].second +
-                     (t3 - t2) * h[i] * m[i + 1];
+                     (t3 - t2) * segment.h * segment.m1;
     return std::clamp(y, 0.0, 100.0);
 }
 
@@ -307,4 +329,3 @@ bool save_curves(const std::string& path, const Curves& curves) {
 }
 
 } // namespace cfc
-

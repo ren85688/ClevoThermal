@@ -20,11 +20,29 @@ $src = @(
     (Join-Path $win 'src\platform.cpp')
 )
 
-& $gpp -std=c++23 -O1 -g -Wall -Wextra -Wno-deprecated-literal-operator -mconsole `
+& $gpp -std=c++23 -O1 -g -Wall -Wextra -Wno-deprecated-literal-operator -Wno-mismatched-new-delete -mconsole `
     -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00 `
     -I (Join-Path $win 'src') -I $build -I (Join-Path $root 'third_party\tomlplusplus') `
     $src -o (Join-Path $build 'cfc_tests.exe') -static -static-libgcc -static-libstdc++ -luuid -lole32 -lshell32
 if ($LASTEXITCODE -ne 0) { throw "test build failed" }
 
+$controlSrc = @(
+    (Join-Path $win 'tests\control_tests.cpp'),
+    (Join-Path $win 'src\control.cpp'),
+    (Join-Path $win 'src\curve.cpp'),
+    (Join-Path $win 'src\log.cpp')
+)
+
+& $gpp -std=c++23 -O1 -g -Wall -Wextra -Wno-deprecated-literal-operator -mconsole `
+    -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00 `
+    -I (Join-Path $win 'src') -I $build -I (Join-Path $root 'third_party\tomlplusplus') `
+    $controlSrc -o (Join-Path $build 'control_tests.exe') -static -static-libgcc -static-libstdc++ `
+    -luuid -lole32 -lshell32
+if ($LASTEXITCODE -ne 0) { throw "control test build failed" }
+
 & (Join-Path $build 'cfc_tests.exe')
-exit $LASTEXITCODE
+$unitExit = $LASTEXITCODE
+& (Join-Path $build 'control_tests.exe')
+$controlExit = $LASTEXITCODE
+if ($unitExit -ne 0 -or $controlExit -ne 0) { exit 1 }
+exit 0

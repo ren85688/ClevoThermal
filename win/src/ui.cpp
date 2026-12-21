@@ -25,6 +25,7 @@
 #include <shellapi.h>
 #include <uxtheme.h>
 
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cwchar>
@@ -36,7 +37,7 @@ namespace {
 
 constexpr wchar_t kClassName[] = L"CfcMainWnd";
 constexpr wchar_t kAppName[] = L"Clevo 风扇控制";
-constexpr wchar_t kAppVersion[] = L"2.7.0";
+constexpr wchar_t kAppVersion[] = L"2.8.0";
 constexpr wchar_t kTaskName[] = L"ClevoFanControl";
 constexpr wchar_t kMutexName[] = L"ClevoFanControl.Win.3";
 
@@ -427,16 +428,19 @@ void paint_card(HDC dc, RECT r, const wchar_t* title, const cfc::FanInput& f, bo
         const wchar_t* label;
         std::wstring value;
     };
-    std::vector<Row> rows;
-    rows.reserve(3);
+    std::array<Row, 3> rows{};
+    int row_count = 0;
     if (g_show_rpm)
-        rows.push_back({L"转速", !running ? L"--" : f.rpm >= 0 ? wfmt(L"%d RPM", f.rpm) : L"读取失败"});
-    rows.push_back({L"占空比", duty});
+        rows[row_count++] = {L"转速", !running ? L"--"
+                                      : f.rpm >= 0 ? wfmt(L"%d RPM", f.rpm)
+                                                   : L"读取失败"};
+    rows[row_count++] = {L"占空比", duty};
     if (g_show_power)
-        rows.push_back({L"平均功耗", running ? wfmt(L"%.1f W", f.avg_power) : L"--"});
+        rows[row_count++] = {L"平均功耗", running ? wfmt(L"%.1f W", f.avg_power) : L"--"};
 
     int y = r.top + s(110);
-    for (const auto& row : rows) {
+    for (int i = 0; i < row_count; ++i) {
+        const auto& row = rows[i];
         RECT lab{r.left + pad, y, r.left + pad + s(72), y + s(18)};
         RECT val{r.left + pad + s(64), y, r.right - pad, y + s(18)};
         draw_text(dc, row.label, lab, g_font_small, kMuted);
@@ -471,26 +475,27 @@ void paint_temps(HDC dc, RECT r) {
         bool ok;
         int value;
     };
-    std::vector<Cell> cells;
+    std::array<Cell, 4> cells{};
+    int cell_count = 0;
     if (g_show_pch)
-        cells.push_back({L"PCH（南桥）", g_pch_ok, g_pch_c});
+        cells[cell_count++] = {L"PCH（南桥）", g_pch_ok, g_pch_c};
     if (g_show_disk) {
         for (const auto& d : g_disks) {
-            if (cells.size() >= 4)
+            if (cell_count >= static_cast<int>(cells.size()))
                 break;
-            cells.push_back({d.model.empty() ? L"硬盘" : d.model, true, d.celsius});
+            cells[cell_count++] = {d.model.empty() ? L"硬盘" : d.model, true, d.celsius};
         }
-        if (g_disks.empty())
-            cells.push_back({L"硬盘", false, 0});
+        if (g_disks.empty() && cell_count < static_cast<int>(cells.size()))
+            cells[cell_count++] = {L"硬盘", false, 0};
     }
-    if (cells.empty())
+    if (cell_count == 0)
         return;
 
     fill_round(dc, r, s(10), kCard, kBorder);
     const int pad = s(16);
     const int inner = r.right - r.left - 2 * pad;
-    const int col_w = inner / static_cast<int>(cells.size());
-    for (std::size_t i = 0; i < cells.size(); i++) {
+    const int col_w = inner / cell_count;
+    for (int i = 0; i < cell_count; i++) {
         const int x = r.left + pad + static_cast<int>(i) * col_w;
         RECT label{x, r.top + s(8), x + col_w - s(10), r.top + s(26)};
         draw_text(dc, cells[i].label, label, g_font_small, kMuted,
@@ -656,6 +661,11 @@ void tray_update(HWND hwnd) {
 void show_window(HWND hwnd) {
     ::ShowWindow(hwnd, SW_SHOW);
     ::SetForegroundWindow(hwnd);
+    // PCH/disk reads are display-only and paused while hidden. Forget their last
+    // timestamps so the next timer tick refreshes the newly visible window.
+    g_pch_at = 0;
+    g_disk_at = 0;
+    ::InvalidateRect(hwnd, nullptr, FALSE);
 }
 
 void update_pause_button(HWND hwnd) {
@@ -914,26 +924,30 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 ::KillTimer(hwnd, 2);
             return 0;
         }
-        // Repainting a hidden window is wasted work; the tray tooltip does not
-        // need to be refreshed every second either.
+        // Everything in this block paints the window or collects data used only
+        // by the window/tooltip. PCH/disk/PCIe-status reads are unnecessary while
+        // hidden in the tray; fan control runs on its own worker threads.
         {
             static int ticks = 0;
-            if (::IsWindowVisible(hwnd))
+            if (::IsWindowVisible(hwnd)) {
                 ::InvalidateRect(hwnd, nullptr, FALSE);
-            // Sensor polling uses the intervals set in the curve editor.
-            const ULONGLONG now = ::GetTickCount64();
-            if (g_show_pch && now - g_pch_at >= static_cast<ULONGLONG>(g_pch_refresh_ms)) {
-                g_pch_at = now;
-                std::string why;
-                g_pch_ok = cfc::pch::read(&g_pch_c, &why, 500);
+                // Sensor polling uses the intervals set in the curve editor.
+                const ULONGLONG now = ::GetTickCount64();
+                if (g_show_pch && now - g_pch_at >= static_cast<ULONGLONG>(g_pch_refresh_ms)) {
+                    g_pch_at = now;
+                    std::string why;
+                    g_pch_ok = cfc::pch::read(&g_pch_c, &why, 500);
+                }
+                if (g_show_disk &&
+                    now - g_disk_at >= static_cast<ULONGLONG>(g_disk_refresh_ms)) {
+                    g_disk_at = now;
+                    std::string why;
+                    cfc::disk::read_all(&g_disks, &why,
+                                        static_cast<unsigned>(g_disk_refresh_ms));
+                }
+                if (ticks % 2 == 0)
+                    g_pcie_on = cfc::power::pcie_saving_active();
             }
-            if (g_show_disk && now - g_disk_at >= static_cast<ULONGLONG>(g_disk_refresh_ms)) {
-                g_disk_at = now;
-                std::string why;
-                cfc::disk::read_all(&g_disks, &why, 500);
-            }
-            if (ticks % 2 == 0)
-                g_pcie_on = cfc::power::pcie_saving_active();
             if (++ticks % 5 == 0)
                 tray_update(hwnd);
         }
@@ -1232,10 +1246,16 @@ int run_probe() {
     else
         line(L"GPU：未检测到（风扇 2 将使用 [gpu_cpu_only] 曲线）");
 
-    line(wfmt(L"风扇转速：1 = %d RPM，2 = %d RPM", ec->rpm(1), ec->rpm(2)));
+    int rpm1 = -1;
+    int rpm2 = -1;
+    if (ec->read_rpms(&rpm1, &rpm2))
+        line(wfmt(L"风扇转速：1 = %d RPM，2 = %d RPM", rpm1, rpm2));
+    else
+        line(L"风扇转速：读取失败");
     line(L"自检不写入风扇，程序即将退出。");
 
     ::MessageBoxW(nullptr, report.c_str(), kAppName, MB_ICONINFORMATION | MB_OK);
+    cfc::pch::shutdown();
     return 0;
 }
 
@@ -1334,8 +1354,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     }
 
     g_engine.stop();
+    cfc::pch::shutdown();
     if (mutex)
         ::CloseHandle(mutex);
     return 0;
 }
-

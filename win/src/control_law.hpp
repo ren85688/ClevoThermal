@@ -3,12 +3,57 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
-#include <numeric>
 #include <utility>
 #include <vector>
 
 namespace cfc {
+
+// Upper bound for a power averaging window. At the fastest supported sampling
+// interval (0.5 s) this is one minute of history. It also bounds the storage of
+// PowerHistory and prevents a malformed config from requesting an oversized
+// allocation.
+inline constexpr std::size_t kMaxPowerSamples = 120;
+
+// Fixed-capacity ring of the newest power samples. The old vector + erase(begin)
+// moved every remaining element after each sample; push() now only advances an
+// index and never allocates.
+class PowerHistory {
+public:
+    void push(double value) {
+        samples_[head_] = value;
+        head_ = (head_ + 1) % samples_.size();
+        if (size_ < samples_.size())
+            ++size_;
+    }
+
+    void clear() {
+        head_ = 0;
+        size_ = 0;
+    }
+
+    std::size_t size() const { return size_; }
+
+    // Average of the newest n samples. n can be smaller than the stored history
+    // because CPU power feeds both the CPU fan and the CPU-only GPU fan law.
+    double average_tail(std::size_t n) const {
+        if (size_ == 0 || n == 0)
+            return 0.0;
+        const std::size_t take = std::min(n, size_);
+        double sum = 0.0;
+        for (std::size_t i = 0; i < take; ++i) {
+            const std::size_t index = (head_ + samples_.size() - 1 - i) % samples_.size();
+            sum += samples_[index];
+        }
+        return sum / static_cast<double>(take);
+    }
+
+private:
+    std::array<double, kMaxPowerSamples> samples_{};
+    std::size_t head_ = 0; // next slot to overwrite
+    std::size_t size_ = 0;
+};
 
 // Step lookup from min_speed_list: the average power selects a row, whose speed
 // becomes the floor. Below the first row the first speed applies, above the last
@@ -22,22 +67,6 @@ inline int lookup_min_speed(const std::vector<std::pair<int, int>>& list, double
             break;
     }
     return speed;
-}
-
-// Average of the newest n samples. The history may be longer than one fan needs,
-// because a single source can feed two fans with different window sizes.
-inline double average_tail(const std::vector<double>& v, std::size_t n) {
-    if (v.empty() || n == 0)
-        return 0.0;
-    const std::size_t take = std::min(n, v.size());
-    const auto first = v.end() - static_cast<std::ptrdiff_t>(take);
-    return std::accumulate(first, v.end(), 0.0) / static_cast<double>(take);
-}
-
-inline void push_window(std::vector<double>& v, double value, std::size_t cap) {
-    v.push_back(value);
-    if (v.size() > cap)
-        v.erase(v.begin());
 }
 
 // Moves current toward target by at most the configured rate over dt seconds.
