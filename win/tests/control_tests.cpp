@@ -353,15 +353,11 @@ void test_force_cooling_overrides_rate_limit() {
     curves.show_rpm = false;
     curves.show_power = false;
     curves.force_cooling.enabled = true;
-    curves.force_cooling.cpu_temp = 90;
-    curves.force_cooling.gpu_temp = 85;
-    curves.force_cooling.hysteresis = 5;
-    curves.force_cooling.trigger_delay_ms = 0;
-    curves.force_cooling.release_delay_ms = 0;
+    curves.force_cooling.target_temp = 90;
 
     FakeEc ec;
     FakeSensors sensors;
-    sensors.cpu_temp = 90; // below the curve's 95 C safety override, at Force Cooling threshold
+    sensors.cpu_temp = 90; // below the curve's 95 C safety override, at the single target
     cfc::Control control(cfg, ec, sensors, &curves);
     std::string err;
     check(control.probe(&err), "probe for Force Cooling integration case");
@@ -378,7 +374,7 @@ void test_force_cooling_overrides_rate_limit() {
         [&] { return !control.snapshot().policy.force_cooling; }, 2500ms);
     const bool dropping = wait_until([&] { return ec.speed(1) < 100; }, 800ms);
     check(released && dropping && ec.speed(1) > 90,
-          "Force Cooling release returns to the normal slew-limited curve");
+          "automatic Force Cooling release returns to the normal slew-limited curve");
     control.stop();
 }
 

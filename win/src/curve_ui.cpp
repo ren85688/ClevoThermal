@@ -49,7 +49,6 @@ constexpr int ID_FAN_ASSIST = 4017;
 constexpr int ID_FORCE_COOLING = 4018;
 constexpr int ID_ASSIST_CPU_GPU = 4019;
 constexpr int ID_ASSIST_GPU_CPU = 4020;
-constexpr int ID_POLICY_TOGGLE = 4021;
 constexpr int ID_TABLE_BASE = 6000; // + row*2 + column (0 = CPU, 1 = GPU)
 constexpr int ID_POLICY_BASE = 7000;
 
@@ -71,11 +70,7 @@ enum class PolicyField : int {
     AssistTriggerDelay,
     AssistReleaseDelay,
     AssistHysteresis,
-    ForceCpuTemp,
-    ForceGpuTemp,
-    ForceHysteresis,
-    ForceTriggerDelay,
-    ForceReleaseDelay,
+    ForceTargetTemp,
     Count,
 };
 
@@ -119,7 +114,7 @@ struct Editor {
     POINT mouse{};
     bool saved = false;
     bool updating_table = false;
-    bool policy_expanded = false;
+    int page = 0; // 0 = curves + Force Cooling, 1 = Fan Assist settings
 
     HWND edit_safety = nullptr;
     HWND edit_interval = nullptr;
@@ -136,9 +131,10 @@ struct Editor {
     HWND chk_force = nullptr;
     HWND chk_assist_cpu_gpu = nullptr;
     HWND chk_assist_gpu_cpu = nullptr;
-    HWND btn_policy_toggle = nullptr;
     HWND edit_pch = nullptr;
     HWND edit_disk = nullptr;
+    HWND static_pch_unit = nullptr;
+    HWND static_disk_unit = nullptr;
     HWND policy_edits[static_cast<int>(PolicyField::Count)]{};
     HWND table_cpu[kTableRows]{};
     HWND table_gpu[kTableRows]{};
@@ -153,62 +149,69 @@ struct Editor {
 struct PolicyEditSpec {
     PolicyField field;
     int y;
-    int label_x;
-    int label_w;
     int edit_x;
     int edit_w;
     const wchar_t* label;
     const wchar_t* unit;
-    int unit_x;
+    const wchar_t* description;
     int FanAssistConfig::* assist_member;
     int ForceCoolingConfig::* force_member;
 };
 
 constexpr PolicyEditSpec kPolicyEdits[] = {
-    {PolicyField::CpuTempTrigger, 666, 24, 60, 88, 44, L"CPU热源", L"°C", 136,
+    {PolicyField::CpuTempTrigger, 164, 194, 56, L"CPU 热源触发温度", L"°C",
+     L"CPU 热源达到此温度，才允许 CPU→GPU 联动。",
      &FanAssistConfig::cpu_temp_trigger, nullptr},
-    {PolicyField::GpuTempTrigger, 666, 174, 60, 238, 44, L"GPU热源", L"°C", 286,
+    {PolicyField::GpuTempTrigger, 188, 194, 56, L"GPU 热源触发温度", L"°C",
+     L"GPU 热源达到此温度，才允许 GPU→CPU 联动。",
      &FanAssistConfig::gpu_temp_trigger, nullptr},
-    {PolicyField::CpuDutyTrigger, 666, 324, 60, 388, 44, L"CPU目标", L"%", 436,
+    {PolicyField::CpuDutyTrigger, 212, 194, 56, L"CPU 目标触发", L"%",
+     L"CPU 风扇未辅助目标达到此百分比，才允许辅助 GPU 风扇。",
      &FanAssistConfig::cpu_duty_trigger, nullptr},
-    {PolicyField::GpuDutyTrigger, 666, 468, 60, 532, 44, L"GPU目标", L"%", 580,
+    {PolicyField::GpuDutyTrigger, 236, 194, 56, L"GPU 目标触发", L"%",
+     L"GPU 风扇未辅助目标达到此百分比，才允许辅助 CPU 风扇。",
      &FanAssistConfig::gpu_duty_trigger, nullptr},
-    {PolicyField::GpuAssistMaxTemp, 666, 612, 88, 704, 44, L"GPU辅助上限", L"°C", 752,
+    {PolicyField::GpuAssistMaxTemp, 260, 194, 56, L"GPU 辅助温度上限", L"°C",
+     L"CPU→GPU 联动时，GPU 温度不得高于此值。",
      &FanAssistConfig::gpu_assist_max_temp, nullptr},
-    {PolicyField::CpuAssistMaxTemp, 666, 790, 88, 882, 44, L"CPU辅助上限", L"°C", 930,
+    {PolicyField::CpuAssistMaxTemp, 284, 194, 56, L"CPU 辅助温度上限", L"°C",
+     L"GPU→CPU 联动时，CPU 温度不得高于此值。",
      &FanAssistConfig::cpu_assist_max_temp, nullptr},
-    {PolicyField::CpuToGpuLevel1, 688, 24, 90, 118, 34, L"CPU→GPU 补偿", L"%", 238,
+    {PolicyField::CpuToGpuLevel1, 340, 194, 56, L"CPU→GPU 一档补偿", L"%",
+     L"CPU 目标在触发值至二档目标之间时，GPU 风扇额外增加的 PWM。",
      &FanAssistConfig::cpu_to_gpu_level1, nullptr},
-    {PolicyField::CpuToGpuLevel2, 688, 0, 0, 158, 34, nullptr, nullptr, 0,
+    {PolicyField::CpuToGpuLevel2, 364, 194, 56, L"CPU→GPU 二档补偿", L"%",
+     L"CPU 目标达到「二档目标」时，GPU 风扇额外增加的 PWM。",
      &FanAssistConfig::cpu_to_gpu_level2, nullptr},
-    {PolicyField::CpuToGpuLevel3, 688, 0, 0, 198, 34, nullptr, nullptr, 0,
+    {PolicyField::CpuToGpuLevel3, 388, 194, 56, L"CPU→GPU 三档补偿", L"%",
+     L"CPU 目标达到「三档目标」时，GPU 风扇额外增加的 PWM。",
      &FanAssistConfig::cpu_to_gpu_level3, nullptr},
-    {PolicyField::GpuToCpuLevel1, 688, 264, 92, 360, 34, L"GPU→CPU 补偿", L"%", 478,
+    {PolicyField::GpuToCpuLevel1, 412, 194, 56, L"GPU→CPU 一档补偿", L"%",
+     L"GPU 目标在触发值至二档目标之间时，CPU 风扇额外增加的 PWM。",
      &FanAssistConfig::gpu_to_cpu_level1, nullptr},
-    {PolicyField::GpuToCpuLevel2, 688, 0, 0, 400, 34, nullptr, nullptr, 0,
+    {PolicyField::GpuToCpuLevel2, 436, 194, 56, L"GPU→CPU 二档补偿", L"%",
+     L"GPU 目标达到「二档目标」时，CPU 风扇额外增加的 PWM。",
      &FanAssistConfig::gpu_to_cpu_level2, nullptr},
-    {PolicyField::GpuToCpuLevel3, 688, 0, 0, 440, 34, nullptr, nullptr, 0,
+    {PolicyField::GpuToCpuLevel3, 460, 194, 56, L"GPU→CPU 三档补偿", L"%",
+     L"GPU 目标达到「三档目标」时，CPU 风扇额外增加的 PWM。",
      &FanAssistConfig::gpu_to_cpu_level3, nullptr},
-    {PolicyField::Level2Duty, 688, 512, 64, 580, 44, L"二档目标", L"%", 630,
+    {PolicyField::Level2Duty, 484, 194, 56, L"二档目标", L"%",
+     L"主风扇未辅助目标达到此百分比时，进入第二档补偿。",
      &FanAssistConfig::level2_duty, nullptr},
-    {PolicyField::Level3Duty, 688, 664, 64, 734, 44, L"三档目标", L"%", 784,
+    {PolicyField::Level3Duty, 508, 194, 56, L"三档目标", L"%",
+     L"主风扇未辅助目标达到此百分比时，进入第三档补偿。",
      &FanAssistConfig::level3_duty, nullptr},
-    {PolicyField::AssistTriggerDelay, 688, 812, 48, 864, 44, L"联动触发", L"ms", 912,
+    {PolicyField::AssistTriggerDelay, 564, 194, 56, L"联动触发延迟", L"ms",
+     L"条件持续满足这么久后才开启联动；0 为立即开启。",
      &FanAssistConfig::trigger_delay_ms, nullptr},
-    {PolicyField::AssistReleaseDelay, 710, 24, 48, 74, 40, L"联动解除", L"ms", 118,
+    {PolicyField::AssistReleaseDelay, 588, 194, 56, L"联动解除延迟", L"ms",
+     L"条件解除后继续保持联动这么久再关闭；0 为立即关闭。",
      &FanAssistConfig::release_delay_ms, nullptr},
-    {PolicyField::AssistHysteresis, 710, 148, 48, 198, 44, L"联动回差", L"°C/%", 246,
+    {PolicyField::AssistHysteresis, 612, 194, 56, L"联动回差", L"°C/%",
+     L"主目标/主热源低于触发值，或辅助温度高于上限，达到此回差后才计入解除。",
      &FanAssistConfig::release_hysteresis, nullptr},
-    {PolicyField::ForceCpuTemp, 710, 282, 52, 338, 38, L"强制CPU", L"°C", 382,
-     nullptr, &ForceCoolingConfig::cpu_temp},
-    {PolicyField::ForceGpuTemp, 710, 412, 52, 468, 38, L"强制GPU", L"°C", 512,
-     nullptr, &ForceCoolingConfig::gpu_temp},
-    {PolicyField::ForceHysteresis, 710, 546, 28, 578, 36, L"回差", L"°C", 618,
-     nullptr, &ForceCoolingConfig::hysteresis},
-    {PolicyField::ForceTriggerDelay, 710, 650, 52, 706, 44, L"触发延迟", L"ms", 754,
-     nullptr, &ForceCoolingConfig::trigger_delay_ms},
-    {PolicyField::ForceReleaseDelay, 710, 786, 52, 842, 44, L"解除延迟", L"ms", 890,
-     nullptr, &ForceCoolingConfig::release_delay_ms},
+    {PolicyField::ForceTargetTemp, 632, 384, 48, nullptr, L"°C", nullptr,
+     nullptr, &ForceCoolingConfig::target_temp},
 };
 
 float g_scale = 1.0f;
@@ -216,15 +219,11 @@ bool g_class_registered = false;
 
 int s(int v) { return static_cast<int>(std::lround(v * g_scale)); }
 
-int policy_row_y(const Editor& ed, const PolicyEditSpec& spec) {
-    // Force Cooling remains visible; its row moves up into the space left by
-    // the collapsed Fan Assist group.
-    return !spec.assist_member && !ed.policy_expanded ? 666 : spec.y;
+RECT page_tab_rect(int page) {
+    if (page == 0)
+        return {s(716), s(12), s(848), s(44)};
+    return {s(858), s(12), s(958), s(44)};
 }
-
-int policy_buttons_y(const Editor& ed) { return ed.policy_expanded ? 746 : 702; }
-
-int editor_client_height(const Editor& ed) { return ed.policy_expanded ? 786 : 742; }
 
 HFONT make_font(int px, int weight) {
     return CreateFontW(-s(px), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
@@ -535,23 +534,62 @@ void draw_table(HDC dc, Editor& ed) {
     DeleteObject(sep);
 }
 
-void draw_policy_fields(HDC dc, const Editor& ed) {
-    const RECT panel{s(16), s(660), s(964), s(ed.policy_expanded ? 738 : 694)};
-    fill_round(dc, panel, s(8), kCard, kBorder);
+void draw_page_tabs(HDC dc, const Editor& ed) {
+    for (int page = 0; page < 2; ++page) {
+        const RECT r = page_tab_rect(page);
+        const bool active = ed.page == page;
+        fill_round(dc, r, s(7), active ? kAccent : kCard, active ? kAccent : kBorder);
+        text(dc, page == 0 ? L"曲线与冷却" : L"联动辅助", r, ed.font_body,
+             active ? RGB(255, 255, 255) : kText,
+             DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    }
+}
+
+void draw_force_row(HDC dc, const Editor& ed) {
+    RECT label{s(300), s(632), s(384), s(656)};
+    text(dc, L"目标温度", label, ed.font_small, kText,
+         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    RECT unit{s(438), s(632), s(472), s(656)};
+    text(dc, L"°C", unit, ed.font_small, kMuted,
+         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    RECT hint{s(478), s(632), s(956), s(656)};
+    text(dc, L"任一温度达到目标即双风扇满速；CPU 与 GPU 均低于目标后自动关闭。", hint,
+         ed.font_small, kMuted,
+         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+}
+
+void draw_assist_page(HDC dc, const Editor& ed) {
+    const auto section = [&](const wchar_t* label, int y) {
+        RECT r{s(24), s(y), s(956), s(y + 20)};
+        text(dc, label, r, ed.font_body, kAccent,
+             DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    };
+    RECT h_label{s(24), s(116), s(194), s(136)};
+    RECT h_value{s(194), s(116), s(310), s(136)};
+    RECT h_desc{s(320), s(116), s(956), s(136)};
+    text(dc, L"参数", h_label, ed.font_small, kMuted,
+         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    text(dc, L"设置值", h_value, ed.font_small, kMuted,
+         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    text(dc, L"说明", h_desc, ed.font_small, kMuted,
+         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+
+    section(L"触发条件", 138);
+    section(L"分档补偿与目标阈值", 314);
+    section(L"延迟与回差", 538);
     for (const auto& spec : kPolicyEdits) {
-        if (spec.assist_member && !ed.policy_expanded)
+        if (!spec.assist_member)
             continue;
-        const int y = policy_row_y(ed, spec);
-        if (spec.label) {
-            RECT label{s(spec.label_x), s(y), s(spec.label_x + spec.label_w), s(y + 20)};
-            text(dc, spec.label, label, ed.font_small, kText,
-                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-        }
-        if (spec.unit) {
-            RECT unit{s(spec.unit_x), s(y), s(spec.unit_x + 36), s(y + 20)};
+        RECT label{s(24), s(spec.y), s(190), s(spec.y + 20)};
+        RECT unit{s(260), s(spec.y), s(310), s(spec.y + 20)};
+        RECT desc{s(320), s(spec.y), s(956), s(spec.y + 20)};
+        text(dc, spec.label, label, ed.font_small, kText,
+             DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        if (spec.unit)
             text(dc, spec.unit, unit, ed.font_small, kMuted,
                  DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-        }
+        text(dc, spec.description, desc, ed.font_small, kMuted,
+             DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 }
 
@@ -561,11 +599,20 @@ void paint(HDC dc, Editor& ed, const RECT& rc) {
     ::DeleteObject(bg);
 
     RECT title{s(24), s(12), s(700), s(46)};
-    text(dc, kTitle, title, ed.font_title, kText, DT_LEFT | DT_SINGLELINE | DT_TOP | DT_NOPREFIX);
-
-    RECT hint{s(24), s(50), s(700), s(72)};
-    text(dc, L"拖动圆点调整；空白处双击添加；右键删除；悬停可预览。", hint, ed.font_small, kMuted,
+    text(dc, ed.page == 0 ? kTitle : L"风扇联动辅助", title, ed.font_title, kText,
          DT_LEFT | DT_SINGLELINE | DT_TOP | DT_NOPREFIX);
+
+    RECT hint{s(24), s(50), s(ed.page == 0 ? 700 : 956), s(72)};
+    text(dc,
+         ed.page == 0
+             ? L"拖动圆点调整；空白处双击添加；右键删除；悬停可预览。"
+             : L"仅曲线模式生效：主风扇接近满转且另一侧较凉时，为较凉侧风扇追加 PWM。各项含义见下表。",
+         hint, ed.font_small, kMuted, DT_LEFT | DT_SINGLELINE | DT_TOP | DT_NOPREFIX);
+    draw_page_tabs(dc, ed);
+    if (ed.page == 1) {
+        draw_assist_page(dc, ed);
+        return;
+    }
 
     // Row 1: safety temperature, sampling interval.
     RECT safety_label{s(24), s(498), s(124), s(522)};
@@ -615,7 +662,7 @@ void paint(HDC dc, Editor& ed, const RECT& rc) {
 
     draw_graph(dc, ed);
     draw_table(dc, ed);
-    draw_policy_fields(dc, ed);
+    draw_force_row(dc, ed);
     draw_preview(dc, ed);
 }
 
@@ -743,8 +790,7 @@ bool save(Editor& ed) {
     }
     if (!valid_force_cooling(ed.curves.force_cooling)) {
         ::MessageBoxW(ed.hwnd,
-                      L"强制冷却参数无效。\n"
-                      L"温度需在 0-150°C、回差 0-50°C，延迟需在 0-600000 ms。",
+                      L"强制冷却目标温度需要在 0-150°C 之间。",
                       kTitle, MB_ICONWARNING | MB_OK);
         return false;
     }
@@ -798,42 +844,27 @@ void sync_edits(Editor& ed) {
     refresh_table(ed);
 }
 
-void move_child_y(HWND parent, HWND child, int y) {
-    RECT r{};
-    ::GetWindowRect(child, &r);
-    POINT top_left{r.left, r.top};
-    ::ScreenToClient(parent, &top_left);
-    ::SetWindowPos(child, nullptr, top_left.x, y, 0, 0,
-                   SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-}
-
-void apply_policy_expansion(Editor& ed) {
+void apply_page(Editor& ed) {
+    const bool curves = ed.page == 0;
+    const auto show = [](HWND hwnd, bool visible) {
+        if (hwnd)
+            ::ShowWindow(hwnd, visible ? SW_SHOW : SW_HIDE);
+    };
+    for (HWND hwnd : {ed.edit_safety, ed.edit_interval, ed.edit_transition, ed.edit_up,
+                      ed.edit_down, ed.chk_enable, ed.chk_rpm, ed.chk_power, ed.chk_rate,
+                      ed.chk_pch, ed.chk_disk, ed.edit_pch, ed.edit_disk, ed.static_pch_unit,
+                      ed.static_disk_unit, ed.chk_force})
+        show(hwnd, curves);
+    for (int row = 0; row < kTableRows; ++row) {
+        show(ed.table_cpu[row], curves);
+        show(ed.table_gpu[row], curves);
+    }
+    for (HWND hwnd : {ed.chk_assist, ed.chk_assist_cpu_gpu, ed.chk_assist_gpu_cpu})
+        show(hwnd, !curves);
     for (const auto& spec : kPolicyEdits) {
-        HWND edit = ed.policy_edits[static_cast<int>(spec.field)];
-        if (spec.assist_member) {
-            ::ShowWindow(edit, ed.policy_expanded ? SW_SHOW : SW_HIDE);
-        } else {
-            move_child_y(ed.hwnd, edit, s(policy_row_y(ed, spec)));
-        }
+        const bool on_page = spec.assist_member ? !curves : curves;
+        show(ed.policy_edits[static_cast<int>(spec.field)], on_page);
     }
-    for (HWND chk : {ed.chk_assist_cpu_gpu, ed.chk_assist_gpu_cpu})
-        ::ShowWindow(chk, ed.policy_expanded ? SW_SHOW : SW_HIDE);
-
-    const int btn_y = s(policy_buttons_y(ed));
-    for (int id : {ID_SAVE, ID_DEFAULT, ID_CANCEL}) {
-        if (HWND button = ::GetDlgItem(ed.hwnd, id))
-            move_child_y(ed.hwnd, button, btn_y);
-    }
-    ::SetWindowTextW(ed.btn_policy_toggle,
-                     ed.policy_expanded ? L"▼ 收起联动参数" : L"▶ 展开联动参数");
-
-    RECT rc{0, 0, s(980), s(editor_client_height(ed))};
-    ::AdjustWindowRectEx(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, FALSE,
-                         WS_EX_CONTROLPARENT);
-    RECT wr{};
-    ::GetWindowRect(ed.hwnd, &wr);
-    ::SetWindowPos(ed.hwnd, nullptr, wr.left, wr.top, rc.right - rc.left, rc.bottom - rc.top,
-                   SWP_NOZORDER | SWP_NOACTIVATE);
     ::InvalidateRect(ed.hwnd, nullptr, FALSE);
 }
 
@@ -890,24 +921,24 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         ed->edit_pch = mk_child(L"EDIT", L"2",
                                 WS_BORDER | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL, s(170),
                                 s(600), s(44), s(24), ID_EDIT_PCH);
-        mk_child(L"STATIC", L"秒", SS_LEFT, s(218), s(600), s(30), s(24), 0);
+        ed->static_pch_unit =
+            mk_child(L"STATIC", L"秒", SS_LEFT, s(218), s(600), s(30), s(24), 0);
         ed->chk_disk = mk_child(L"BUTTON", L"显示 硬盘温度", BS_AUTOCHECKBOX, s(300), s(600),
                                 s(150), s(24), ID_CHK_DISK);
         ed->edit_disk = mk_child(L"EDIT", L"5",
                                  WS_BORDER | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL, s(460),
                                  s(600), s(44), s(24), ID_EDIT_DISK);
-        mk_child(L"STATIC", L"秒（刷新间隔）", SS_LEFT, s(508), s(600), s(140), s(24), 0);
+        ed->static_disk_unit = mk_child(L"STATIC", L"秒（刷新间隔）", SS_LEFT, s(508), s(600),
+                                       s(140), s(24), 0);
 
-        ed->chk_assist = mk_child(L"BUTTON", L"风扇联动辅助", BS_AUTOCHECKBOX, s(24), s(632),
-                                  s(170), s(24), ID_FAN_ASSIST);
-        ed->chk_force = mk_child(L"BUTTON", L"强制冷却（双风扇满速）", BS_AUTOCHECKBOX, s(220),
-                                 s(632), s(220), s(24), ID_FORCE_COOLING);
-        ed->chk_assist_cpu_gpu = mk_child(L"BUTTON", L"CPU→GPU 方向", BS_AUTOCHECKBOX, s(460),
-                                         s(632), s(140), s(24), ID_ASSIST_CPU_GPU);
-        ed->chk_assist_gpu_cpu = mk_child(L"BUTTON", L"GPU→CPU 方向", BS_AUTOCHECKBOX, s(610),
-                                         s(632), s(140), s(24), ID_ASSIST_GPU_CPU);
-        ed->btn_policy_toggle = mk_child(L"BUTTON", L"▶ 展开联动参数", WS_TABSTOP, s(770),
-                                        s(632), s(186), s(24), ID_POLICY_TOGGLE);
+        ed->chk_force = mk_child(L"BUTTON", L"启用强制冷却（双风扇满速）", BS_AUTOCHECKBOX, s(24),
+                                 s(632), s(244), s(24), ID_FORCE_COOLING);
+        ed->chk_assist = mk_child(L"BUTTON", L"启用风扇联动辅助", BS_AUTOCHECKBOX, s(24), s(86),
+                                  s(190), s(24), ID_FAN_ASSIST);
+        ed->chk_assist_cpu_gpu = mk_child(L"BUTTON", L"CPU→GPU 方向", BS_AUTOCHECKBOX, s(230),
+                                         s(86), s(140), s(24), ID_ASSIST_CPU_GPU);
+        ed->chk_assist_gpu_cpu = mk_child(L"BUTTON", L"GPU→CPU 方向", BS_AUTOCHECKBOX, s(380),
+                                         s(86), s(140), s(24), ID_ASSIST_GPU_CPU);
         for (const auto& spec : kPolicyEdits) {
             ed->policy_edits[static_cast<int>(spec.field)] = mk_child(
                 L"EDIT", L"0", WS_BORDER | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL,
@@ -925,7 +956,7 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         auto button = [&](int id, const wchar_t* label, int x, int w) {
-            mk_child(L"BUTTON", label, WS_TABSTOP, s(x), s(746), s(w), s(32), id);
+            mk_child(L"BUTTON", label, WS_TABSTOP, s(x), s(672), s(w), s(32), id);
         };
         button(ID_SAVE, L"保存并应用", 24, 140);
         button(ID_DEFAULT, L"恢复默认", 176, 120);
@@ -940,7 +971,7 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (c)
                 ::SetWindowTheme(c, L"", L"");
         }
-        apply_policy_expansion(*ed);
+        apply_page(*ed);
         return 0;
     }
 
@@ -995,6 +1026,23 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (!ed)
             break;
         const int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
+        for (int page = 0; page < 2; ++page) {
+            const RECT r = page_tab_rect(page);
+            if (::PtInRect(&r, {x, y})) {
+                if (ed->page != page) {
+                    if (ed->drag >= 0) {
+                        ed->drag = -1;
+                        ::ReleaseCapture();
+                    }
+                    ed->hover = -1;
+                    ed->page = page;
+                    apply_page(*ed);
+                }
+                return 0;
+            }
+        }
+        if (ed->page != 0)
+            return 0;
         for (int tab = 0; tab < 2; tab++) {
             const RECT r = tab_rect(tab);
             if (::PtInRect(&r, {x, y})) {
@@ -1012,6 +1060,8 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MOUSEMOVE:
         if (!ed)
             break;
+        if (ed->page != 0)
+            return 0;
         if (ed->drag >= 0) {
             move_drag(*ed, GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
             return 0;
@@ -1033,6 +1083,8 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_LBUTTONDBLCLK:
         if (ed) {
+            if (ed->page != 0)
+                return 0;
             const int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
             if (in_graph_hit(*ed, x, y) && point_at(*ed, x, y) < 0) {
                 end_drag(*ed);
@@ -1043,6 +1095,8 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_RBUTTONUP:
         if (ed) {
+            if (ed->page != 0)
+                return 0;
             const int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
             if (in_graph_hit(*ed, x, y))
                 remove_point(*ed, x, y);
@@ -1083,10 +1137,6 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case ID_CANCEL:
             ::DestroyWindow(hwnd);
-            return 0;
-        case ID_POLICY_TOGGLE:
-            ed->policy_expanded = !ed->policy_expanded;
-            apply_policy_expansion(*ed);
             return 0;
         case ID_ENABLE:
         case ID_RPM:
@@ -1142,9 +1192,7 @@ bool show_curve_editor(HWND owner, HINSTANCE inst, const std::wstring& path) {
         g_class_registered = true;
     }
 
-    // Center using the tallest (expanded) size so opening the collapsible
-    // Fan Assist section grows downward without moving controls off-screen.
-    RECT rc{0, 0, s(980), s(786)};
+    RECT rc{0, 0, s(980), s(720)};
     ::AdjustWindowRectEx(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_CONTROLPARENT);
     MONITORINFO monitor_info{};
     monitor_info.cbSize = sizeof(monitor_info);
@@ -1162,13 +1210,9 @@ bool show_curve_editor(HWND owner, HINSTANCE inst, const std::wstring& path) {
     int y = work_top + (work_height - height) / 2;
     x = width <= work_width ? std::clamp(x, work_left, work_left + work_width - width) : work_left;
     y = height <= work_height ? std::clamp(y, work_top, work_top + work_height - height) : work_top;
-    RECT compact{0, 0, s(980), s(editor_client_height(ed))};
-    ::AdjustWindowRectEx(&compact, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, FALSE,
-                         WS_EX_CONTROLPARENT);
     HWND hwnd = ::CreateWindowExW(WS_EX_CONTROLPARENT | WS_EX_DLGMODALFRAME, kClass, kTitle,
                                   WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, x, y,
-                                  compact.right - compact.left, compact.bottom - compact.top,
-                                  owner, nullptr, inst, &ed);
+                                  width, height, owner, nullptr, inst, &ed);
     if (!hwnd)
         return false;
 

@@ -40,15 +40,13 @@ bool valid_fan_assist(const FanAssistConfig& c) {
 }
 
 bool valid_force_cooling(const ForceCoolingConfig& c) {
-    return range(c.cpu_temp, 0, 150) && range(c.gpu_temp, 0, 150) &&
-           range(c.hysteresis, 0, 50) && range(c.trigger_delay_ms, 0, 600000) &&
-           range(c.release_delay_ms, 0, 600000);
+    return range(c.target_temp, 0, 150);
 }
 
 void FanPolicy::reset() {
     cpu_to_gpu_ = {};
     gpu_to_cpu_ = {};
-    force_ = {};
+    force_active_ = false;
 }
 
 PolicyOutput FanPolicy::evaluate(const FanAssistConfig& assist, const ForceCoolingConfig& force,
@@ -57,59 +55,30 @@ PolicyOutput FanPolicy::evaluate(const FanAssistConfig& assist, const ForceCooli
 
     // ---- Force Cooling -----------------------------------------------------
     if (!force.enabled) {
-        force_ = {};
+        force_active_ = false;
     } else {
-        const bool cpu_hot =
-            in.cpu_state == TempReadState::Fresh && in.cpu_temp >= force.cpu_temp;
-        const bool gpu_hot =
-            in.gpu_state == TempReadState::Fresh && in.gpu_temp >= force.gpu_temp;
-
-        if (!force_.active) {
-            force_.release_pending = false;
-            if (cpu_hot || gpu_hot) {
-                if (!force_.trigger_pending) {
-                    force_.trigger_pending = true;
-                    force_.trigger_since_ns = now_ns;
-                }
-                if (elapsed_ms(now_ns, force_.trigger_since_ns, force.trigger_delay_ms)) {
-                    force_.active = true;
-                    force_.trigger_pending = false;
-                    force_.release_since_ns = 0;
-                }
-            } else {
-                force_.trigger_pending = false;
-            }
-        } else {
-            // Release needs positive evidence that every monitored heat source is
-            // cool. A stale CPU/GPU reading keeps force cooling on; a GPU that is
-            // truly absent is ignored, while an intentionally idle-paused GPU's
-            // last low reading is still usable.
-            const int cpu_release =
-                std::max(0, force.cpu_temp - force.hysteresis);
-            const bool cpu_safe =
-                in.cpu_state == TempReadState::Fresh && in.cpu_temp <= cpu_release;
-            bool gpu_safe = true;
+        const bool cpu_fresh = in.cpu_state == TempReadState::Fresh;
+        const bool gpu_fresh = in.gpu_state == TempReadState::Fresh;
+        const bool hot = (cpu_fresh && in.cpu_temp >= force.target_temp) ||
+                         (gpu_fresh && in.gpu_temp >= force.target_temp);
+        if (hot) {
+            force_active_ = true;
+        } else if (force_active_) {
+            // "Both below target" needs fresh evidence. A missing reading is not
+            // cold: stale CPU/GPU data keeps the override active. An absent GPU is
+            // ignored; an idle-paused GPU's last low reading is usable.
+            const bool cpu_below = cpu_fresh && in.cpu_temp < force.target_temp;
+            bool gpu_below = true;
             if (in.gpu_state != TempReadState::Absent) {
-                const int gpu_release = std::max(0, force.gpu_temp - force.hysteresis);
-                gpu_safe = (in.gpu_state == TempReadState::Fresh ||
-                            in.gpu_state == TempReadState::IdleKnown) &&
-                           in.gpu_temp <= gpu_release;
+                gpu_below = (in.gpu_state == TempReadState::Fresh ||
+                             in.gpu_state == TempReadState::IdleKnown) &&
+                            in.gpu_temp < force.target_temp;
             }
-            if (cpu_safe && gpu_safe) {
-                if (!force_.release_pending) {
-                    force_.release_pending = true;
-                    force_.release_since_ns = now_ns;
-                }
-                if (elapsed_ms(now_ns, force_.release_since_ns, force.release_delay_ms)) {
-                    force_.active = false;
-                    force_.release_pending = false;
-                }
-            } else {
-                force_.release_pending = false;
-            }
+            if (cpu_below && gpu_below)
+                force_active_ = false;
         }
-        out.force_cooling = force_.active;
     }
+    out.force_cooling = force_active_;
 
     // ---- Fan Assist --------------------------------------------------------
     // Fan Assist is applied after curve targets. It never uses its own output as

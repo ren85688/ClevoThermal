@@ -256,6 +256,8 @@ void test_curves(const std::filesystem::path& dir) {
     check(!defaults.show_rpm && !defaults.show_power, "detail rows default to hidden");
     check(!defaults.fan_assist.enabled && !defaults.force_cooling.enabled,
           "Fan Assist and Force Cooling default to off");
+    check(defaults.force_cooling.target_temp == 87,
+          "Force Cooling defaults to one 87 C target");
     check(defaults.cpu.safety_temp == 95, "CPU default safety temperature remains 95 C");
     check(defaults.gpu.safety_temp == 87, "GPU default safety temperature is 87 C");
     check(defaults.cpu.speed_at(0) == 8 && defaults.cpu.points.front().second == 8,
@@ -306,8 +308,7 @@ void test_curves(const std::filesystem::path& dir) {
     custom.fan_assist.cpu_to_gpu_level3 = 12;
     custom.fan_assist.release_delay_ms = 7000;
     custom.force_cooling.enabled = true;
-    custom.force_cooling.cpu_temp = 92;
-    custom.force_cooling.hysteresis = 4;
+    custom.force_cooling.target_temp = 92;
     custom.cpu.points = {{35, 10}, {60, 40}, {80, 90}};
     custom.cpu.safety_temp = 95;
     custom.gpu.points = {{30, 0}, {70, 60}, {90, 100}};
@@ -335,9 +336,8 @@ void test_curves(const std::filesystem::path& dir) {
                   loaded->fan_assist.cpu_to_gpu_level3 == 12 &&
                   loaded->fan_assist.release_delay_ms == 7000,
               "Fan Assist tuning round-trips");
-        check(loaded->force_cooling.enabled && loaded->force_cooling.cpu_temp == 92 &&
-                  loaded->force_cooling.hysteresis == 4,
-              "Force Cooling tuning round-trips");
+        check(loaded->force_cooling.enabled && loaded->force_cooling.target_temp == 92,
+              "Force Cooling single target round-trips");
     }
 
     // An old file (no settings_version) had the rows shown by default; the new
@@ -400,7 +400,7 @@ void test_curves(const std::filesystem::path& dir) {
                               "cpu_to_gpu_level2 = 10", "cpu_to_gpu_level2 = 3",
                               "assist_level_order");
     rejects_curve_replacement("an out-of-range Force Cooling threshold is rejected",
-                              "gpu_temp = 85", "gpu_temp = 9223372036854775807",
+                              "target_temp = 92", "target_temp = 9223372036854775807",
                               "force_temp_huge");
 
     const auto bad = dir / L"curve_bad.toml";
@@ -519,64 +519,58 @@ void test_fan_policy() {
     check(out.assist_active[0],
           "a stale primary GPU reading does not instantly drop an active assist");
 
-    // Force Cooling: OR trigger, both-fan override, hysteresis and delays.
+    // Force Cooling: one target, immediate OR trigger and both-below release.
     cfc::FanPolicy force_policy;
     force.enabled = true;
+    force.target_temp = 87;
     in = healthy_policy_input();
     in.gpu_state = cfc::TempReadState::Absent;
-    in.cpu_temp = 95;
+    in.cpu_temp = 87;
     out = force_policy.evaluate(assist, force, in, 20000 * ms);
-    check(!out.force_cooling, "Force Cooling waits for its trigger delay");
-    out = force_policy.evaluate(assist, force, in, 21000 * ms);
-    check(out.force_cooling, "CPU at its threshold activates Force Cooling after 1 s");
-    out = force_policy.evaluate(assist, force, in, 22000 * ms);
-    check(out.force_cooling, "Force Cooling stays active while temperature is high");
+    check(out.force_cooling, "CPU at the single target immediately activates Force Cooling");
+    in.cpu_temp = 86;
+    out = force_policy.evaluate(assist, force, in, 20001 * ms);
+    check(!out.force_cooling, "Force Cooling stops immediately once both sources are below target");
 
-    in.cpu_temp = 86; // above 90 - 5: not cool enough to start release
-    out = force_policy.evaluate(assist, force, in, 23000 * ms);
-    check(out.force_cooling, "Force Cooling hysteresis rejects 86 C");
-    in.cpu_temp = 85; // boundary is safe
-    out = force_policy.evaluate(assist, force, in, 24000 * ms);
-    check(out.force_cooling, "Force Cooling remains on at the start of release delay");
-    out = force_policy.evaluate(assist, force, in, 28999 * ms);
-    check(out.force_cooling, "Force Cooling waits the full release delay");
-    out = force_policy.evaluate(assist, force, in, 29000 * ms);
-    check(!out.force_cooling, "Force Cooling releases after 5 s at or below threshold-hysteresis");
+    // GPU alone also activates; it must be cool as well before release.
+    force_policy.reset();
+    in = healthy_policy_input();
+    in.cpu_temp = 60;
+    in.gpu_temp = 90;
+    out = force_policy.evaluate(assist, force, in, 0);
+    check(out.force_cooling, "GPU at/above target activates Force Cooling with a cool CPU");
+    in.cpu_temp = 86;
+    in.gpu_temp = 87;
+    out = force_policy.evaluate(assist, force, in, ms);
+    check(out.force_cooling, "a GPU exactly at target is not below target");
+    in.gpu_temp = 86;
+    out = force_policy.evaluate(assist, force, in, 2 * ms);
+    check(!out.force_cooling, "Force Cooling releases only when CPU and GPU are both below target");
 
-    // Stale CPU after activation: retain protection instead of treating null as cold.
-    cfc::FanPolicy stale_policy;
+    // Keep protection on fresh-evidence gaps; a stale reading is not cold.
+    force_policy.reset();
     in = healthy_policy_input();
     in.gpu_state = cfc::TempReadState::Absent;
-    in.cpu_temp = 95;
-    out = stale_policy.evaluate(assist, force, in, 0);
-    out = stale_policy.evaluate(assist, force, in, 1000 * ms);
-    check(out.force_cooling, "stale-policy test arms Force Cooling");
+    in.cpu_temp = 90;
+    out = force_policy.evaluate(assist, force, in, 0);
+    check(out.force_cooling, "stale-evidence test arms Force Cooling");
     in.cpu_state = cfc::TempReadState::Stale;
     in.cpu_temp = 70;
-    for (int step = 1; step <= 20; ++step)
-        out = stale_policy.evaluate(assist, force, in, 1000 * ms + step * 1000ULL * ms);
+    out = force_policy.evaluate(assist, force, in, ms);
     check(out.force_cooling, "a stale CPU reading never releases Force Cooling");
-
-    // A monitored but stale GPU also blocks release; an absent GPU does not.
-    cfc::FanPolicy gpu_stale_policy;
-    in = healthy_policy_input();
-    in.cpu_temp = 95;
-    in.gpu_temp = 50;
-    out = gpu_stale_policy.evaluate(assist, force, in, 0);
-    out = gpu_stale_policy.evaluate(assist, force, in, 1000 * ms);
-    in.cpu_temp = 70;
+    in.cpu_state = cfc::TempReadState::Fresh;
     in.gpu_state = cfc::TempReadState::Stale;
-    for (int step = 1; step <= 20; ++step)
-        out = gpu_stale_policy.evaluate(assist, force, in, 1000 * ms + step * 1000ULL * ms);
-    check(out.force_cooling, "a stale GPU reading blocks Force Cooling release");
-    in.gpu_state = cfc::TempReadState::IdleKnown;
     in.gpu_temp = 50;
-    out = gpu_stale_policy.evaluate(assist, force, in, 22000 * ms);
-    out = gpu_stale_policy.evaluate(assist, force, in, 27000 * ms);
-    check(!out.force_cooling, "a known-cool idle GPU permits late release");
-
+    out = force_policy.evaluate(assist, force, in, 2 * ms);
+    check(out.force_cooling, "a stale monitored GPU blocks Force Cooling release");
+    in.gpu_state = cfc::TempReadState::IdleKnown;
+    out = force_policy.evaluate(assist, force, in, 3 * ms);
+    check(!out.force_cooling, "a known-cool idle GPU permits release when CPU is also below target");
+    in.cpu_temp = 90;
+    out = force_policy.evaluate(assist, force, in, 4 * ms);
+    check(out.force_cooling, "Force Cooling can re-arm after automatic release");
     force.enabled = false;
-    out = gpu_stale_policy.evaluate(assist, force, in, 28000 * ms);
+    out = force_policy.evaluate(assist, force, in, 5 * ms);
     check(!out.force_cooling, "disabling Force Cooling releases the override immediately");
 }
 

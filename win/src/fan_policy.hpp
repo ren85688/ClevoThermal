@@ -46,11 +46,9 @@ struct FanAssistConfig {
 
 struct ForceCoolingConfig {
     bool enabled = false;
-    int cpu_temp = 90; // C
-    int gpu_temp = 85; // C
-    int hysteresis = 5; // C below each threshold before release is allowed
-    int trigger_delay_ms = 1000;
-    int release_delay_ms = 5000;
+    // One thermostat-style target: either heat source reaching it forces both
+    // fans to 100%; the override stops once both sources are below it.
+    int target_temp = 87;
 };
 
 bool valid_fan_assist(const FanAssistConfig& cfg);
@@ -89,7 +87,7 @@ private:
 
     Latch cpu_to_gpu_;
     Latch gpu_to_cpu_;
-    Latch force_;
+    bool force_active_ = false;
 };
 
 } // namespace cfc

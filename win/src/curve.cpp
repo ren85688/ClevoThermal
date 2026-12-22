@@ -150,13 +150,11 @@ bool parse_assist(const toml::table& t, FanAssistConfig& c) {
 }
 
 bool parse_force_cooling(const toml::table& t, ForceCoolingConfig& c) {
-    const bool ok =
-        read_optional_bool(t, "enabled", c.enabled) &&
-        read_optional_int(t, "cpu_temp", 0, 150, c.cpu_temp) &&
-        read_optional_int(t, "gpu_temp", 0, 150, c.gpu_temp) &&
-        read_optional_int(t, "hysteresis", 0, 50, c.hysteresis) &&
-        read_optional_int(t, "trigger_delay_ms", 0, 600000, c.trigger_delay_ms) &&
-        read_optional_int(t, "release_delay_ms", 0, 600000, c.release_delay_ms);
+    // v2.12 and earlier wrote separate cpu_temp/gpu_temp/hysteresis/delay keys.
+    // They are intentionally ignored: v2.13 uses one target_temp and removes
+    // those timers. A subsequent save rewrites the section in the new form.
+    const bool ok = read_optional_bool(t, "enabled", c.enabled) &&
+                    read_optional_int(t, "target_temp", 0, 150, c.target_temp);
     if (!ok || !valid_force_cooling(c)) {
         log("curve.toml: [force_cooling] is invalid");
         return false;
@@ -421,11 +419,7 @@ bool save_curves(const std::string& path, const Curves& curves) {
     const auto& f = curves.force_cooling;
     out << "\n[force_cooling]\n";
     out << "enabled = " << (f.enabled ? "true" : "false") << "\n";
-    out << "cpu_temp = " << f.cpu_temp << "\n";
-    out << "gpu_temp = " << f.gpu_temp << "\n";
-    out << "hysteresis = " << f.hysteresis << "\n";
-    out << "trigger_delay_ms = " << f.trigger_delay_ms << "\n";
-    out << "release_delay_ms = " << f.release_delay_ms << "\n";
+    out << "target_temp = " << f.target_temp << "\n";
     return static_cast<bool>(out);
 }
 
