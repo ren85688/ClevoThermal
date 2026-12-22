@@ -19,6 +19,7 @@
 #include <iterator>
 #include <new>
 #include <string>
+#include <thread>
 
 namespace {
 std::atomic<bool> g_count_allocations{false};
@@ -69,7 +70,8 @@ void test_law() {
     PowerHistory hist;
     for (int i = 0; i < 10; i++)
         hist.push(i);
-    check(hist.size() == 10, "ring history tracks the number of samples");
+    check(hist.size() == cfc::kMaxPowerSamples,
+          "ring history tracks up to its fixed five-sample display window");
     check(std::fabs(hist.average_tail(5) - 7.0) < 1e-9, "average of the newest samples");
     check(std::fabs(hist.average_tail(2) - 8.5) < 1e-9, "average of a shorter tail");
     hist.clear();
@@ -78,9 +80,9 @@ void test_law() {
     for (int i = 0; i < static_cast<int>(cfc::kMaxPowerSamples) + 10; ++i)
         hist.push(i);
     check(hist.size() == cfc::kMaxPowerSamples, "ring history is capped at its fixed capacity");
-    check(std::fabs(hist.average_tail(cfc::kMaxPowerSamples) - 69.5) < 1e-9,
+    check(std::fabs(hist.average_tail(cfc::kMaxPowerSamples) - 12.0) < 1e-9,
           "wrapped history averages the newest full window");
-    check(std::fabs(hist.average_tail(5) - 127.0) < 1e-9,
+    check(std::fabs(hist.average_tail(5) - 12.0) < 1e-9,
           "wrapped history keeps newest samples in order");
 
     // Curve-mode slew limiting: 60 %/s up, 20 %/s down.
@@ -336,6 +338,14 @@ void test_curves(const std::filesystem::path& dir) {
     const auto disabled_legacy = dir / L"curve_disabled_legacy.toml";
     const std::string original_legacy = "enabled = false\n" + raw_curve;
     write_file(disabled_legacy, original_legacy);
+    {
+        std::error_code backup_cleanup_ec;
+        for (int i = 0; i <= 100; ++i) {
+            const std::string suffix = i == 0 ? "" : "." + std::to_string(i);
+            std::filesystem::remove_all(disabled_legacy.string() + ".pre-v2.17.bak" + suffix,
+                                        backup_cleanup_ec);
+        }
+    }
     auto migrated = cfc::load_curves(disabled_legacy.string());
     std::string migrated_text;
     std::string backup_text;
@@ -351,6 +361,55 @@ void test_curves(const std::filesystem::path& dir) {
     check(backup_text == original_legacy &&
               migrated_text.find("enabled = false") == std::string::npos,
           "legacy disabled curve keeps an exact backup and is rewritten without the mode flag");
+
+    const auto backup_blocked = dir / L"curve_backup_blocked.toml";
+    write_file(backup_blocked, original_legacy);
+    const std::string backup_base = backup_blocked.string() + ".pre-v2.17.bak";
+    std::error_code dir_ec;
+    for (int i = 0; i <= 100; ++i) {
+        const std::string suffix = i == 0 ? "" : "." + std::to_string(i);
+        std::filesystem::remove_all(backup_base + suffix, dir_ec);
+    }
+    std::filesystem::create_directories(backup_base, dir_ec);
+    for (int i = 1; i <= 100; ++i)
+        std::filesystem::create_directories(backup_base + "." + std::to_string(i), dir_ec);
+    auto blocked_migration = cfc::load_curves(backup_blocked.string());
+    std::string untouched;
+    {
+        std::ifstream in(backup_blocked, std::ios::binary);
+        untouched.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    check(blocked_migration && untouched == original_legacy,
+          "failed backup leaves the legacy curve file untouched");
+    for (int i = 0; i <= 100; ++i) {
+        const std::string suffix = i == 0 ? "" : "." + std::to_string(i);
+        std::filesystem::remove_all(backup_base + suffix, dir_ec);
+    }
+
+    const auto atomic_path = dir / L"curve_atomic.toml";
+    check(cfc::save_curves(atomic_path.string(), custom),
+          "atomic writer creates the curve file");
+    std::string original_atomic;
+    {
+        std::ifstream in(atomic_path, std::ios::binary);
+        original_atomic.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    std::filesystem::remove_all(atomic_path.string() + ".tmp", dir_ec);
+    std::filesystem::create_directory(atomic_path.string() + ".tmp", dir_ec);
+    check(!cfc::save_curves(atomic_path.string(), defaults),
+          "atomic writer reports failure when its temporary file cannot be created");
+    std::string after_failed_save;
+    {
+        std::ifstream in(atomic_path, std::ios::binary);
+        after_failed_save.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    check(after_failed_save == original_atomic,
+          "failed save preserves the previous curve file byte-for-byte");
+    std::filesystem::remove_all(atomic_path.string() + ".tmp", dir_ec);
+    check(cfc::save_curves(atomic_path.string(), defaults) &&
+              !std::filesystem::exists(atomic_path.string() + ".tmp"),
+          "successful atomic save replaces the file and removes the temporary file");
+
     const auto rejects_curve_replacement = [&](const char* what, const std::string& from,
                                                const std::string& to, const char* label) {
         const auto at = raw_curve.find(from);
@@ -425,8 +484,27 @@ void test_curves(const std::filesystem::path& dir) {
     edited.points[4].second = 80; // the control point at 60 C, next to 57.5 C
     const double after = edited.speed_at_f(57.5);
     check(after > before + 0.5, "editing a point invalidates the interpolation cache");
+    check(curve_queries_do_not_allocate(edited) == false,
+          "a stale cache uses a pure local fallback without mutating shared state");
+    edited.rebuild_cache();
+    check(curve_queries_do_not_allocate(edited),
+          "explicit cache rebuild restores allocation-free read-only queries");
     edited.points[4].second = defaults.cpu.points[4].second;
     check(edited.speed_at_f(57.5) == before, "restoring a point restores the interpolation");
+    edited.rebuild_cache();
+    std::atomic<bool> readers_ok{true};
+    {
+        std::vector<std::jthread> readers;
+        for (int i = 0; i < 4; ++i)
+            readers.emplace_back([&] {
+                for (int n = 0; n < 2000; ++n) {
+                    if (edited.speed_at(57) != defaults.cpu.speed_at(57) ||
+                        edited.speed_at_f(57.5) != before)
+                        readers_ok = false;
+                }
+            });
+    }
+    check(readers_ok, "prepared curve cache supports concurrent read-only interpolation");
 }
 
 cfc::FanPolicyInput healthy_policy_input() {

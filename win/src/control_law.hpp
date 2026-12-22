@@ -8,11 +8,10 @@
 
 namespace cfc {
 
-// Upper bound for a power averaging window. At the fastest supported sampling
-// interval (0.5 s) this is one minute of history. It also bounds the storage of
-// PowerHistory and prevents a malformed config from requesting an oversized
-// allocation.
-inline constexpr std::size_t kMaxPowerSamples = 120;
+// Power is display-only now: the simplified curve engine and both fans' power
+// readouts use the newest five samples. Keeping the ring capacity equal to the
+// display window avoids carrying 120 stale slots per history.
+inline constexpr std::size_t kMaxPowerSamples = 5;
 
 // Fixed-capacity ring of the newest power samples. The old vector + erase(begin)
 // moved every remaining element after each sample; push() now only advances an

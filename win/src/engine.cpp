@@ -93,13 +93,16 @@ bool Engine::update_curves(const Curves& curves, std::string* err, bool rearm_fo
             *err = "engine is not running";
         return false;
     }
+    Curves prepared = curves;
+    prepared.cpu.rebuild_cache();
+    prepared.gpu.rebuild_cache();
     const Curves previous = curves_;
     // Curve settings do not require reopening sensors, releasing the EC
     // to auto, or rebuilding Control's power histories. Stop the workers,
     // replace the shared Curves object, reset only transient rule latches, then
     // sample immediately. Snapshot temperatures and duties remain visible.
     control_->stop();
-    curves_ = curves;
+    curves_ = std::move(prepared);
     control_->prepare_for_curves_update(previous.fan_assist, rearm_force_cooling);
     control_->start(true);
     log("fan settings updated in place");

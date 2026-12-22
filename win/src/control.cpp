@@ -16,8 +16,11 @@ using namespace std::chrono_literals;
 // Startup speed: the EC cannot be asked for its current duty, so the software
 // picks one. 20% matches the Linux build and the old v2 default.
 constexpr int kInitialSpeed = 20;
-// Power is display-only now; average the newest five optional readings.
-constexpr std::size_t kPowerDisplaySamples = 5;
+// Power is display-only now; average the newest optional readings.
+constexpr std::size_t kPowerDisplaySamples = kMaxPowerSamples;
+// Keep the last good reading through brief sensor glitches, but never steer the
+// fans on a frozen CPU temperature indefinitely.
+constexpr int kCpuTempFailureLimit = 3;
 
 // Process-list queries spawn nvidia-smi even when NVML supplies the GPU meter.
 // While the GPU remains cool and idle, checking every 5 s is frequent enough to
@@ -45,11 +48,13 @@ bool Control::probe(std::string* err) {
 
     // Driving fans without a reliable temperature is not safe, so a missing
     // sensor is fatal rather than "run with zero".
-    if (!sensors_.cpu_temp_c()) {
+    const auto cpu_temp = sensors_.cpu_temp_c();
+    if (!cpu_temp) {
         if (err)
             *err = "CPU temperature is unavailable; refusing to control the fans";
         return false;
     }
+    last_cpu_temp_ = *cpu_temp;
     return true;
 }
 
@@ -59,6 +64,7 @@ void Control::seed_snapshot(const Snapshot& previous) {
     // Policy latches belong to the old configuration; the first immediate
     // sample re-evaluates them against the new settings and current readings.
     snap_.policy = {};
+    snap_.cpu_temp_fault = false;
     snap_.fans[0].params = &cfg_.cpu;
     snap_.fans[1].params = snap_.gpu_mode ? &cfg_.gpu : &cfg_.gpu_cpu_only;
     for (auto& fan : snap_.fans) {
@@ -109,6 +115,7 @@ void Control::prepare_for_curves_update(const FanAssistConfig& previous_assist,
 }
 
 void Control::start(bool sample_now) {
+    fan_exits_.store(0, std::memory_order_release);
     threads_.emplace_back(
         [this, sample_now](std::stop_token s) { sampler_loop(s, sample_now); });
     threads_.emplace_back([this](std::stop_token s) { fan_loop(s, 1); });
@@ -150,10 +157,10 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
     if (want_power)
         last_energy = sensors_.cpu_energy_uj();
     auto last_tp = std::chrono::steady_clock::now();
-    bool baseline_pending = want_power && !sample_now;
     bool skip_wait = sample_now;
 
-    while (!stop.stop_requested()) {
+    while (!stop.stop_requested() &&
+           !cpu_fault_.load(std::memory_order_acquire)) {
         if (!skip_wait) {
             {
                 std::unique_lock lock(sampler_mu_);
@@ -168,14 +175,6 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
         const auto now_tp = std::chrono::steady_clock::now();
         const std::uint64_t now_ns = monotonic_ns();
 
-        if (baseline_pending) {
-            if (auto energy = sensors_.cpu_energy_uj())
-                last_energy = energy;
-            last_tp = now_tp;
-            baseline_pending = false;
-            continue;
-        }
-
         bool have_cpu_power = false;
         double cpu_power = 0.0;
         if (want_power) {
@@ -186,12 +185,12 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
                         std::chrono::duration<double, std::milli>(now_tp - last_tp).count();
                     if (delta_ms > 0.0)
                         cpu_power = delta_uj / delta_ms / 1000.0; // uJ/ms = mW, then W
+                    have_cpu_power = true;
                 }
                 last_energy = energy;
-                have_cpu_power = true;
+                last_tp = now_tp;
             }
         }
-        last_tp = now_tp;
 
         int cpu_temp_now = last_cpu_temp_;
         bool cpu_temp_fresh = false;
@@ -199,6 +198,39 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
             last_cpu_temp_ = *t;
             cpu_temp_now = *t;
             cpu_temp_fresh = true;
+            consecutive_cpu_temp_failures_ = 0;
+        } else {
+            ++consecutive_cpu_temp_failures_;
+        }
+        if (consecutive_cpu_temp_failures_ >= kCpuTempFailureLimit) {
+            // A frozen last reading is fine for a brief glitch, never for an
+            // indefinite fan decision. Stop steering first, wake the fan
+            // threads so they exit without another write, then hand both fans
+            // to the EC. The UI timer observes the fault snapshot, joins the
+            // workers and enters a persistent error state until reload.
+            cpu_fault_.store(true, std::memory_order_release);
+            {
+                std::lock_guard lock(mu_);
+                snap_.cpu_temp_fault = true;
+                snap_.policy = {};
+                snap_.fans[0].temp = cpu_temp_now;
+                ++snapshot_seq_;
+            }
+            data_cv_.notify_all();
+            ec_.set_auto(1);
+            ec_.set_auto(2);
+            // Fans may have been in the middle of a write when the latch was
+            // published. Wait for both worker threads to leave, then issue auto
+            // once more so the final hardware state cannot be overwritten.
+            for (int wait = 0; wait < 250 && fan_exits_.load(std::memory_order_acquire) < 2;
+                 ++wait)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            const int auto1 = ec_.set_auto(1);
+            const int auto2 = ec_.set_auto(2);
+            errorf("CPU temperature failed {} consecutive reads; software fan control halted, "
+                   "EC auto requested (fan1 {}, fan2 {})",
+                   consecutive_cpu_temp_failures_, auto1, auto2);
+            break;
         }
         if (!want_power)
             cpu_hist_.clear();
@@ -268,7 +300,7 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
                 const bool clients_due =
                     !last_gpu_clients_check_ns_ ||
                     now_ns - *last_gpu_clients_check_ns_ >= kGpuClientsCheckIntervalNs;
-                if (used_real_gpu && !force_monitoring && cfg_.gpu_detect.enabled &&
+                if (used_real_gpu && fresh_reading && !force_monitoring && cfg_.gpu_detect.enabled &&
                     last_gpu_temp_ < cfg_.gpu_detect.sleep_temp && util == 0 && clients_due) {
                     last_gpu_clients_check_ns_ = now_ns;
                     GpuProcList procs{};
@@ -377,6 +409,10 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
 }
 
 void Control::fan_loop(std::stop_token stop, int fan) {
+    struct ExitCounter {
+        std::atomic<int>& count;
+        ~ExitCounter() { count.fetch_add(1, std::memory_order_release); }
+    } exit_counter{fan_exits_};
     const int index = fan - 1;
     int cur_speed = 0;
     std::uint64_t seen_seq = 0;
@@ -394,7 +430,8 @@ void Control::fan_loop(std::stop_token stop, int fan) {
     // An EC that is momentarily resetting must not permanently kill the fan
     // controller thread; keep the error visible in the snapshot until a write
     // succeeds.
-    while (!stop.stop_requested()) {
+    while (!stop.stop_requested() &&
+           !cpu_fault_.load(std::memory_order_acquire)) {
         const int result = ec_.set_speed(fan, cur_speed);
         {
             std::lock_guard lock(mu_);
@@ -406,7 +443,8 @@ void Control::fan_loop(std::stop_token stop, int fan) {
         std::unique_lock lock(mu_);
         data_cv_.wait_for(lock, stop, std::chrono::seconds(1), [] { return false; });
     }
-    if (stop.stop_requested())
+    if (stop.stop_requested() ||
+        cpu_fault_.load(std::memory_order_acquire))
         return;
     {
         std::lock_guard lock(mu_);
@@ -423,7 +461,8 @@ void Control::fan_loop(std::stop_token stop, int fan) {
     // is idle here and waits exclusively for the next temperature snapshot.
     std::optional<std::chrono::milliseconds> periodic_wait;
 
-    while (!stop.stop_requested()) {
+    while (!stop.stop_requested() &&
+           !cpu_fault_.load(std::memory_order_acquire)) {
         FanInput in;
         PolicyOutput policy;
         bool woken_by_sample = false;
@@ -436,6 +475,8 @@ void Control::fan_loop(std::stop_token stop, int fan) {
             else
                 data_cv_.wait(lock, stop, new_sample);
             if (stop.stop_requested())
+                break;
+            if (cpu_fault_.load(std::memory_order_acquire))
                 break;
             woken_by_sample = snapshot_seq_ != seen_seq;
             seen_seq = snapshot_seq_;

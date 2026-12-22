@@ -350,6 +350,8 @@ void set_point(FanCurve& curve, int temp, int speed) {
 }
 
 void refresh_table(Editor& ed) {
+    ed.curves.cpu.rebuild_cache();
+    ed.curves.gpu.rebuild_cache();
     // The programmatic text update would otherwise fire EN_CHANGE for every cell
     // and re-apply values while the table is being rebuilt.
     ed.updating_table = true;
@@ -592,6 +594,10 @@ void draw_assist_page(HDC dc, const Editor& ed) {
 }
 
 void paint(HDC dc, Editor& ed, const RECT& rc) {
+    // Curves are editor-local copies; rebuild on this UI thread after edits so
+    // every speed_at() below is a cache-ready read-only evaluation.
+    ed.curves.cpu.rebuild_cache();
+    ed.curves.gpu.rebuild_cache();
     HBRUSH bg = CreateSolidBrush(kBg);
     ::FillRect(dc, &rc, bg);
     ::DeleteObject(bg);

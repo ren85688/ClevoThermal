@@ -22,6 +22,11 @@ struct FanCurve {
     // the last point the last speed applies.
     double speed_at_f(double temp_c) const;
     int speed_at(int temp_c) const;
+    // Builds the interpolation cache explicitly. Call on the owning/UI thread
+    // before sharing the curve, or after editing points. speed_at_f() itself
+    // never mutates shared cache memory: if the explicit cache is stale it uses
+    // a thread-local temporary instead.
+    void rebuild_cache() const;
 
 private:
     struct Segment {
@@ -30,11 +35,8 @@ private:
         double m1 = 0.0;
     };
 
-    // points is intentionally editable by the curve UI. The cache carries a copy
-    // of the source points and is refreshed only when they differ, so a missed
-    // invalidation cannot return a stale fan speed. Repeated queries only compare
-    // at most 32 points and reuse these buffers.
-    void ensure_cache_() const;
+    std::vector<Segment> compute_segments_() const;
+    double speed_with_segments_(double temp_c, const std::vector<Segment>& segments) const;
     mutable std::vector<std::pair<int, int>> cached_points_;
     mutable std::vector<Segment> cached_segments_;
 };

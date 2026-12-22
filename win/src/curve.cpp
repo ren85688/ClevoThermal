@@ -2,6 +2,7 @@
 
 #include "config_util.hpp"
 #include "log.hpp"
+#include "platform.hpp"
 
 #include <toml.hpp>
 
@@ -16,6 +17,18 @@ namespace {
 
 constexpr int kMinPoints = 2;
 constexpr int kMaxPoints = 32;
+
+std::wstring utf8_to_wide(const std::string& text) {
+    if (text.empty())
+        return {};
+    const int count = ::MultiByteToWideChar(CP_UTF8, 0, text.data(),
+                                            static_cast<int>(text.size()), nullptr, 0);
+    std::wstring result(static_cast<std::size_t>(count), L'\0');
+    if (count > 0)
+        ::MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
+                              result.data(), count);
+    return result;
+}
 
 bool validate(const FanCurve& c, std::string_view name) {
     if (static_cast<int>(c.points.size()) < kMinPoints) {
@@ -164,16 +177,11 @@ bool parse_force_cooling(const toml::table& t, ForceCoolingConfig& c) {
 
 } // namespace
 
-void FanCurve::ensure_cache_() const {
-    if (cached_points_.size() == points.size() &&
-        std::equal(points.begin(), points.end(), cached_points_.begin()))
-        return;
-
-    cached_points_ = points;
+std::vector<FanCurve::Segment> FanCurve::compute_segments_() const {
+    std::vector<Segment> segments;
     const std::size_t n = points.size();
-    cached_segments_.clear();
     if (n < 2)
-        return;
+        return segments;
 
     std::vector<double> h(n - 1), delta(n - 1);
     for (std::size_t i = 0; i + 1 < n; i++) {
@@ -209,9 +217,40 @@ void FanCurve::ensure_cache_() const {
             m[i + 1] = scale * b * delta[i];
         }
     }
-    cached_segments_.resize(n - 1);
+    segments.resize(n - 1);
     for (std::size_t i = 0; i + 1 < n; i++)
-        cached_segments_[i] = {h[i], m[i], m[i + 1]};
+        segments[i] = {h[i], m[i], m[i + 1]};
+    return segments;
+}
+
+void FanCurve::rebuild_cache() const {
+    if (cached_points_ == points &&
+        (points.size() < 2 || cached_segments_.size() + 1 == points.size()))
+        return;
+    cached_points_ = points;
+    cached_segments_ = compute_segments_();
+}
+
+double FanCurve::speed_with_segments_(double temp_c,
+                                     const std::vector<Segment>& segments) const {
+    if (segments.size() + 1 != points.size())
+        return 0.0;
+
+    std::size_t i = 0;
+    while (i + 1 < segments.size() && temp_c > points[i + 1].first)
+        i++;
+    if (i >= segments.size())
+        return points.back().second;
+
+    const Segment& segment = segments[i];
+    const double t = (temp_c - points[i].first) / segment.h;
+    const double t2 = t * t;
+    const double t3 = t2 * t;
+    const double y = (2.0 * t3 - 3.0 * t2 + 1.0) * points[i].second +
+                     (t3 - 2.0 * t2 + t) * segment.h * segment.m0 +
+                     (-2.0 * t3 + 3.0 * t2) * points[i + 1].second +
+                     (t3 - t2) * segment.h * segment.m1;
+    return std::clamp(y, 0.0, 100.0);
 }
 
 double FanCurve::speed_at_f(double temp_c) const {
@@ -224,21 +263,13 @@ double FanCurve::speed_at_f(double temp_c) const {
     if (temp_c >= points.back().first)
         return points.back().second;
 
-    ensure_cache_();
-
-    std::size_t i = 0;
-    while (i + 1 < cached_segments_.size() && temp_c > points[i + 1].first)
-        i++;
-
-    const Segment& segment = cached_segments_[i];
-    const double t = (temp_c - points[i].first) / segment.h;
-    const double t2 = t * t;
-    const double t3 = t2 * t;
-    const double y = (2.0 * t3 - 3.0 * t2 + 1.0) * points[i].second +
-                     (t3 - 2.0 * t2 + t) * segment.h * segment.m0 +
-                     (-2.0 * t3 + 3.0 * t2) * points[i + 1].second +
-                     (t3 - t2) * segment.h * segment.m1;
-    return std::clamp(y, 0.0, 100.0);
+    // Runtime callers only read the prepared cache. If a curve was edited
+    // without rebuilding yet, use a local temporary rather than writing to the
+    // shared FanCurve object from this const evaluation path.
+    if (cached_points_ == points && cached_segments_.size() + 1 == points.size())
+        return speed_with_segments_(temp_c, cached_segments_);
+    const std::vector<Segment> local = compute_segments_();
+    return speed_with_segments_(temp_c, local);
 }
 
 int FanCurve::speed_at(int temp_c) const {
@@ -263,6 +294,8 @@ Curves default_curves() {
                     {70, 58},  {75, 70}, {80, 82}, {85, 95}, {87, 100}, {100, 100}};
     c.cpu.safety_temp = 95;
     c.gpu.safety_temp = 87; // force 100% immediately from 87 C, matching the default GPU curve peak
+    c.cpu.rebuild_cache();
+    c.gpu.rebuild_cache();
     return c;
 }
 
@@ -363,6 +396,10 @@ std::optional<Curves> load_curves(const std::string& path) {
         if (version < 3)
             c.force_cooling.target_temp = 60;
     }
+    // Prepare interpolation caches while this object is still local to the
+    // caller. The engine shares it with sampler/fan threads only after this.
+    c.cpu.rebuild_cache();
+    c.gpu.rebuild_cache();
     if (legacy_disabled) {
         // v2.17 removes the original control law. Preserve a byte-for-byte copy
         // before rewriting an explicitly disabled legacy curve to curve-only.
@@ -374,17 +411,20 @@ std::optional<Curves> load_curves(const std::string& path) {
         std::filesystem::copy_file(path, backup, std::filesystem::copy_options::none, backup_ec);
         if (!backup_ec)
             backed_up = true;
-        if (backed_up)
+        if (backed_up) {
             logf("curve.toml used removed enabled=false mode; backup saved to {} and curve-only control enabled",
                  backup.string());
-        else
+            if (save_curves(path, c))
+                logf("{} migrated to curve-only control", path);
+            else
+                errorf("{} could not be rewritten after curve-only migration; using migrated settings in memory",
+                       path);
+        } else {
             errorf("curve.toml used removed enabled=false mode; could not write backup {}: {}",
                    backup.string(), backup_ec.message());
-        if (save_curves(path, c))
-            logf("{} migrated to curve-only control", path);
-        else
-            errorf("{} could not be rewritten after curve-only migration; using migrated settings in memory",
+            errorf("{} was left untouched because its backup failed; using migrated curve-only settings in memory",
                    path);
+        }
     }
     return c;
 }
@@ -407,9 +447,14 @@ bool save_curves(const std::string& path, const Curves& curves) {
     if (!valid_fan_assist(curves.fan_assist) || !valid_force_cooling(curves.force_cooling))
         return false;
 
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out)
+    // Write a sibling temp file, flush and close it, then atomically replace the
+    // destination. Appending ".tmp" keeps the rename on the same volume.
+    const std::string temp_path = path + ".tmp";
+    std::ofstream out(temp_path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        errorf("cannot create temporary curve file {}", temp_path);
         return false;
+    }
 
     out << "# ClevoFanControl 风扇曲线（由界面保存，也可手动编辑）\n"
            "# points = [[温度 °C, 转速 %], ...]，温度必须严格升序；\n"
@@ -455,7 +500,27 @@ bool save_curves(const std::string& path, const Curves& curves) {
     out << "\n[force_cooling]\n";
     out << "enabled = " << (f.enabled ? "true" : "false") << "\n";
     out << "target_temp = " << f.target_temp << "\n";
-    return static_cast<bool>(out);
+    out.flush();
+    const bool written = static_cast<bool>(out);
+    out.close();
+    if (!written || !out) {
+        errorf("cannot finish writing temporary curve file {}", temp_path);
+        std::error_code remove_ec;
+        std::filesystem::remove(temp_path, remove_ec);
+        return false;
+    }
+    const std::wstring wide_temp = utf8_to_wide(temp_path);
+    const std::wstring wide_path = utf8_to_wide(path);
+    if (!::MoveFileExW(wide_temp.c_str(), wide_path.c_str(),
+                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        const DWORD error = ::GetLastError();
+        errorf("cannot atomically replace {} with {} (Windows error {})", path, temp_path,
+               error);
+        std::error_code remove_ec;
+        std::filesystem::remove(temp_path, remove_ec);
+        return false;
+    }
+    return true;
 }
 
 } // namespace cfc

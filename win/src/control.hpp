@@ -6,6 +6,7 @@
 #include "ec.hpp"
 #include "sensors.hpp"
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
@@ -38,6 +39,7 @@ struct Snapshot {
     FanInput fans[2];        // index 0 = fan 1 (CPU), 1 = fan 2 (GPU)
     bool gpu_mode = false;   // fan 2 is following the dGPU
     bool gpu_present = false;
+    bool cpu_temp_fault = false; // sustained CPU sensor failure: software control halted
     PolicyOutput policy;     // evaluated once per sampler snapshot
 };
 
@@ -79,6 +81,7 @@ private:
     std::uint64_t snapshot_seq_ = 0;
     std::condition_variable_any data_cv_;
     bool seeded_ = false;
+    std::atomic<int> fan_exits_{0};
 
     // The sampler's timer has its own lock; it never holds mu_ while sleeping.
     std::mutex sampler_mu_;
@@ -95,6 +98,8 @@ private:
     bool logged_gpu_mode_ = false;
     bool prev_gpu_active_ = false;
     bool prev_timeout_ = false;
+    std::atomic<bool> cpu_fault_{false};
+    int consecutive_cpu_temp_failures_ = 0;
 
     // Curve-mode hysteresis: the last temperature each fan's duty was computed
     // from, so a temperature that wobbles by less than transition_c does not

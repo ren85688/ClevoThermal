@@ -46,7 +46,7 @@ namespace {
 constexpr wchar_t kClassName[] = L"CfcMainWnd";
 constexpr wchar_t kSimClassName[] = L"CfcMainWndSim";
 constexpr wchar_t kAppName[] = L"Clevo 风扇控制";
-constexpr wchar_t kAppVersion[] = L"2.17.0";
+constexpr wchar_t kAppVersion[] = L"2.17.1";
 constexpr wchar_t kTaskName[] = L"ClevoFanControl";
 constexpr wchar_t kMutexName[] = L"ClevoFanControl.Win.3";
 constexpr wchar_t kSimMutexName[] = L"ClevoFanControl.Win.3.Sim";
@@ -962,6 +962,26 @@ void persist_finished_force_cooling(HWND hwnd) {
     ::InvalidateRect(hwnd, nullptr, FALSE);
 }
 
+// The sampler stops steering and requests EC auto on sustained CPU temperature
+// failure. Join its already-finished workers here and stay in a persistent UI
+// error state; only an explicit reload/reconnect may start software control again.
+void poll_control_fault(HWND hwnd) {
+    if (g_error || g_starting || !g_engine.running())
+        return;
+    if (!g_engine.snapshot().cpu_temp_fault)
+        return;
+    finish_curve_updates(hwnd);
+    g_engine.stop();
+    g_error = true;
+    g_error_text =
+        L"CPU 温度连续读取失败，已停止软件调速并交还 EC 自动控制。请检查温度后端或 PawnIO 后重新加载。";
+    g_paused = false;
+    cfc::errorf("CPU temperature fault surfaced to UI; fan control stopped and EC auto restored");
+    update_pause_button(hwnd);
+    ::InvalidateRect(hwnd, nullptr, FALSE);
+    tray_update(hwnd);
+}
+
 // Southbridge / SSD cooling: switch the active power plan's PCIe link state
 // power management to maximum savings (and bounce the plan so it applies).
 void toggle_pcie_saving(HWND hwnd) {
@@ -1202,6 +1222,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         {
             static int ticks = 0;
             poll_curve_update_result(hwnd);
+            poll_control_fault(hwnd);
             persist_finished_force_cooling(hwnd);
             const bool visible = ::IsWindowVisible(hwnd) != FALSE;
             if (g_display)
