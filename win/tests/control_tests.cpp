@@ -192,15 +192,9 @@ public:
 };
 
 cfc::Config make_config(int detect_interval_ms) {
+    (void)detect_interval_ms; // retained in test call sites; sampling now comes from curve.toml
     cfc::Config cfg;
-    cfg.hw_detect_interval_ms = detect_interval_ms;
-    cfg.cpu.target_temp = 70;
-    cfg.cpu.temp_offset = 2;
-    cfg.cpu.step = 3;
     cfg.cpu.max_speed = 100;
-    cfg.cpu.interval_ms = 100;
-    cfg.cpu.power_sample_count = 5;
-    cfg.cpu.min_speed_list = {{1, 20}, {50, 40}};
     cfg.gpu = cfg.cpu;
     cfg.gpu_cpu_only = cfg.cpu;
     return cfg;
@@ -271,27 +265,6 @@ void test_rpm_reads_follow_display_setting() {
         control.stop();
     }
 
-    // Original control law, RPM hidden: the display switch must still win over
-    // the old "always read outside curve mode" condition.
-    {
-        const auto cfg = make_config(200);
-        auto curves = cfc::default_curves();
-        curves.enabled = false;
-        curves.show_rpm = false;
-        curves.show_power = false;
-        FakeEc ec;
-        FakeSensors sensors;
-        cfc::Control control(cfg, ec, sensors, &curves);
-        std::string err;
-        check(control.probe(&err), "probe for config-law RPM-hidden case");
-        control.start();
-        const bool sampled =
-            wait_until([&] { return control.snapshot().fans[0].temp == 50; }, 2000ms);
-        std::this_thread::sleep_for(250ms);
-        check(sampled && ec.rpm_batches.load() == 0,
-              "config-law mode with RPM hidden performs no RPM transactions");
-        control.stop();
-    }
 }
 
 void test_gpu_process_queries_are_throttled() {
@@ -300,7 +273,7 @@ void test_gpu_process_queries_are_throttled() {
     cfg.gpu_detect.delay_ms = 30000;
     cfg.gpu_detect.sleep_temp = 60;
     auto curves = cfc::default_curves();
-    curves.enabled = false;
+    curves.interval_sec = 1;
     curves.show_rpm = false;
     curves.show_power = false;
 
@@ -312,7 +285,7 @@ void test_gpu_process_queries_are_throttled() {
     check(control.probe(&err), "probe for GPU process throttle case");
     control.start();
     const bool queried = wait_until([&] { return sensors.gpu_client_reads.load() >= 1; }, 2000ms);
-    std::this_thread::sleep_for(500ms);
+    std::this_thread::sleep_for(1500ms);
     check(queried && sensors.gpu_client_reads.load() == 1,
           "idle-GPU process list is queried once instead of every pre-5-s sample");
     check(control.snapshot().gpu_mode, "GPU meter path remains active while clients are in use");
@@ -322,7 +295,6 @@ void test_gpu_process_queries_are_throttled() {
 void test_curve_ramp_continues_until_target() {
     const auto cfg = make_config(200);
     auto curves = cfc::default_curves();
-    curves.enabled = true;
     curves.interval_sec = 3;
     curves.transition_c = 0;
     curves.rate_limit = true;
@@ -354,7 +326,6 @@ void test_curve_ramp_continues_until_target() {
 void test_force_cooling_checks_target_before_starting() {
     const auto cfg = make_config(200);
     auto curves = cfc::default_curves();
-    curves.enabled = true;
     curves.interval_sec = 1;
     curves.show_rpm = false;
     curves.show_power = false;
@@ -381,7 +352,6 @@ void test_force_cooling_checks_target_before_starting() {
 void test_force_cooling_overrides_rate_limit() {
     const auto cfg = make_config(200);
     auto curves = cfc::default_curves();
-    curves.enabled = true;
     curves.interval_sec = 1;
     curves.rate_limit = true;
     curves.up_rate = 1;
@@ -421,7 +391,6 @@ void test_force_cooling_overrides_rate_limit() {
 void test_curve_hot_update_keeps_snapshot_and_duties() {
     const auto cfg = make_config(200);
     auto curves = cfc::default_curves();
-    curves.enabled = true;
     curves.interval_sec = 1;
     curves.rate_limit = false;
     curves.show_rpm = false;
@@ -487,7 +456,6 @@ void test_curve_hot_update_keeps_snapshot_and_duties() {
 void test_hot_update_preserves_active_force_cooling() {
     const auto cfg = make_config(200);
     auto curves = cfc::default_curves();
-    curves.enabled = true;
     curves.interval_sec = 1;
     curves.rate_limit = false;
     curves.show_rpm = false;
@@ -578,7 +546,7 @@ void test_hot_update_preserves_active_force_cooling() {
 void test_gpu_timeout_does_not_extend_power_history() {
     const auto cfg = make_config(500);
     auto curves = cfc::default_curves();
-    curves.enabled = false; // original law reads CPU package power
+    curves.interval_sec = 1;
     curves.show_rpm = false;
     curves.show_power = false;
 
@@ -596,7 +564,7 @@ void test_gpu_timeout_does_not_extend_power_history() {
             const auto snap = control.snapshot();
             return snap.gpu_mode && snap.fans[1].avg_power > 9.5;
         },
-        1500ms);
+        2000ms);
     check(first, "first real GPU meter reading enters the power history");
 
     sensors.gpu_power = 30.0;
@@ -605,39 +573,40 @@ void test_gpu_timeout_does_not_extend_power_history() {
             const auto snap = control.snapshot();
             return snap.gpu_mode && std::abs(snap.fans[1].avg_power - 20.0) < 0.05;
         },
-        1500ms);
+        2200ms);
     check(mixed, "fresh 10 W then 30 W readings average to 20 W");
 
     const int calls_before_timeout = sensors.gpu_meter_calls.load();
     sensors.gpu_meter_timeout = true;
     const bool timed_out = wait_until(
-        [&] { return sensors.gpu_meter_calls.load() >= calls_before_timeout + 2; }, 2000ms);
+        [&] { return sensors.gpu_meter_calls.load() >= calls_before_timeout + 2; }, 3200ms);
     const auto snap = control.snapshot();
     check(timed_out && std::abs(snap.fans[1].avg_power - 20.0) < 0.05,
           "timed-out GPU meter keeps cached display power but never appends it as fresh history");
     control.stop();
 }
 
-void test_mode_validation_rejects_missing_energy_counter() {
+void test_curve_control_without_energy_counter() {
     const auto cfg = make_config(200);
     auto curves = cfc::default_curves();
-    curves.enabled = true;
     FakeEc ec;
     FakeSensors sensors;
     sensors.energy_available = false;
     cfc::Control control(cfg, ec, sensors, &curves);
     std::string err;
-    check(control.probe(&err), "curve mode probes without a package-energy counter");
-    check(control.validate_mode(true, &err),
-          "curve mode remains valid when the package-energy counter is unavailable");
-    check(!control.validate_mode(false, &err) && !err.empty(),
-          "config-law hot switch is rejected without a usable package-energy counter");
+    check(control.probe(&err), "curve control probes without a package-energy counter");
+    control.start(true);
+    const bool sampled = wait_until(
+        [&] { return control.snapshot().fans[0].temp == 50; }, 1200ms);
+    const auto snap = control.snapshot();
+    check(sampled && !snap.fans[0].write_error && !snap.fans[1].write_error,
+          "curve control runs normally when CPU power telemetry is unavailable");
+    control.stop();
 }
 
 void test_initial_write_failure_retries_and_clears_error() {
     const auto cfg = make_config(200);
     auto curves = cfc::default_curves();
-    curves.enabled = true;
     curves.interval_sec = 1;
     curves.show_rpm = false;
     curves.show_power = false;
@@ -671,7 +640,7 @@ void test_initial_write_failure_retries_and_clears_error() {
 void test_force_cooling_keeps_fresh_gpu_metering() {
     const auto cfg = make_config(100);
     auto curves = cfc::default_curves();
-    curves.enabled = false;
+    curves.interval_sec = 1;
     curves.show_rpm = false;
     curves.show_power = false;
     curves.force_cooling.enabled = true;
@@ -698,10 +667,10 @@ void test_force_cooling_keeps_fresh_gpu_metering() {
             return snap.policy.force_cooling && snap.gpu_mode;
         },
         1000ms);
-    std::this_thread::sleep_for(350ms);
+    std::this_thread::sleep_for(1150ms);
     const auto snap = control.snapshot();
     check(active && snap.gpu_mode && snap.policy.force_cooling &&
-              sensors.gpu_client_reads.load() == 0 && sensors.gpu_meter_calls.load() >= 3,
+              sensors.gpu_client_reads.load() == 0 && sensors.gpu_meter_calls.load() >= 2,
           "Force Cooling keeps querying fresh GPU readings instead of entering idle-pause");
     control.stop();
 }
@@ -709,7 +678,6 @@ void test_force_cooling_keeps_fresh_gpu_metering() {
 void test_fan_assist_raises_auxiliary_fan_only() {
     const auto cfg = make_config(200);
     auto curves = cfc::default_curves();
-    curves.enabled = true;
     curves.interval_sec = 1;
     curves.rate_limit = false;
     curves.show_rpm = false;
@@ -827,7 +795,7 @@ int main() {
     test_curve_hot_update_keeps_snapshot_and_duties();
     test_hot_update_preserves_active_force_cooling();
     test_gpu_timeout_does_not_extend_power_history();
-    test_mode_validation_rejects_missing_energy_counter();
+    test_curve_control_without_energy_counter();
     test_initial_write_failure_retries_and_clears_error();
     test_force_cooling_keeps_fresh_gpu_metering();
     test_fan_assist_raises_auxiliary_fan_only();

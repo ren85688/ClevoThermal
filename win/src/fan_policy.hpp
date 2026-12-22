@@ -59,7 +59,6 @@ bool valid_fan_assist(const FanAssistConfig& cfg);
 bool valid_force_cooling(const ForceCoolingConfig& cfg);
 
 struct FanPolicyInput {
-    bool curve_mode = false; // Fan Assist is defined on top of curve mode
     TempReadState cpu_state = TempReadState::Stale;
     TempReadState gpu_state = TempReadState::Absent;
     int cpu_temp = 0;

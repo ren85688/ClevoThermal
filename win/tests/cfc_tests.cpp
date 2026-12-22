@@ -51,7 +51,6 @@ void check(bool ok, const char* what) {
         g_failures++;
 }
 
-using cfc::lookup_min_speed;
 using cfc::PowerHistory;
 using cfc::slew_step;
 
@@ -67,14 +66,6 @@ bool curve_queries_do_not_allocate(const cfc::FanCurve& curve) {
 }
 
 void test_law() {
-    const std::vector<std::pair<int, int>> table = {{1, 20}, {20, 25}, {40, 30}, {50, 40}};
-    check(lookup_min_speed(table, 0.0) == 20, "below the first row uses the first speed");
-    check(lookup_min_speed(table, 1.0) == 20, "exactly on the first row");
-    check(lookup_min_speed(table, 19.9) == 20, "just below the second row");
-    check(lookup_min_speed(table, 20.0) == 25, "on the second row");
-    check(lookup_min_speed(table, 45.0) == 30, "between rows");
-    check(lookup_min_speed(table, 1e9) == 40, "above the last row uses the last speed");
-
     PowerHistory hist;
     for (int i = 0; i < 10; i++)
         hist.push(i);
@@ -143,17 +134,15 @@ void test_config(const std::filesystem::path& dir) {
     check(cfg.has_value(), "missing config is created from the embedded default");
     check(std::filesystem::exists(good), "default config written to disk");
     if (cfg) {
-        check(cfg->cpu.target_temp == 70, "default cpu.target_temp");
-        check(cfg->gpu.target_temp == 70, "default gpu.target_temp");
-        check(cfg->gpu_cpu_only.target_temp == 100, "default gpu_cpu_only.target_temp");
-        check(cfg->hw_detect_interval_ms == 2000, "default hw_detect_interval");
+        check(cfg->cpu.max_speed == 100 && cfg->gpu.max_speed == 100 &&
+                  cfg->gpu_cpu_only.max_speed == 100,
+              "default fan speed ceilings are 100%");
         check(cfg->cpu_temp_source == "auto", "default cpu_temp_source");
-        check(cfg->cpu.min_speed_list.size() == 4, "default min_speed_list size");
         check(cfg->gpu_detect.proc_exclude.size() == 2, "default gpu_proc_exclude");
     }
 
-    const auto bad_order = dir / L"bad_order.toml";
-    write_file(bad_order,
+    const auto legacy_keys = dir / L"legacy_keys.toml";
+    write_file(legacy_keys,
                "[general]\nlog_level=\"normal\"\nhw_detect_interval=1.0\n"
                "[gpu_detect]\ngpu_sleep_detect_enabled=false\ngpu_sleep_delay=30\n"
                "gpu_sleep_temp=60\ngpu_proc_exclude=[]\n"
@@ -164,8 +153,10 @@ void test_config(const std::filesystem::path& dir) {
                "target_temp_offset=2\nctrl_step=2\nctrl_interval=1.0\nmax_speed=100\n"
                "[gpu_cpu_only]\nmin_speed_list=[[1,20]]\npower_sample_count=5\ntarget_temp=100\n"
                "target_temp_offset=2\nctrl_step=5\nctrl_interval=2.0\nmax_speed=100\n");
-    check(!cfc::load_config(bad_order.string()).has_value(),
-          "non-ascending min_speed_list is rejected");
+    auto legacy_cfg = cfc::load_config(legacy_keys.string());
+    check(legacy_cfg && legacy_cfg->cpu.max_speed == 100 && legacy_cfg->gpu.max_speed == 100 &&
+              legacy_cfg->gpu_cpu_only.max_speed == 100,
+          "legacy temperature/power tuning keys are ignored and old configs still load");
 
     const auto bad_bool = dir / L"bad_bool.toml";
     write_file(bad_bool,
@@ -192,25 +183,14 @@ void test_config(const std::filesystem::path& dir) {
         std::ifstream in(good, std::ios::binary);
         text.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
     }
-    const auto pos = text.find("hw_detect_interval");
-    text.insert(text.find('\n', pos) + 1, "cpu_temp_source=\"core\"\n");
+    const std::string source_key = "cpu_temp_source=\"auto\"";
+    const auto pos = text.find(source_key);
+    if (pos != std::string::npos)
+        text.replace(pos, source_key.size(), "cpu_temp_source=\"core\"");
     write_file(core_source, text);
     auto parsed = cfc::load_config(core_source.string());
     check(parsed.has_value() && parsed->cpu_temp_source == "core",
           "cpu_temp_source is read from config.toml");
-
-    const auto too_many = dir / L"too_many_samples.toml";
-    std::string oversized = text;
-    const std::string sample_key = "power_sample_count=5";
-    const auto sample_at = oversized.find(sample_key);
-    check(sample_at != std::string::npos, "default config contains power_sample_count");
-    if (sample_at != std::string::npos) {
-        oversized.replace(sample_at, sample_key.size(),
-                          "power_sample_count=" + std::to_string(cfc::kMaxPowerSamples + 1));
-        write_file(too_many, oversized);
-        check(!cfc::load_config(too_many.string()).has_value(),
-              "power_sample_count above the hard limit is rejected before narrowing");
-    }
 
     const auto rejects_replacement = [&](const char* what, const std::string& from,
                                          const std::string& to, const char* label) {
@@ -225,19 +205,10 @@ void test_config(const std::filesystem::path& dir) {
         write_file(path, bad);
         check(!cfc::load_config(path.string()).has_value(), what);
     };
-    rejects_replacement("a huge target_temp_offset is rejected before narrowing",
-                        "target_temp_offset=2", "target_temp_offset=9223372036854775807",
-                        "offset_huge");
-    rejects_replacement("a huge ctrl_step is rejected before narrowing", "ctrl_step=3",
-                        "ctrl_step=9223372036854775807", "step_huge");
-    rejects_replacement("a huge min_speed_list power is rejected before narrowing",
-                        "min_speed_list=[[1,20],[20,25],[40,30],[50,40]]",
-                        "min_speed_list=[[9223372036854775807,20]]", "floor_power_huge");
-    rejects_replacement("an overly large ctrl_interval is rejected before millisecond conversion",
-                        "ctrl_interval=1.0", "ctrl_interval=1e100", "ctrl_interval_huge");
-    rejects_replacement("an overly large hw_detect_interval is rejected before conversion",
-                        "hw_detect_interval=2.0", "hw_detect_interval=1e100",
-                        "detect_interval_huge");
+    rejects_replacement("a huge max_speed is rejected before narrowing", "max_speed=100",
+                        "max_speed=9223372036854775807", "max_speed_huge");
+    rejects_replacement("a negative max_speed is rejected", "max_speed=100", "max_speed=-1",
+                        "max_speed_negative");
     rejects_replacement("a huge gpu_sleep_delay is rejected before millisecond multiplication",
                         "gpu_sleep_delay=30", "gpu_sleep_delay=9223372036854775807",
                         "gpu_delay_huge");
@@ -248,7 +219,6 @@ void test_config(const std::filesystem::path& dir) {
 
 void test_curves(const std::filesystem::path& dir) {
     const cfc::Curves defaults = cfc::default_curves();
-    check(defaults.enabled, "default curve is enabled");
     check(defaults.up_rate == 10 && defaults.down_rate == 10, "default slew rates");
     check(defaults.rate_limit, "rate limiting is on by default");
     check(defaults.tick_ms == 200, "default curve tick");
@@ -293,7 +263,6 @@ void test_curves(const std::filesystem::path& dir) {
 
     const auto path = dir / L"curve.toml";
     cfc::Curves custom = defaults;
-    custom.enabled = false;
     custom.interval_sec = 3;
     custom.transition_c = 4;
     custom.up_rate = 80;
@@ -318,7 +287,6 @@ void test_curves(const std::filesystem::path& dir) {
     auto loaded = cfc::load_curves(path.string());
     check(loaded.has_value(), "curve file round-trips");
     if (loaded) {
-        check(!loaded->enabled, "enabled flag round-trips");
         check(loaded->interval_sec == 3, "interval round-trips");
         check(loaded->transition_c == 4, "transition round-trips");
         check(loaded->up_rate == 80 && loaded->down_rate == 30, "slew rates round-trip");
@@ -365,6 +333,24 @@ void test_curves(const std::filesystem::path& dir) {
         std::ifstream in(path, std::ios::binary);
         raw_curve.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
     }
+    const auto disabled_legacy = dir / L"curve_disabled_legacy.toml";
+    const std::string original_legacy = "enabled = false\n" + raw_curve;
+    write_file(disabled_legacy, original_legacy);
+    auto migrated = cfc::load_curves(disabled_legacy.string());
+    std::string migrated_text;
+    std::string backup_text;
+    {
+        std::ifstream in(disabled_legacy, std::ios::binary);
+        migrated_text.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        std::ifstream bak(disabled_legacy.string() + ".pre-v2.17.bak", std::ios::binary);
+        backup_text.assign(std::istreambuf_iterator<char>(bak), std::istreambuf_iterator<char>());
+    }
+    check(migrated && migrated->cpu.points.size() == 3 &&
+              migrated->fan_assist.enabled && migrated->force_cooling.target_temp == 92,
+          "legacy enabled=false curve migrates to curve-only control with settings intact");
+    check(backup_text == original_legacy &&
+              migrated_text.find("enabled = false") == std::string::npos,
+          "legacy disabled curve keeps an exact backup and is rewritten without the mode flag");
     const auto rejects_curve_replacement = [&](const char* what, const std::string& from,
                                                const std::string& to, const char* label) {
         const auto at = raw_curve.find(from);
@@ -445,7 +431,6 @@ void test_curves(const std::filesystem::path& dir) {
 
 cfc::FanPolicyInput healthy_policy_input() {
     cfc::FanPolicyInput in;
-    in.curve_mode = true;
     in.cpu_state = cfc::TempReadState::Fresh;
     in.gpu_state = cfc::TempReadState::Fresh;
     in.cpu_temp = 90;
@@ -495,11 +480,6 @@ void test_fan_policy() {
     out = fresh_policy.evaluate(assist, force, in, 0);
     out = fresh_policy.evaluate(assist, force, in, 50000 * ms);
     check(!out.assist_active[1], "stale auxiliary temperature cannot trigger Fan Assist");
-    in.curve_mode = false;
-    in.gpu_state = cfc::TempReadState::Fresh;
-    out = fresh_policy.evaluate(assist, force, in, 60000 * ms);
-    check(!out.assist_active[1], "Fan Assist is inert when curve mode is disabled");
-
     // The opposite direction uses its own independent level settings.
     cfc::FanPolicy reverse_policy;
     cfc::FanAssistConfig reverse;

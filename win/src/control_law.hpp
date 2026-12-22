@@ -1,12 +1,10 @@
-// Pure pieces of the speed law, split out so they can be unit tested without
+// Pure control-math helpers, split out so they can be unit tested without
 // threads, an EC or a driver.
 #pragma once
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
-#include <utility>
-#include <vector>
 
 namespace cfc {
 
@@ -35,8 +33,7 @@ public:
 
     std::size_t size() const { return size_; }
 
-    // Average of the newest n samples. n can be smaller than the stored history
-    // because CPU power feeds both the CPU fan and the CPU-only GPU fan law.
+    // Average of the newest n samples (used by the optional power readout).
     double average_tail(std::size_t n) const {
         if (size_ == 0 || n == 0)
             return 0.0;
@@ -55,24 +52,8 @@ private:
     std::size_t size_ = 0;
 };
 
-// Step lookup from min_speed_list: the average power selects a row, whose speed
-// becomes the floor. Below the first row the first speed applies, above the last
-// row the last speed applies.
-inline int lookup_min_speed(const std::vector<std::pair<int, int>>& list, double avg_power) {
-    int speed = list.front().second;
-    for (const auto& [power, s] : list) {
-        if (avg_power >= power)
-            speed = s;
-        else
-            break;
-    }
-    return speed;
-}
-
 // Moves current toward target by at most the configured rate over dt seconds.
-// Used by curve mode instead of config.toml ctrl_step, whose 2-5 %/s is tuned for
-// the original temperature-band law and made a large curve jump take half a
-// minute. At least 1 % per call so a very short dt cannot stall the fan.
+// At least 1 % per call so a very short dt cannot stall the fan.
 inline int slew_step(int current, int target, int up_rate, int down_rate, double dt_s) {
     const double dt = std::clamp(dt_s, 0.0, 10.0);
     if (target > current) {

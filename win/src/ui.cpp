@@ -46,7 +46,7 @@ namespace {
 constexpr wchar_t kClassName[] = L"CfcMainWnd";
 constexpr wchar_t kSimClassName[] = L"CfcMainWndSim";
 constexpr wchar_t kAppName[] = L"Clevo 风扇控制";
-constexpr wchar_t kAppVersion[] = L"2.16.0";
+constexpr wchar_t kAppVersion[] = L"2.17.0";
 constexpr wchar_t kTaskName[] = L"ClevoFanControl";
 constexpr wchar_t kMutexName[] = L"ClevoFanControl.Win.3";
 constexpr wchar_t kSimMutexName[] = L"ClevoFanControl.Win.3.Sim";
@@ -440,28 +440,16 @@ void paint_card(HDC dc, RECT r, const wchar_t* title, const cfc::FanInput& f, bo
     draw_text(dc, temp, big, g_font_temp, running ? temp_color(f.temp) : kMuted);
 
     if (f.curve) {
-        // Curve mode: the curve's target duty is what the fan is moving toward.
+        // The curve's target duty is what the fan is moving toward.
         RECT tgt{r.left + pad, r.top + s(56), r.right - pad, r.top + s(78)};
         draw_text(dc, wfmt(L"曲线 %d%%", f.curve_target), tgt, g_font_small, kAccent,
-                  DT_RIGHT | DT_SINGLELINE | DT_BOTTOM | DT_NOPREFIX);
-    } else if (f.params) {
-        RECT tgt{r.left + pad, r.top + s(56), r.right - pad, r.top + s(78)};
-        draw_text(dc, wfmt(L"目标 %d°C", f.params->target_temp), tgt, g_font_small, kMuted,
                   DT_RIGHT | DT_SINGLELINE | DT_BOTTOM | DT_NOPREFIX);
     }
 
     RECT bar{r.left + pad, r.top + s(92), r.right - pad, r.top + s(100)};
     draw_bar(dc, bar, running ? f.speed : 0);
 
-    const int min_floor =
-        f.params ? cfc::lookup_min_speed(f.params->min_speed_list, f.avg_power) : 0;
-    // In curve mode min_speed_list is not consulted at all, so showing it here
-    // would claim a floor the control loop is not using.
-    const std::wstring duty = !running ? L"--"
-                              : f.curve ? wfmt(L"%d%%", f.speed)
-                              : min_floor == f.speed
-                                  ? wfmt(L"%d%%", f.speed)
-                                  : wfmt(L"%d%%  (最低 %d%%)", f.speed, min_floor);
+    const std::wstring duty = !running ? L"--" : wfmt(L"%d%%", f.speed);
 
     struct Row {
         const wchar_t* label;
@@ -606,8 +594,7 @@ void paint(HDC dc, const RECT& rc) {
         footer = backend.empty() ? L"配置 config.toml" : L"EC 驱动: " + backend;
         if (!backend.empty() && !temp.empty())
             footer += L" / " + temp;
-        footer += g_engine.curve_mode() ? L" · 曲线调速"
-                                        : L" · 原始算法";
+        footer += L" · 曲线调速";
         if (write_error)
             footer += L" · 风扇写入失败，重试中";
         if (forced)
@@ -871,7 +858,7 @@ void poll_curve_update_result(HWND hwnd) {
     if (!cfc::save_curves(cfc::to_utf8(g_curve_path), current))
         cfc::errorf("could not restore curve.toml after rejected update");
     sync_curve_ui_settings(hwnd, current);
-    const std::wstring message = L"设置未应用，已保留原来的控制模式。\n\n" + cfc::to_utf16(why);
+    const std::wstring message = L"设置未应用，已恢复原来的曲线设置。\n\n" + cfc::to_utf16(why);
     ::MessageBoxW(hwnd, message.c_str(), kAppName, MB_ICONWARNING | MB_OK);
 }
 

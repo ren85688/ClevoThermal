@@ -20,8 +20,8 @@ namespace cfc {
 // What one fan thread needs for one control step, plus what the UI displays.
 struct FanInput {
     int temp = 0;           // C
-    double avg_power = 0.0; // W, averaged over power_sample_count samples
-    const FanParams* params = nullptr;
+    double avg_power = 0.0; // W, optional display-only average of the newest 5 samples
+    const FanLimits* params = nullptr;
     int speed = 0; // percent, last duty written
     int rpm = 0;   // measured
     int base_target = 0; // unassisted/unforced target; feeds Fan Assist, not its output
@@ -47,9 +47,6 @@ public:
 
     // Opens the CPU sensors. Called before any worker starts; false is fatal.
     bool probe(std::string* err);
-    // Checks whether a proposed mode can be controlled safely with the already
-    // opened sensors. Config-law mode needs the CPU package energy counter.
-    bool validate_mode(bool curve_enabled, std::string* err);
 
     // Carry cached display values and last applied duties across a hot config
     // update. Call only while stopped and before start().
@@ -64,7 +61,6 @@ public:
     void stop();
 
     Snapshot snapshot() const;
-    bool gpu_present() const;
 
 private:
     void sampler_loop(std::stop_token stop, bool sample_now);
@@ -95,7 +91,6 @@ private:
     double last_gpu_power_ = 0.0;
     bool have_gpu_ = false;
     int last_cpu_temp_ = 0;
-    bool energy_counter_available_ = false;
 
     bool logged_gpu_mode_ = false;
     bool prev_gpu_active_ = false;

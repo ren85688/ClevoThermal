@@ -107,7 +107,7 @@ PolicyOutput FanPolicy::evaluate(const FanAssistConfig& assist, const ForceCooli
     // ---- Fan Assist --------------------------------------------------------
     // Fan Assist is applied after curve targets. It never uses its own output as
     // feedback: inputs are the unassisted base targets reported by fan threads.
-    if (!assist.enabled || !in.curve_mode) {
+    if (!assist.enabled) {
         cpu_to_gpu_ = {};
         gpu_to_cpu_ = {};
         return out;

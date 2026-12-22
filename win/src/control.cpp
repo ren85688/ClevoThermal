@@ -16,6 +16,8 @@ using namespace std::chrono_literals;
 // Startup speed: the EC cannot be asked for its current duty, so the software
 // picks one. 20% matches the Linux build and the old v2 default.
 constexpr int kInitialSpeed = 20;
+// Power is display-only now; average the newest five optional readings.
+constexpr std::size_t kPowerDisplaySamples = 5;
 
 // Process-list queries spawn nvidia-smi even when NVML supplies the GPU meter.
 // While the GPU remains cool and idle, checking every 5 s is frequent enough to
@@ -46,20 +48,6 @@ bool Control::probe(std::string* err) {
     if (!sensors_.cpu_temp_c()) {
         if (err)
             *err = "CPU temperature is unavailable; refusing to control the fans";
-        return false;
-    }
-    energy_counter_available_ = sensors_.cpu_energy_uj().has_value();
-    return validate_mode(curves_ != nullptr && curves_->enabled, err);
-}
-
-bool Control::validate_mode(bool curve_enabled, std::string* err) {
-    // The curve mode only needs temperatures; the package energy counter is
-    // used by the power-based law and by the power display. A driverless
-    // temperature source (EC via WMI) has no MSR, so the counter is optional
-    // when the curve is in charge.
-    if (!curve_enabled && !energy_counter_available_) {
-        if (err)
-            *err = "CPU package energy counter is unavailable; refusing to control the fans";
         return false;
     }
     return true;
@@ -146,29 +134,15 @@ Snapshot Control::snapshot() const {
     return snap_;
 }
 
-bool Control::gpu_present() const { return sensors_.gpu_present(); }
-
 void Control::sampler_loop(std::stop_token stop, bool sample_now) {
-    const auto cpu_window = static_cast<std::size_t>(cfg_.cpu.power_sample_count);
-    const auto cpu_only_window = static_cast<std::size_t>(cfg_.gpu_cpu_only.power_sample_count);
-    const auto gpu_window = static_cast<std::size_t>(cfg_.gpu.power_sample_count);
-
-    const bool curve_mode = curves_ != nullptr && curves_->enabled;
-
-    // Curve mode has its own sampling period (curve.toml "interval", default
-    // 2 s) and can skip the expensive detail reads entirely: without RPM and
-    // package energy there is no EC traffic and no MSR read beyond temperature.
-    const int sample_ms =
-        (curve_mode && curves_->interval_sec > 0) ? curves_->interval_sec * 1000
-                                                  : cfg_.hw_detect_interval_ms;
+    // There is one control law now: curve.toml supplies both the period and the
+    // targets. RPM and package power are optional display readouts with
+    // independent costs; hiding either stops just that read.
+    const int sample_ms = curves_->interval_sec * 1000;
     // RPM and package power are independent readouts with independent costs:
     // RPM is four EC port transactions, power is one MSR. Hiding either stops
-    // just that read. Outside curve mode the original law needs the power value.
-    // RPM is display-only in both control modes. Respect the display switch even
-    // when curve mode is disabled, as the original config-law path kept reading
-    // both tachometers unconditionally.
-    const bool want_rpm = curves_ != nullptr && curves_->show_rpm;
-    const bool want_power = !curve_mode || curves_->show_power;
+    const bool want_rpm = curves_->show_rpm;
+    const bool want_power = curves_->show_power;
 
     // First read establishes the baseline; the first sample inside the loop only
     // refreshes it and must not enter the averaging window.
@@ -202,6 +176,7 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
             continue;
         }
 
+        bool have_cpu_power = false;
         double cpu_power = 0.0;
         if (want_power) {
             if (auto energy = sensors_.cpu_energy_uj()) {
@@ -213,6 +188,7 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
                         cpu_power = delta_uj / delta_ms / 1000.0; // uJ/ms = mW, then W
                 }
                 last_energy = energy;
+                have_cpu_power = true;
             }
         }
         last_tp = now_tp;
@@ -224,7 +200,10 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
             cpu_temp_now = *t;
             cpu_temp_fresh = true;
         }
-        cpu_hist_.push(cpu_power);
+        if (!want_power)
+            cpu_hist_.clear();
+        else if (have_cpu_power)
+            cpu_hist_.push(cpu_power);
 
         int rpm1 = -1;
         int rpm2 = -1;
@@ -340,21 +319,15 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
             cpu_base_target = snap_.fans[0].base_target;
             gpu_base_target = snap_.fans[1].base_target;
         }
-        PolicyOutput policy_out;
-        if (curves_) {
-            FanPolicyInput policy_in;
-            policy_in.curve_mode = curve_mode;
-            policy_in.cpu_state = cpu_temp_fresh ? TempReadState::Fresh : TempReadState::Stale;
-            policy_in.gpu_state = gpu_read_state;
-            policy_in.cpu_temp = cpu_temp_now;
-            policy_in.gpu_temp = last_gpu_temp_;
-            policy_in.cpu_base_target = cpu_base_target;
-            policy_in.gpu_base_target = gpu_base_target;
-            policy_out = fan_policy_.evaluate(curves_->fan_assist, curves_->force_cooling, policy_in,
-                                               now_ns);
-        } else {
-            fan_policy_.reset();
-        }
+        FanPolicyInput policy_in;
+        policy_in.cpu_state = cpu_temp_fresh ? TempReadState::Fresh : TempReadState::Stale;
+        policy_in.gpu_state = gpu_read_state;
+        policy_in.cpu_temp = cpu_temp_now;
+        policy_in.gpu_temp = last_gpu_temp_;
+        policy_in.cpu_base_target = cpu_base_target;
+        policy_in.gpu_base_target = gpu_base_target;
+        const PolicyOutput policy_out =
+            fan_policy_.evaluate(curves_->fan_assist, curves_->force_cooling, policy_in, now_ns);
 
         Snapshot next;
         next.gpu_mode = used_real_gpu;
@@ -362,32 +335,30 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
         next.policy = policy_out;
 
         next.fans[0].temp = cpu_temp_now;
-        next.fans[0].avg_power = cpu_hist_.average_tail(cpu_window);
+        next.fans[0].avg_power = cpu_hist_.average_tail(kPowerDisplaySamples);
         next.fans[0].params = &cfg_.cpu;
         next.fans[0].rpm = rpm1;
 
         if (used_real_gpu) {
             next.fans[1].temp = last_gpu_temp_;
-            next.fans[1].avg_power = gpu_hist_.average_tail(gpu_window);
+            next.fans[1].avg_power = gpu_hist_.average_tail(kPowerDisplaySamples);
             next.fans[1].params = &cfg_.gpu;
         } else {
-            // CPU-only mode: fan 2 borrows the CPU values but is tuned by
-            // [gpu_cpu_only], including that table's sample count.
+            // CPU-only mode: fan 2 borrows CPU temperature/power and the CPU
+            // curve, with [gpu_cpu_only] supplying only its speed ceiling.
             next.fans[1].temp = cpu_temp_now;
-            next.fans[1].avg_power = cpu_hist_.average_tail(cpu_only_window);
+            next.fans[1].avg_power = cpu_hist_.average_tail(kPowerDisplaySamples);
             next.fans[1].params = &cfg_.gpu_cpu_only;
         }
         next.fans[1].rpm = rpm2;
 
-        // Curve mode: hand each fan the table that applies to it. Fan 2 follows
+        // Hand each fan the table that applies to it. Fan 2 follows
         // the GPU curve while the dGPU drives it and the CPU curve when it is in
         // CPU-only mode, so a machine without a dGPU still has a sensible curve.
-        if (curve_mode) {
-            next.fans[0].curve = &curves_->cpu;
-            next.fans[0].curve_target = curves_->cpu.speed_at(cpu_temp_now);
-            next.fans[1].curve = used_real_gpu ? &curves_->gpu : &curves_->cpu;
-            next.fans[1].curve_target = next.fans[1].curve->speed_at(next.fans[1].temp);
-        }
+        next.fans[0].curve = &curves_->cpu;
+        next.fans[0].curve_target = curves_->cpu.speed_at(cpu_temp_now);
+        next.fans[1].curve = used_real_gpu ? &curves_->gpu : &curves_->cpu;
+        next.fans[1].curve_target = next.fans[1].curve->speed_at(next.fans[1].temp);
 
         {
             std::lock_guard lock(mu_);
@@ -447,8 +418,8 @@ void Control::fan_loop(std::stop_token stop, int fan) {
     // Set after a failed EC write: retrying immediately would collide with the
     // ACPI EC driver while it is resetting the controller.
     auto write_pause_until = std::chrono::steady_clock::time_point{};
-    // Set only when the next control step needs a timer (a curve ramp, a pending
-    // retry, or the original config law). A curve fan that has reached its target
+    // Set only when the next control step needs a timer (a curve ramp or a
+    // pending retry). A fan that has reached its target
     // is idle here and waits exclusively for the next temperature snapshot.
     std::optional<std::chrono::milliseconds> periodic_wait;
 
@@ -482,19 +453,16 @@ void Control::fan_loop(std::stop_token stop, int fan) {
             std::clamp(std::chrono::duration<double>(now - last_tick).count(), 0.05, 5.0);
         last_tick = now;
 
-        const FanParams& p = *in.params;
-        // max_speed is a hard ceiling. A floor above it is possible in a
-        // hand-written config; the ceiling wins so clamp() never gets low > high.
-        const int max_speed = p.max_speed;
+        const int max_speed = in.params->max_speed;
         int base_target = cur_speed;
         bool curve_safety = false;
-
-        if (in.curve != nullptr) {
-            // Curve mode: the temperature selects the duty directly. The slew
-            // rate is time-based (%/s) and comes from curve.toml rather than
-            // config.toml ctrl_step: ctrl_step is tuned for the original law and
-            // made a 60% jump take half a minute. safety_temp jumps to 100%
-            // without any limiting.
+        if (in.curve == nullptr) {
+            // The sampler always publishes a curve. Keep the last duty if an
+            // incomplete snapshot ever arrives during shutdown.
+            base_target = cur_speed;
+        } else {
+            // The temperature selects the duty directly. The slew rate is
+            // time-based (%/s); safety_temp jumps to 100% without any limiting.
             const int hysteresis = curves_->transition_c;
             curve_safety = in.temp >= in.curve->safety_temp;
             const bool big_enough = !have_curve_temp_[index] || hysteresis == 0 ||
@@ -507,38 +475,11 @@ void Control::fan_loop(std::stop_token stop, int fan) {
                 curve_target_[index] = base_target;
                 have_curve_target_[index] = true;
             } else if (have_curve_target_[index]) {
-                // Inside the hysteresis band: keep moving toward the target the
-                // curve produced last time. Freezing at the current duty here was
-                // a bug: the fan stopped after one step until the temperature
-                // moved by another whole transition band.
+                // Inside the hysteresis band keep moving toward the last target
+                // instead of freezing for a whole transition band.
                 base_target = curve_target_[index];
             }
-
             base_target = std::clamp(base_target, 0, max_speed);
-        } else {
-            const int min_speed =
-                std::min(lookup_min_speed(p.min_speed_list, in.avg_power), max_speed);
-
-            if (cur_speed < min_speed) {
-                // Rule 1: never sit below the current allowed floor.
-                base_target = std::min(cur_speed + p.step, min_speed);
-                debugf("fan {}: {} -> {} min-driven (temp {}, pwr {:.1f}, min {}, max {})", fan,
-                       cur_speed, base_target, in.temp, in.avg_power, min_speed, max_speed);
-            } else {
-                // Rule 2: move toward the target temperature band.
-                if (in.temp > p.target_temp + p.temp_offset)
-                    base_target = cur_speed + p.step;
-                else if (in.temp < p.target_temp - p.temp_offset)
-                    base_target = cur_speed - p.step;
-                base_target = std::clamp(base_target, min_speed, max_speed);
-
-                if (base_target != cur_speed) {
-                    const int delta = base_target - cur_speed;
-                    debugf("fan {}: {} -> {} {}{} temp-driven (temp {}, pwr {:.1f}, min {}, max {})",
-                           fan, cur_speed, base_target, delta > 0 ? "+" : "-", std::abs(delta),
-                           in.temp, in.avg_power, min_speed, max_speed);
-                }
-            }
         }
 
         // Unified policy layer: Fan Assist can only raise the curve target;
@@ -552,7 +493,7 @@ void Control::fan_loop(std::stop_token stop, int fan) {
             final_desired =
                 std::clamp(base_target + policy.assist_add[index], 0, max_speed);
             target = final_desired;
-            if (in.curve != nullptr && !curve_safety && curves_->rate_limit)
+            if (!curve_safety && curves_->rate_limit)
                 target = slew_step(cur_speed, target, curves_->up_rate, curves_->down_rate, dt);
         }
 
@@ -561,9 +502,6 @@ void Control::fan_loop(std::stop_token stop, int fan) {
                    "force {})",
                    fan, cur_speed, target, in.temp, in.curve->safety_temp, dt,
                    policy.assist_add[index], policy.force_cooling);
-        else if (!in.curve && target != cur_speed && target != base_target)
-            debugf("fan {}: base {} + assist {} -> {}", fan, base_target, policy.assist_add[index],
-                   target);
 
         if (target != cur_speed && now >= write_pause_until) {
             // Only advance the applied speed after the EC accepted the write.
@@ -595,22 +533,16 @@ void Control::fan_loop(std::stop_token stop, int fan) {
             snap_.fans[index].base_target = base_target;
         }
 
-        if (in.curve != nullptr) {
-            if (final_desired == cur_speed) {
-                periodic_wait.reset();
-            } else if (now < write_pause_until) {
-                periodic_wait = std::max(
-                    std::chrono::ceil<std::chrono::milliseconds>(write_pause_until - now),
-                    std::chrono::milliseconds(1));
-            } else {
-                // Continue a slew-limited ramp at tick_ms without needing a new
-                // temperature sample; a new sample still wakes the wait early.
-                periodic_wait = std::chrono::milliseconds(curves_->tick_ms);
-            }
+        if (final_desired == cur_speed) {
+            periodic_wait.reset();
+        } else if (now < write_pause_until) {
+            periodic_wait = std::max(
+                std::chrono::ceil<std::chrono::milliseconds>(write_pause_until - now),
+                std::chrono::milliseconds(1));
         } else {
-            // The original law is incremental and is not time-based like curve
-            // slew; keep its configured cadence even when the snapshot is old.
-            periodic_wait = std::chrono::milliseconds(std::max(p.interval_ms, 1));
+            // Continue a slew-limited ramp at tick_ms without needing a new
+            // temperature sample; a new sample still wakes the wait early.
+            periodic_wait = std::chrono::milliseconds(curves_->tick_ms);
         }
     }
 }

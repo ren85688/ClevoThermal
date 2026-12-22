@@ -1,6 +1,40 @@
-# Windows 移植版 v2.11 更新记录
+# ClevoFanControl Windows 更新记录
 
-当前版本：**v2.16.0**。
+当前版本：**v2.17.0**。
+
+## v2.17.0（2026-12-22）
+
+只保留曲线控制：删除原始温度步进/功耗最低转速控制律，以及相关配置、界面开关和测试。
+强制冷却、风扇联动辅助、安全温度、升降速限制和 EC auto 安全退出都保留。
+
+### 删除的内容
+
+- 删除 `Control::fan_loop` 的原始温度区间步进、`min_speed_list` 功耗最低转速和
+  `ctrl_step` 周期分支；控制目标始终来自 `curve.toml` 的 CPU/GPU 曲线。
+- 删除 `Curves::enabled` 和曲线编辑器的「启用曲线调速」开关；显示转速/功耗选项左移填补空位。
+- 删除 `FanPolicyInput::curve_mode` 及联动辅助的模式判断；软件接管时联动辅助始终可用。
+- 删除 `Control::validate_mode`、能量计数器启动校验及相关热更新验证/回滚分支；
+  没有 CPU 功耗计数器时曲线控制照常工作（只是功耗显示不可用）。
+- 删除 `FanParams` 旧温控字段和 `lookup_min_speed`；仅保留每个风扇的 `max_speed` 硬上限。
+- `config.toml` 不再读取 `hw_detect_interval`、`target_temp`、`target_temp_offset`、`ctrl_step`、
+  `ctrl_interval`、`min_speed_list`、`power_sample_count`。含这些旧键的文件仍可加载，键会被忽略；
+  随包默认配置只保留 `[general]`、`[gpu_detect]` 和 `[cpu]/[gpu]/[gpu_cpu_only]` 的 `max_speed`。
+- 删除 `Control::gpu_present()` 这个无调用者的接口。
+- 功耗读数保留为可选显示项：`show_power=true` 时才读 CPU 能耗/GPU 功耗，平均窗口固定为最近 5 个有效
+  采样；`show_power=false` 时清空并停止读取 CPU 能量计数器。功耗不再参与调速。
+
+### 迁移与安全行为
+
+- 加载到含 `enabled = false` 的旧 `curve.toml` 时，先把原文件逐字节复制为
+  `curve.toml.pre-v2.17.bak`（重名则加 `.1`、`.2`…），保留所有曲线、联动和强制冷却参数，
+  然后把文件改写为不含 `enabled` 的新格式并启用纯曲线控制。`curve.toml` 版本升到 `settings_version=4`。
+- 已有 `curve.toml` 损坏或无效时不再退回原始算法：`Engine::start` 直接失败，风扇保持/交还 EC auto，
+  界面显示错误，日志记录原因。缺失文件仍由 `load_curves` 生成默认曲线。
+- 旧版 `settings_version < 3` 的强制冷却目标迁移到 60°C 仍保留；自定义强制冷却逻辑不变。
+- 测试配置也停止设置旧字段；新增测试验证旧 `enabled=false` 曲线备份与迁移、设置完整保留、
+  旧 `config.toml` 温控/功耗键被忽略、缺少 CPU 能量计数器时曲线控制仍能启动和采样。
+
+验证：MinGW-w64 GCC 16.2 `-O2 -DNDEBUG` 编译通过；更新后的单元与控制/后台线程合计 133 + 59 项断言全部通过。
 
 ## v2.16.0（2026-12-22）
 

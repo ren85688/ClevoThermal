@@ -247,7 +247,6 @@ int FanCurve::speed_at(int temp_c) const {
 
 Curves default_curves() {
     Curves c;
-    c.enabled = true;
     c.interval_sec = 2;
     c.transition_c = 3;
     c.up_rate = 10;
@@ -288,8 +287,9 @@ std::optional<Curves> load_curves(const std::string& path) {
     }
 
     Curves c;
+    bool legacy_disabled = false;
     if (auto ev = root["enabled"].value<bool>(); ev && root["enabled"].is_boolean())
-        c.enabled = *ev;
+        legacy_disabled = !*ev;
 
     // Older files used one flag for both; apply it before the newer keys so
     // explicit show_rpm/show_power values win when both are present.
@@ -363,6 +363,29 @@ std::optional<Curves> load_curves(const std::string& path) {
         if (version < 3)
             c.force_cooling.target_temp = 60;
     }
+    if (legacy_disabled) {
+        // v2.17 removes the original control law. Preserve a byte-for-byte copy
+        // before rewriting an explicitly disabled legacy curve to curve-only.
+        std::filesystem::path backup = path + ".pre-v2.17.bak";
+        std::error_code backup_ec;
+        for (int n = 1; std::filesystem::exists(backup, backup_ec) && n < 100; ++n)
+            backup = path + ".pre-v2.17.bak." + std::to_string(n);
+        bool backed_up = false;
+        std::filesystem::copy_file(path, backup, std::filesystem::copy_options::none, backup_ec);
+        if (!backup_ec)
+            backed_up = true;
+        if (backed_up)
+            logf("curve.toml used removed enabled=false mode; backup saved to {} and curve-only control enabled",
+                 backup.string());
+        else
+            errorf("curve.toml used removed enabled=false mode; could not write backup {}: {}",
+                   backup.string(), backup_ec.message());
+        if (save_curves(path, c))
+            logf("{} migrated to curve-only control", path);
+        else
+            errorf("{} could not be rewritten after curve-only migration; using migrated settings in memory",
+                   path);
+    }
     return c;
 }
 
@@ -390,9 +413,8 @@ bool save_curves(const std::string& path, const Curves& curves) {
 
     out << "# ClevoFanControl 风扇曲线（由界面保存，也可手动编辑）\n"
            "# points = [[温度 °C, 转速 %], ...]，温度必须严格升序；\n"
-           "# 温度达到 safety_temp 时强制 100%。enabled=false 则使用 config.toml 的原始算法。\n";
-    out << "enabled = " << (curves.enabled ? "true" : "false") << "\n";
-    out << "settings_version = 3\n";
+           "# 温度达到 safety_temp 时强制 100%。\n";
+    out << "settings_version = 4\n";
     out << "interval = " << curves.interval_sec << "\n";
     out << "transition = " << curves.transition_c << "\n";
     out << "up_rate = " << curves.up_rate << "\n";

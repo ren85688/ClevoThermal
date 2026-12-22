@@ -8,15 +8,10 @@
 
 namespace cfc {
 
-// One fan's tuning table. Immutable once loaded, so threads may share a pointer.
-struct FanParams {
-    int target_temp = 0;      // C
-    int temp_offset = 0;      // C, half-width of the dead band
-    int step = 0;             // percent per adjustment
-    int max_speed = 100;      // percent, hard ceiling
-    int interval_ms = 0;      // control period, converted from seconds
-    int power_sample_count = 0;
-    std::vector<std::pair<int, int>> min_speed_list; // (power W, speed %), ascending
+// Per-fan hardware ceiling. The fan target itself comes exclusively from
+// curve.toml; the legacy temperature/power tuning keys are ignored on load.
+struct FanLimits {
+    int max_speed = 100; // percent, hard ceiling for curve and Fan Assist targets
 };
 
 // dGPU idle detection, from the [gpu_detect] table.
@@ -28,12 +23,11 @@ struct GpuDetect {
 };
 
 struct Config {
-    FanParams cpu;
-    FanParams gpu;
-    FanParams gpu_cpu_only;
+    FanLimits cpu;
+    FanLimits gpu;
+    FanLimits gpu_cpu_only;
 
     bool debug_log = false;
-    int hw_detect_interval_ms = 1000;
 
     // "auto" (package DTS when the CPU reports it, otherwise the hottest core),
     // "package", or "core". See [general] cpu_temp_source.

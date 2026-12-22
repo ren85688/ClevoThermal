@@ -1,5 +1,5 @@
-// Fan curve: a temperature -> speed mapping edited by the GUI and used by the
-// control loop when enabled. Stored in curve.toml next to config.toml.
+// Fan curve: the temperature -> speed mapping edited by the GUI and used as
+// the only fan control law. Stored in curve.toml next to config.toml.
 #pragma once
 
 #include "fan_policy.hpp"
@@ -40,17 +40,14 @@ private:
 };
 
 struct Curves {
-    bool enabled = true;
     FanCurve cpu;
     FanCurve gpu;
 
-    // Curve-mode tuning, also stored in curve.toml.
+    // Curve tuning, also stored in curve.toml.
     int interval_sec = 2;  // temperature sampling / control period, seconds
     int transition_c = 3;  // hysteresis: keep the current duty until the
                            // temperature moves by at least this many degrees
-    // Fan slew rates in percent per second. Curve mode does not use the
-    // config.toml ctrl_step, which is tuned for the original control law and is
-    // far too slow when the curve asks for a large jump.
+    // Fan slew rates in percent per second.
     int up_rate = 10;   // %/s while increasing
     int down_rate = 10; // %/s while decreasing
     // When false the curve target is applied on the next tick without any slew
@@ -85,8 +82,8 @@ struct Curves {
 Curves default_curves();
 
 // Creates curve.toml with the defaults when it is missing. Returns nullopt when
-// the file exists but is invalid, so the caller can fall back to the built-in
-// control law instead of silently running a half-parsed curve.
+// the file exists but is invalid; the engine then refuses software fan control
+// and hands the fans back to EC auto rather than running a partial curve.
 std::optional<Curves> load_curves(const std::string& path);
 
 bool save_curves(const std::string& path, const Curves& curves);

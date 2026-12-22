@@ -1,6 +1,6 @@
-# ClevoFanControl Windows 版 v2.16
+# ClevoFanControl Windows 版 v2.17
 
-> 当前发布版本为 **v2.16.0**。最新功能、安装和配置以
+> 当前发布版本为 **v2.17.0**。最新功能、安装和配置以
 > [项目 README](https://github.com/ren85688/ClevoThermal/blob/main/README.md)
 > 与 [CHANGELOG-Windows.md](./CHANGELOG-Windows.md) 为准；
 > 本文件保留早期 Windows 移植的架构与协议说明，其中“v1.9”等小标题是当时的历史记录。
@@ -13,9 +13,9 @@
 > **此软件会向 EC 芯片发送命令，有可能造成电脑损坏，上游作者与本移植版均不对后果负责。**
 > 只在你确认机型兼容、且能接受风险时使用。首次使用请先跑 `/probe` 自检。
 
-这是 ClevoFanControl 3.0.0（原版仅支持 Linux）的 Windows 移植版：保留原版的双风扇调速逻辑，
-把平台层换成 Windows 实现，并加了一个托盘界面与风扇曲线编辑器。EC 协议、控制参数的含义都与上游一致，
-Windows 侧新增的只是硬件访问、传感器、曲线 UI 和打包方式。
+这是 ClevoFanControl 3.0.0（原版仅支持 Linux）的 Windows 移植衍生版。沿用其 EC 协议与部分硬件访问
+思路，Windows 侧提供托盘界面、风扇曲线编辑器与后端/传感器实现。v2.17 起已删除上游原有的
+温度步进/功耗最低转速控制律，软件接管时只使用 `curve.toml` 的 CPU/GPU 曲线。
 
 v1.9 起默认使用 BIOS 的 ACPI WMI 方法控制风扇（不需要第三方驱动），PawnIO 退为可选后端；
 CPU 温度可以从 MSR（PawnIO）或 EC（WMI）读取，见下面的“EC 访问架构”。
@@ -40,7 +40,7 @@ EC 协议沿用原版在 Clevo n960kp 上验证的 IT5570 方案（端口 0x62/0
   `temp_source=auto` 且 MSR 可用、或 `ec_backend=pawnio` 时需要；`temp_source=wmi` + WMI 控制时完全不需要
 - Intel CPU（MSR 温度走 `IA32_PACKAGE_THERM_STATUS` / `IA32_THERM_STATUS`，功耗走 RAPL；
   只在这些 MSR 可用时才需要 PawnIO）
-- 可选：NVIDIA 显卡 + NVML（没有时风扇 2 自动使用 `[gpu_cpu_only]` 曲线）
+- 可选：NVIDIA 显卡 + NVML（没有时风扇 2 使用 CPU 曲线；`[gpu_cpu_only]` 只提供转速上限）
 
 ## EC 访问架构（v1.9）
 
@@ -122,16 +122,15 @@ IntelMSR.bin      PawnIO MSR 模块
 - 右侧 **自定义转速表**：90/85/…/45 °C 十行，可直接改 CPU、GPU 百分比，改完曲线同步更新；
 - **更新间隔**：曲线模式采样周期（1-10 秒，默认 2 秒）；
 - **过渡温度**：温度变化小于该值时保持当前转速，避免温度小幅抖动导致风扇反复加减速（0 = 关闭，默认 3 °C）；
-- **升速 / 降速**：占空比变化速度（%/秒，默认 10 和 10）。曲线模式**不再使用** `config.toml`
-  的 `ctrl_step`——那个值按原始算法调，只有 2-5 %/秒，从 20% 爬到 89% 要二十多秒；
+- **升速 / 降速**：占空比变化速度（%/秒，默认 10 和 10）；
 - **限制升降速**：取消勾选后不再限速，曲线算出的目标在下一个控制节拍直接生效
   （安全温度本来就不受限速影响）；
 - 占空比按 **200 ms 节拍**（`tick_ms`）小步调整，而不是每秒跳一次；EC 写入失败会退避 1 秒，
   避免在 ACPI 复位 EC 时反复重试；
 - **显示转速 (RPM)** / **显示功耗 (W)**：两个独立开关，**默认都关闭**。打开哪个，主界面就多一行，
   后台也不再读对应数据（转速是 EC 端口事务，功耗是 RAPL MSR），窗口高度会随行数自动缩小；
-- **保存并应用** 写入 `curve.toml` 并热重载，无需重启；
-- 取消“启用曲线调速”则回到 `config.toml` 的原始算法（功耗最低转速 + 目标温度）。
+- **保存并应用** 写入 `curve.toml` 并在后台原地热更新，无需重启、不重置风扇占空比；
+- v2.17 起只有曲线控制，原始算法和「启用曲线调速」开关已删除。
 
 默认曲线取自参考表（CPU：45 °C 15% → 50 20% → 55 26% → 60 35% → 65 45% → 70 58% →
 75 69% → 80 82% → 85 88% → 90 95%，100 °C 100%；GPU 在 50/55/60/75/85/90 °C 略高），
@@ -144,7 +143,6 @@ IntelMSR.bin      PawnIO MSR 模块
 `curve.toml` 与 `config.toml` 放在同一目录，也可用文本编辑器直接改：
 
 ```toml
-enabled = true
 interval = 2       # 曲线模式采样周期（秒）
 transition = 3     # 过渡温度（°C）
 up_rate = 10       # 升速 %/秒
@@ -179,23 +177,16 @@ points = [[30, 0], [45, 15], [50, 23], [55, 30], [60, 38], [65, 45],
 - 默认采样周期从 1 秒改为 **2 秒**；
 - 转速和功耗显示**默认关闭**，因此默认就不读 EC 转速和 RAPL 功耗；需要时在曲线编辑器里打开；
 - 窗口隐藏时不再重绘，托盘提示 5 秒更新一次；
-- 曲线模式下的转速变化按 `up_rate`/`down_rate`（%/秒）限速，不会因为温度抖动而频繁写 EC；
-- 只有曲线模式忽略 `ctrl_step`；原始算法仍按它调整。
+- 转速变化按 `up_rate`/`down_rate`（%/秒）限速，不会因为温度抖动而频繁写 EC。
 
 如果还嫌占用高：把“更新间隔”调到 3-5 秒、关掉转速和功耗显示，并把曲线点调平缓。
 
 ## 配置
 
-`config.toml` 与 Linux 版字段完全一致，文件内已有中文注释。**启用曲线时只用到
-`ctrl_interval`、`max_speed`**；`target_temp`、`min_speed_list`、`ctrl_step` 属于原始算法。
-
-原始算法（`curve.toml` 里 `enabled = false`）规则简述：
-
-1. 每 `ctrl_interval` 秒调整一次：低于当前最低允许转速就先补到最低，本次不再做温度调整；
-2. 温度高于 `target_temp + target_temp_offset` 升 `ctrl_step`，低于 `target_temp - target_temp_offset` 降 `ctrl_step`；
-3. 任何情况下不超过 `max_speed`。
-
-`min_speed_list` 是 `[平均功耗 W, 最低转速 %]` 对照表，必须按功耗严格升序。
+`config.toml` 只保留后端、温度来源、日志、GPU 空闲检测以及各风扇的 `max_speed` 上限，文件内已有中文注释。
+v2.17 已删除原始温度步进/功耗最低转速控制律：`target_temp`、`target_temp_offset`、`ctrl_step`、
+`ctrl_interval`、`min_speed_list`、`power_sample_count`、`hw_detect_interval` 均不再使用，旧文件中的
+这些键会被忽略。`curve.toml` 中的旧 `enabled=false` 会在备份原文件后自动迁移为纯曲线控制。
 
 ### 温度来源与风扇后端
 
@@ -240,7 +231,7 @@ cpu_temp_source="auto"     # auto = max(package, 全核最大)
 `cfc.exe /probe` 的弹窗里会多一行“温度诊断”，直接列出两个 MSR 的余量、换算后的温度、有效位、
 全核最大值和 TjMax，方便对照。
 
-> 默认值来自原作者的机器，**请按自己机器的散热情况调整**；曲线模式下重点调 `curve.toml`。
+> 默认曲线是参考值，**请按自己机器的散热情况调整** `curve.toml`。
 
 ## 与 Linux 版的差异
 
@@ -250,7 +241,7 @@ cpu_temp_source="auto"     # auto = max(package, 全核最大)
 | CPU 温度 | `/sys/class/hwmon` coretemp | `temp_source=pawnio/auto`：PawnIO + `IntelMSR.bin`（MSR `0x1B1` / `0x19C`）；`wmi`：EC `0x63`/`0x64` |
 | CPU 功耗 | powercap RAPL | MSR `0x606`/`0x611`（32 位计数器回绕已处理） |
 | GPU | sysfs + `nvidia-smi` | 优先 NVML（`nvml.dll`）直读，`nvidia-smi` 仅作回退与进程列表 |
-| 调速方式 | 目标温度 + 功耗最低转速 | 增加温度→转速曲线模式（`curve.toml`，可 GUI 拖拽/表格编辑），原算法保留 |
+| 调速方式 | 目标温度 + 功耗最低转速 | 仅温度→转速曲线（`curve.toml`，可 GUI 拖拽/表格编辑）；v2.17 已删除原算法 |
 | 独显休眠检测 | `power/runtime_status` + 暂停轮询 | 仅“无计算进程时暂停 nvidia-smi”，默认关闭：Windows 没有等价的免费状态读取，且语义不同 |
 | 运行方式 | systemd 服务 | 托盘程序 + 计划任务开机自启 |
 | 权限 | root | 管理员（启动时自动请求提升，无自定义弹窗） |

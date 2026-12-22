@@ -29,20 +29,19 @@ bool Engine::start(const std::string& config_path, std::string* err) {
     cfg_ = std::move(*loaded);
     cfg_loaded_ = true;
 
-    // The curve is optional and lives next to config.toml. A broken curve file
-    // disables curve mode instead of refusing to start: the original control law
-    // is still a safe fallback.
+    // curve.toml is the only control law. Missing files are created from the
+    // defaults by load_curves(); a broken existing file refuses software fan
+    // control so the EC remains in charge instead of running a partial curve.
     const auto curve_path =
         (std::filesystem::path(config_path).parent_path() / "curve.toml").string();
     if (auto c = load_curves(curve_path)) {
         curves_ = std::move(*c);
-        curve_mode_ = curves_.enabled;
-        logf("fan curve loaded ({} mode)", curve_mode_ ? "curve" : "config law");
+        log("fan curve loaded (curve-only control)");
     } else {
-        curves_ = default_curves();
-        curves_.enabled = false;
-        curve_mode_ = false;
-        log("fan curve unusable; falling back to the config.toml control law");
+        if (err)
+            *err = "curve.toml 曲线配置无效；未启动软件风扇控制，风扇由 EC 自动控制。详见 cfc.log";
+        log("fan curve unusable; refusing software control and leaving fans to EC auto");
+        return false;
     }
 
     set_level(cfg_.debug_log ? Level::Debug : Level::Norm);
@@ -94,22 +93,16 @@ bool Engine::update_curves(const Curves& curves, std::string* err, bool rearm_fo
             *err = "engine is not running";
         return false;
     }
-    // Switching from curve mode to the original power law needs a working CPU
-    // package-energy counter. Validate before stopping the old workers so a
-    // driverless temperature backend cannot accidentally enter config-law mode.
-    if (!control_->validate_mode(curves.enabled, err))
-        return false;
     const Curves previous = curves_;
-    // Curve-only settings do not require reopening sensors, releasing the EC
+    // Curve settings do not require reopening sensors, releasing the EC
     // to auto, or rebuilding Control's power histories. Stop the workers,
     // replace the shared Curves object, reset only transient rule latches, then
     // sample immediately. Snapshot temperatures and duties remain visible.
     control_->stop();
     curves_ = curves;
-    curve_mode_ = curves_.enabled;
     control_->prepare_for_curves_update(previous.fan_assist, rearm_force_cooling);
     control_->start(true);
-    logf("fan settings updated in place ({} mode)", curve_mode_ ? "curve" : "config law");
+    log("fan settings updated in place");
     return true;
 }
 

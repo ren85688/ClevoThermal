@@ -8,7 +8,6 @@
 #include "sensors.hpp"
 
 #include <memory>
-#include <atomic>
 #include <string>
 
 namespace cfc {
@@ -39,7 +38,6 @@ public:
     std::string backend() const { return backend_; }
     // "MSR" or "EC": which backend actually supplies the CPU temperature.
     std::string temp_source() const { return temp_source_; }
-    bool curve_mode() const { return curve_mode_.load(std::memory_order_relaxed); }
     // Current in-memory curves. Safe to read from the UI thread after the
     // asynchronous curves update has completed.
     const Curves& curves() const { return curves_; }
@@ -51,7 +49,6 @@ private:
     Config cfg_{};
     Curves curves_{};
     bool cfg_loaded_ = false;
-    std::atomic<bool> curve_mode_{false};
     bool running_ = false;
     // Kept after stop() so the window can still show what the fans were doing
     // and which backend was in use while it displays the paused state.

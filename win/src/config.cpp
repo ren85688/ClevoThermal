@@ -1,7 +1,6 @@
 #include "config.hpp"
 
 #include "config_util.hpp"
-#include "control_law.hpp"
 #include "log.hpp"
 
 #include <toml.hpp>
@@ -16,17 +15,6 @@
 namespace cfc {
 namespace {
 
-constexpr int kMinIntervalMs = 100; // below this the EC is driven too fast
-constexpr int kMaxIntervalMs = 3600 * 1000; // one hour is already a dead control loop
-constexpr double kMinIntervalSec = kMinIntervalMs / 1000.0;
-constexpr double kMaxIntervalSec = kMaxIntervalMs / 1000.0;
-
-// Upper bounds are deliberately generous but keep every later int operation out
-// of overflow range. Values are checked while still int64_t/double.
-constexpr int kMaxTargetTempOffset = 50;
-constexpr int kMaxCtrlStep = 100;
-constexpr int kMaxMinSpeedPowerW = 100000;
-constexpr std::size_t kMaxMinSpeedEntries = 256;
 constexpr int64_t kMaxGpuSleepDelaySec = 86400;
 
 // Default configuration, materialised at build time from win/config.toml by
@@ -46,96 +34,20 @@ bool write_default_config(const std::string& path) {
     return static_cast<bool>(out);
 }
 
-// The sampler runs nvidia-smi, so its period has a higher floor than the fan
-// control period.
-constexpr int kMinDetectIntervalMs = 500;
-constexpr double kMinDetectIntervalSec = kMinDetectIntervalMs / 1000.0;
-
-std::optional<FanParams> parse_fan(const toml::table& t, std::string_view name) {
-    FanParams p;
-
-    auto fail = [&](std::string_view why) {
-        logf("[{}] {}", name, why);
-        return std::optional<FanParams>{};
-    };
-
-    auto get_int = [&](std::string_view key) -> std::optional<int64_t> {
-        auto v = t[key].value<int64_t>();
-        if (!v)
-            logf("[{}] missing or non-integer key '{}'", name, key);
-        return v;
-    };
-
-    auto target = get_int("target_temp");
-    auto offset = get_int("target_temp_offset");
-    auto step = get_int("ctrl_step");
-    auto count = get_int("power_sample_count");
-    auto max_speed = get_int("max_speed");
-    if (!target || !offset || !step || !count || !max_speed)
-        return std::nullopt;
-
-    auto interval = t["ctrl_interval"].value<double>();
-    if (!interval) {
-        logf("[{}] missing or non-float key 'ctrl_interval'", name);
+std::optional<FanLimits> parse_limits(const toml::table& t, std::string_view name) {
+    auto max_speed = t["max_speed"].value<int64_t>();
+    if (!max_speed) {
+        logf("[{}] missing or non-integer key 'max_speed'", name);
         return std::nullopt;
     }
-
-    auto* list = t["min_speed_list"].as_array();
-    if (!list || list->empty())
-        return fail("'min_speed_list' must be a non-empty array");
-    if (list->size() > kMaxMinSpeedEntries)
-        return fail(std::format("'min_speed_list' can have at most {} entries",
-                                kMaxMinSpeedEntries));
-
-    p.min_speed_list.reserve(list->size());
-    for (const auto& node : *list) {
-        auto* pair = node.as_array();
-        if (!pair || pair->size() != 2)
-            return fail("each 'min_speed_list' entry must be a [power, speed] pair");
-        auto power = (*pair)[0].value<int64_t>();
-        auto speed = (*pair)[1].value<int64_t>();
-        if (!power || !speed)
-            return fail("'min_speed_list' entries must be integers");
-        const auto checked_power = checked_int(*power, 0, kMaxMinSpeedPowerW);
-        const auto checked_speed = checked_int(*speed, 0, 100);
-        if (!checked_power)
-            return fail(std::format("'min_speed_list' power must be within 0-{} W",
-                                    kMaxMinSpeedPowerW));
-        if (!checked_speed)
-            return fail("'min_speed_list' speed values must be within 0-100");
-        p.min_speed_list.emplace_back(*checked_power, *checked_speed);
+    const auto checked = checked_int(*max_speed, 0, 100);
+    if (!checked) {
+        logf("[{}] 'max_speed' must be within 0-100", name);
+        return std::nullopt;
     }
-
-    for (std::size_t i = 1; i < p.min_speed_list.size(); i++) {
-        if (p.min_speed_list[i].first <= p.min_speed_list[i - 1].first)
-            return fail("'min_speed_list' power values must be strictly ascending");
-    }
-    const auto target_value = checked_int(*target, 0, 150);
-    const auto offset_value = checked_int(*offset, 0, kMaxTargetTempOffset);
-    const auto step_value = checked_int(*step, 1, kMaxCtrlStep);
-    const auto count_value = checked_int(*count, 1, static_cast<int>(kMaxPowerSamples));
-    const auto max_speed_value = checked_int(*max_speed, 0, 100);
-    if (!target_value)
-        return fail("'target_temp' must be within 0-150 C");
-    if (!offset_value)
-        return fail(std::format("'target_temp_offset' must be within 0-{} C", kMaxTargetTempOffset));
-    if (!step_value)
-        return fail(std::format("'ctrl_step' must be within 1-{} percent", kMaxCtrlStep));
-    if (!count_value)
-        return fail(std::format("'power_sample_count' must be within 1-{}", kMaxPowerSamples));
-    if (!max_speed_value)
-        return fail("'max_speed' must be within 0-100");
-    if (!std::isfinite(*interval) || *interval < kMinIntervalSec || *interval > kMaxIntervalSec)
-        return fail(std::format("'ctrl_interval' must be within {}-{} s", kMinIntervalSec,
-                                kMaxIntervalSec));
-
-    p.target_temp = *target_value;
-    p.temp_offset = *offset_value;
-    p.step = *step_value;
-    p.max_speed = *max_speed_value;
-    p.power_sample_count = *count_value;
-    p.interval_ms = static_cast<int>(std::llround(*interval * 1000.0));
-    return p;
+    FanLimits limits;
+    limits.max_speed = *checked;
+    return limits;
 }
 
 } // namespace
@@ -284,14 +196,14 @@ std::optional<Config> load_config(const std::string& path) {
     Config cfg;
     bool ok = true;
 
-    auto load_table = [&](std::string_view key, FanParams& out) {
+    auto load_table = [&](std::string_view key, FanLimits& out) {
         auto* table = root[key].as_table();
         if (!table) {
             logf("missing table [{}]", key);
             ok = false;
             return;
         }
-        auto parsed = parse_fan(*table, key);
+        auto parsed = parse_limits(*table, key);
         if (parsed)
             out = std::move(*parsed);
         else
@@ -319,19 +231,6 @@ std::optional<Config> load_config(const std::string& path) {
         }
     } else {
         log("[general] missing or non-string key 'log_level'");
-        ok = false;
-    }
-
-    if (auto iv = (*general)["hw_detect_interval"].value<double>()) {
-        if (!std::isfinite(*iv) || *iv < kMinDetectIntervalSec || *iv > kMaxIntervalSec) {
-            logf("[general] 'hw_detect_interval' must be within {}-{} s", kMinDetectIntervalSec,
-                 kMaxIntervalSec);
-            ok = false;
-        } else {
-            cfg.hw_detect_interval_ms = static_cast<int>(std::llround(*iv * 1000.0));
-        }
-    } else {
-        log("[general] missing or non-float key 'hw_detect_interval'");
         ok = false;
     }
 

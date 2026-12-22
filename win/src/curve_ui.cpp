@@ -29,7 +29,6 @@ namespace {
 constexpr wchar_t kClass[] = L"CfcCurveWnd";
 constexpr wchar_t kTitle[] = L"风扇曲线";
 
-constexpr int ID_ENABLE = 4001;
 constexpr int ID_SAFETY = 4002;
 constexpr int ID_SAVE = 4003;
 constexpr int ID_DEFAULT = 4004;
@@ -121,7 +120,6 @@ struct Editor {
     HWND edit_transition = nullptr;
     HWND edit_up = nullptr;
     HWND edit_down = nullptr;
-    HWND chk_enable = nullptr;
     HWND chk_rpm = nullptr;
     HWND chk_power = nullptr;
     HWND chk_rate = nullptr;
@@ -763,7 +761,6 @@ bool save(Editor& ed) {
     ed.curves.up_rate = up;
     ed.curves.down_rate = down;
     ed.curves.rate_limit = ::SendMessageW(ed.chk_rate, BM_GETCHECK, 0, 0) == BST_CHECKED;
-    ed.curves.enabled = ::SendMessageW(ed.chk_enable, BM_GETCHECK, 0, 0) == BST_CHECKED;
     ed.curves.show_rpm = ::SendMessageW(ed.chk_rpm, BM_GETCHECK, 0, 0) == BST_CHECKED;
     ed.curves.show_power = ::SendMessageW(ed.chk_power, BM_GETCHECK, 0, 0) == BST_CHECKED;
     ed.curves.show_pch = ::SendMessageW(ed.chk_pch, BM_GETCHECK, 0, 0) == BST_CHECKED;
@@ -819,7 +816,6 @@ void sync_edits(Editor& ed) {
     set_edit_int(ed.edit_transition, ed.curves.transition_c);
     set_edit_int(ed.edit_up, ed.curves.up_rate);
     set_edit_int(ed.edit_down, ed.curves.down_rate);
-    ::SendMessageW(ed.chk_enable, BM_SETCHECK, ed.curves.enabled ? BST_CHECKED : BST_UNCHECKED, 0);
     ::SendMessageW(ed.chk_rpm, BM_SETCHECK, ed.curves.show_rpm ? BST_CHECKED : BST_UNCHECKED, 0);
     ::SendMessageW(ed.chk_power, BM_SETCHECK,
                    ed.curves.show_power ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -851,7 +847,7 @@ void apply_page(Editor& ed) {
             ::ShowWindow(hwnd, visible ? SW_SHOW : SW_HIDE);
     };
     for (HWND hwnd : {ed.edit_safety, ed.edit_interval, ed.edit_transition, ed.edit_up,
-                      ed.edit_down, ed.chk_enable, ed.chk_rpm, ed.chk_power, ed.chk_rate,
+                      ed.edit_down, ed.chk_rpm, ed.chk_power, ed.chk_rate,
                       ed.chk_pch, ed.chk_disk, ed.edit_pch, ed.edit_disk, ed.static_pch_unit,
                       ed.static_disk_unit, ed.chk_force})
         show(hwnd, curves);
@@ -907,13 +903,11 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             mk_child(L"EDIT", L"20", WS_BORDER | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL, s(468),
                      s(532), s(48), s(24), ID_DOWN);
 
-        ed->chk_enable = mk_child(L"BUTTON", L"启用曲线调速", BS_AUTOCHECKBOX, s(24), s(568),
-                                  s(150), s(24), ID_ENABLE);
         ed->chk_rate = mk_child(L"BUTTON", L"限制升降速", BS_AUTOCHECKBOX, s(600), s(532),
                                 s(120), s(24), ID_RATE);
-        ed->chk_rpm = mk_child(L"BUTTON", L"显示转速 (RPM)", BS_AUTOCHECKBOX, s(184), s(568),
+        ed->chk_rpm = mk_child(L"BUTTON", L"显示转速 (RPM)", BS_AUTOCHECKBOX, s(24), s(568),
                                s(140), s(24), ID_RPM);
-        ed->chk_power = mk_child(L"BUTTON", L"显示功耗 (W)", BS_AUTOCHECKBOX, s(334), s(568),
+        ed->chk_power = mk_child(L"BUTTON", L"显示功耗 (W)", BS_AUTOCHECKBOX, s(174), s(568),
                                  s(140), s(24), ID_POWER);
 
         ed->chk_pch = mk_child(L"BUTTON", L"显示 PCH 温度", BS_AUTOCHECKBOX, s(24), s(600),
@@ -965,7 +959,7 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         sync_edits(*ed);
         // Themed checkboxes paint an opaque white strip over the custom
         // background; the classic rendering honours WM_CTLCOLORBTN instead.
-        for (HWND c : {ed->chk_enable, ed->chk_rate, ed->chk_rpm, ed->chk_power, ed->chk_pch,
+    for (HWND c : {ed->chk_rate, ed->chk_rpm, ed->chk_power, ed->chk_pch,
                    ed->chk_disk, ed->chk_assist, ed->chk_force, ed->chk_assist_cpu_gpu,
                    ed->chk_assist_gpu_cpu}) {
             if (c)
@@ -990,7 +984,7 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         // The checkbox controls otherwise paint an opaque white strip over the
         // painted background; blend them into the page colour instead.
         const int id = ::GetDlgCtrlID(reinterpret_cast<HWND>(lp));
-        if (id == ID_ENABLE || id == ID_RPM || id == ID_POWER || id == ID_RATE ||
+    if (id == ID_RPM || id == ID_POWER || id == ID_RATE ||
             id == ID_CHK_PCH || id == ID_CHK_DISK || id == ID_FAN_ASSIST ||
             id == ID_FORCE_COOLING || id == ID_ASSIST_CPU_GPU ||
             id == ID_ASSIST_GPU_CPU) {
@@ -1138,8 +1132,7 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_CANCEL:
             ::DestroyWindow(hwnd);
             return 0;
-        case ID_ENABLE:
-        case ID_RPM:
+    case ID_RPM:
         case ID_POWER:
         case ID_RATE:
         case ID_CHK_PCH:
