@@ -553,7 +553,7 @@ void draw_force_row(HDC dc, const Editor& ed) {
     text(dc, L"°C", unit, ed.font_small, kMuted,
          DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
     RECT hint{s(478), s(632), s(956), s(656)};
-    text(dc, L"手动开启即双风扇满速；CPU 与 GPU 均低于目标后自动关闭，不会自动开启。", hint,
+    text(dc, L"手动开启先检查温度：达到目标才满速；都低于目标自动取消。不会自行开启。", hint,
          ed.font_small, kMuted,
          DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
 }

@@ -61,17 +61,39 @@ bool Control::probe(std::string* err) {
     return true;
 }
 
-void Control::start() {
-    if (curves_ && curves_->force_cooling.enabled) {
-        // Force Cooling is a manual switch: publish its full-speed override
-        // before the first sampler delay so enabling it takes effect at once.
-        std::lock_guard lock(mu_);
-        PolicyOutput initial;
-        initial.force_cooling = true;
-        snap_.policy = initial;
-        ++snapshot_seq_;
+void Control::seed_snapshot(const Snapshot& previous) {
+    std::lock_guard lock(mu_);
+    snap_ = previous;
+    // Policy latches belong to the old configuration; the first immediate
+    // sample re-evaluates them against the new settings and current readings.
+    snap_.policy = {};
+    snap_.fans[0].params = &cfg_.cpu;
+    snap_.fans[1].params = snap_.gpu_mode ? &cfg_.gpu : &cfg_.gpu_cpu_only;
+    for (auto& fan : snap_.fans) {
+        if (fan.params->max_speed >= 0 && fan.speed > fan.params->max_speed)
+            fan.speed = fan.params->max_speed;
+        fan.base_target = fan.speed;
     }
-    threads_.emplace_back([this](std::stop_token s) { sampler_loop(s); });
+    last_cpu_temp_ = snap_.fans[0].temp;
+    last_gpu_temp_ = snap_.fans[1].temp;
+    have_gpu_ = snap_.gpu_mode;
+    seeded_ = true;
+}
+
+void Control::prepare_for_curves_update() {
+    fan_policy_.reset();
+    for (int i = 0; i < 2; ++i) {
+        have_curve_temp_[i] = false;
+        have_curve_target_[i] = false;
+    }
+    std::lock_guard lock(mu_);
+    snap_.policy = {};
+    seeded_ = true;
+}
+
+void Control::start(bool sample_now) {
+    threads_.emplace_back(
+        [this, sample_now](std::stop_token s) { sampler_loop(s, sample_now); });
     threads_.emplace_back([this](std::stop_token s) { fan_loop(s, 1); });
     threads_.emplace_back([this](std::stop_token s) { fan_loop(s, 2); });
 }
@@ -97,7 +119,7 @@ Snapshot Control::snapshot() const {
 
 bool Control::gpu_present() const { return sensors_.gpu_present(); }
 
-void Control::sampler_loop(std::stop_token stop) {
+void Control::sampler_loop(std::stop_token stop, bool sample_now) {
     const auto cpu_window = static_cast<std::size_t>(cfg_.cpu.power_sample_count);
     const auto cpu_only_window = static_cast<std::size_t>(cfg_.gpu_cpu_only.power_sample_count);
     const auto gpu_window = static_cast<std::size_t>(cfg_.gpu.power_sample_count);
@@ -125,16 +147,20 @@ void Control::sampler_loop(std::stop_token stop) {
     if (want_power)
         last_energy = sensors_.cpu_energy_uj();
     auto last_tp = std::chrono::steady_clock::now();
-    bool baseline_pending = want_power;
+    bool baseline_pending = want_power && !sample_now;
+    bool skip_wait = sample_now;
 
     while (!stop.stop_requested()) {
-        {
-            std::unique_lock lock(sampler_mu_);
-            sampler_cv_.wait_for(lock, stop, std::chrono::milliseconds(sample_ms),
-                                 [] { return false; });
+        if (!skip_wait) {
+            {
+                std::unique_lock lock(sampler_mu_);
+                sampler_cv_.wait_for(lock, stop, std::chrono::milliseconds(sample_ms),
+                                     [] { return false; });
+            }
+            if (stop.stop_requested())
+                break;
         }
-        if (stop.stop_requested())
-            break;
+        skip_wait = false;
 
         const auto now_tp = std::chrono::steady_clock::now();
         const std::uint64_t now_ns = monotonic_ns();
@@ -346,7 +372,9 @@ void Control::fan_loop(std::stop_token stop, int fan) {
     std::uint64_t seen_seq = 0;
     {
         std::lock_guard lock(mu_);
-        cur_speed = std::min(kInitialSpeed, snap_.fans[index].params->max_speed);
+        const int max_speed = snap_.fans[index].params->max_speed;
+        cur_speed = seeded_ ? std::clamp(snap_.fans[index].speed, 0, max_speed)
+                            : std::min(kInitialSpeed, max_speed);
         // If the sampler already published before this thread started, treat that
         // snapshot as new instead of sleeping for an entire sample period.
         seen_seq = snapshot_seq_ > 0 ? snapshot_seq_ - 1 : 0;

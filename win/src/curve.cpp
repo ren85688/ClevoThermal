@@ -350,6 +350,19 @@ std::optional<Curves> load_curves(const std::string& path) {
             return std::nullopt;
         }
     }
+    // v2.15 changes the quick-cool target from the old 87 C default to 60 C.
+    // v2 files were written when 87 C was the built-in default; migrate them
+    // once so an existing installation does not silently keep the old target.
+    // Files saved from v2.15 onward carry settings_version=3 and keep the
+    // user's chosen value.
+    if (root.contains("force_cooling")) {
+        std::int64_t version = 0;
+        if (auto v = root["settings_version"].value<std::int64_t>();
+            v && root["settings_version"].is_integer())
+            version = *v;
+        if (version < 3)
+            c.force_cooling.target_temp = 60;
+    }
     return c;
 }
 
@@ -379,7 +392,7 @@ bool save_curves(const std::string& path, const Curves& curves) {
            "# points = [[温度 °C, 转速 %], ...]，温度必须严格升序；\n"
            "# 温度达到 safety_temp 时强制 100%。enabled=false 则使用 config.toml 的原始算法。\n";
     out << "enabled = " << (curves.enabled ? "true" : "false") << "\n";
-    out << "settings_version = 2\n";
+    out << "settings_version = 3\n";
     out << "interval = " << curves.interval_sec << "\n";
     out << "transition = " << curves.transition_c << "\n";
     out << "up_rate = " << curves.up_rate << "\n";

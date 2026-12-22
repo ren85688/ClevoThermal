@@ -10,6 +10,14 @@ namespace cfc {
 Engine::~Engine() { stop(); }
 
 bool Engine::start(const std::string& config_path, std::string* err) {
+    // Keep the last UI-visible temperatures and applied duties across both a
+    // full reload and pause/resume. They are displayed immediately after the
+    // new Control starts and seed the fan threads so they do not jump to 20%.
+    const bool had_control = control_ != nullptr;
+    const Snapshot previous = control_ ? control_->snapshot() : last_snap_;
+    const bool have_cache = had_control || previous.fans[0].speed > 0 ||
+                            previous.fans[1].speed > 0 || previous.fans[0].temp > 0 ||
+                            previous.fans[1].temp > 0;
     stop();
 
     auto loaded = load_config(config_path);
@@ -67,11 +75,35 @@ bool Engine::start(const std::string& config_path, std::string* err) {
         return false;
     }
 
-    control_->start();
+    if (have_cache) {
+        control_->seed_snapshot(previous);
+        control_->start(true);
+    } else {
+        control_->start();
+    }
     backend_ = ec_->backend();
     temp_source_ = sensors_->temp_source_name();
     running_ = true;
     logf("control started ({} backend)", backend_);
+    return true;
+}
+
+bool Engine::update_curves(const Curves& curves, std::string* err) {
+    if (!running_ || !control_) {
+        if (err)
+            *err = "engine is not running";
+        return false;
+    }
+    // Curve-only settings do not require reopening sensors, releasing the EC
+    // to auto, or rebuilding Control's power histories. Stop the workers,
+    // replace the shared Curves object, reset only transient rule latches, then
+    // sample immediately. Snapshot temperatures and duties remain visible.
+    control_->stop();
+    curves_ = curves;
+    curve_mode_ = curves_.enabled;
+    control_->prepare_for_curves_update();
+    control_->start(true);
+    logf("fan settings updated in place ({} mode)", curve_mode_ ? "curve" : "config law");
     return true;
 }
 

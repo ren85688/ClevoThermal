@@ -40,7 +40,7 @@ namespace {
 constexpr wchar_t kClassName[] = L"CfcMainWnd";
 constexpr wchar_t kSimClassName[] = L"CfcMainWndSim";
 constexpr wchar_t kAppName[] = L"Clevo 风扇控制";
-constexpr wchar_t kAppVersion[] = L"2.14.0";
+constexpr wchar_t kAppVersion[] = L"2.15.0";
 constexpr wchar_t kTaskName[] = L"ClevoFanControl";
 constexpr wchar_t kMutexName[] = L"ClevoFanControl.Win.3";
 constexpr wchar_t kSimMutexName[] = L"ClevoFanControl.Win.3.Sim";
@@ -773,10 +773,31 @@ void reload_config(HWND hwnd) {
     start_engine(hwnd);
 }
 
-// Force Cooling is a manually started cooling run. When the policy reports that
-// both CPU and GPU have dropped below the target, turn the persisted switch off
-// so it stays off after the next launch/reload. The running Control already
-// keeps its own completed latch; no engine restart is needed here.
+// Curve/assist/force settings only need a rules update. Keep the backend,
+// cached temperatures and current fan duties in place instead of releasing the
+// fans to EC auto and restarting from the 20% initial duty.
+void apply_curve_settings(HWND hwnd, const cfc::Curves& curves) {
+    g_show_rpm = curves.show_rpm;
+    g_show_power = curves.show_power;
+    g_show_pch = curves.show_pch;
+    g_show_disk = curves.show_disk;
+    g_fan_assist_enabled = curves.fan_assist.enabled;
+    g_force_cooling_enabled = curves.force_cooling.enabled;
+    if (g_display)
+        g_display->configure(curves);
+    std::string err;
+    if (!g_engine.running() || !g_engine.update_curves(curves, &err)) {
+        reload_config(hwnd);
+        return;
+    }
+    resize_for_mode(hwnd);
+    ::InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+// Force Cooling is a manual request. The policy reports it finished when an
+// active run cooled down or was cancelled immediately because both readings
+// were already below target. Turn the persisted switch off so it stays off
+// after reload; the running Control already keeps its completed latch.
 void persist_finished_force_cooling(HWND hwnd) {
     if (!g_force_cooling_enabled)
         return;
@@ -796,7 +817,7 @@ void persist_finished_force_cooling(HWND hwnd) {
             cfc::errorf("Force Cooling finished, but curve.toml could not be saved");
     }
     g_force_cooling_enabled = false;
-    cfc::log("Force Cooling finished: CPU and GPU are both below target");
+    cfc::log("Force Cooling finished/cancelled: CPU and GPU are both below target");
     ::InvalidateRect(hwnd, nullptr, FALSE);
 }
 
@@ -839,11 +860,12 @@ void toggle_compact(HWND hwnd) {
         ::MessageBoxW(hwnd, L"无法写入 curve.toml。", kAppName, MB_ICONERROR | MB_OK);
         return;
     }
-    reload_config(hwnd);
+    apply_curve_settings(hwnd, *curves);
 }
 
-// Main-window policy switches persist to curve.toml, then reload the engine so
-// the pure policy layer and the curve editor see the same enabled state.
+// Main-window policy switches persist to curve.toml, then hot-update the rules
+// so the pure policy layer and the curve editor see the same enabled state
+// without dropping cached readings or resetting the fans.
 void toggle_policy(HWND hwnd, bool assist) {
     auto curves = cfc::load_curves(cfc::to_utf8(g_curve_path));
     if (!curves) {
@@ -862,7 +884,7 @@ void toggle_policy(HWND hwnd, bool assist) {
         ::MessageBoxW(hwnd, L"无法写入 curve.toml。", kAppName, MB_ICONERROR | MB_OK);
         return;
     }
-    reload_config(hwnd);
+    apply_curve_settings(hwnd, *curves);
 }
 
 void open_config_dir(HWND hwnd) {
@@ -949,9 +971,10 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     L"额外增加 5/10/15% PWM，帮助整机排热。只在曲线模式生效；详细阈值、方向"
                     L"和补偿可在「风扇曲线」的「联动辅助」分页调整。");
             add_tip(4, g_force_rect,
-                    L"强制冷却：手动开启后两个风扇立即 100% 全速运行，用于游戏后快速降温；"
-                    L"CPU 与 GPU 都降到目标温度以下后自动关闭，也可再次点击手动关闭。"
-                    L"不会因温度升高自动开启，目标温度在「风扇曲线」中设置。");
+                    L"强制冷却：游戏后快速降温的手动开关。开启时先检查温度：CPU 或 GPU 任一达到"
+                    L"目标（默认 60°C）才双风扇 100% 全速；两者都低于目标则自动取消。"
+                    L"不会因温度升高自行开启。CPU 与 GPU 都低于目标后自动关闭，也可再次点击关闭；"
+                    L"目标温度在「风扇曲线」中设置。");
         }
 
         ::SendMessageW(hwnd, WM_SETICON, ICON_BIG,
@@ -1109,8 +1132,12 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             open_config_dir(hwnd);
             return 0;
         case ID_CURVE:
-            if (cfc::show_curve_editor(hwnd, g_inst, g_curve_path))
-                reload_config(hwnd);
+            if (cfc::show_curve_editor(hwnd, g_inst, g_curve_path)) {
+                if (auto curves = cfc::load_curves(cfc::to_utf8(g_curve_path)))
+                    apply_curve_settings(hwnd, *curves);
+                else
+                    reload_config(hwnd);
+            }
             return 0;
         case ID_BACKEND_WMI:
             switch_setting(hwnd, "ec_backend", "wmi");

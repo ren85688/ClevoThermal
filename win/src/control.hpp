@@ -47,14 +47,22 @@ public:
     // Opens the CPU sensors. Called before any worker starts; false is fatal.
     bool probe(std::string* err);
 
-    void start();
+    // Carry cached display values and last applied duties across a hot config
+    // update. Call only while stopped and before start().
+    void seed_snapshot(const Snapshot& previous);
+    // Keep the current readings/history/duties but discard transient curve and
+    // policy latches before restarting in-place with updated Curves settings.
+    void prepare_for_curves_update();
+    // sample_now publishes one sample without waiting a full interval; used
+    // after a hot settings update so new rules take effect promptly.
+    void start(bool sample_now = false);
     void stop();
 
     Snapshot snapshot() const;
     bool gpu_present() const;
 
 private:
-    void sampler_loop(std::stop_token stop);
+    void sampler_loop(std::stop_token stop, bool sample_now);
     void fan_loop(std::stop_token stop, int fan);
 
     const Config& cfg_;
@@ -69,6 +77,7 @@ private:
     // observe std::stop_token, so stop() never waits for a sampling period.
     std::uint64_t snapshot_seq_ = 0;
     std::condition_variable_any data_cv_;
+    bool seeded_ = false;
 
     // The sampler's timer has its own lock; it never holds mu_ while sleeping.
     std::mutex sampler_mu_;

@@ -1,4 +1,4 @@
-﻿// Owns the backend objects and the control threads for one configuration.
+// Owns the backend objects and the control threads for one configuration.
 #pragma once
 
 #include "config.hpp"
@@ -23,6 +23,11 @@ public:
     // Loads config.toml, brings up the driver and sensors, then starts the three
     // control threads. On failure *err explains why and nothing is left running.
     bool start(const std::string& config_path, std::string* err);
+
+    // Applies updated curves/policy settings in place. Backends, cached
+    // temperature snapshot and current fan duties are preserved; one immediate
+    // sample re-evaluates the new settings. Returns false when not running.
+    bool update_curves(const Curves& curves, std::string* err);
 
     // Stops the threads and hands both fans back to the EC's own control.
     void stop();

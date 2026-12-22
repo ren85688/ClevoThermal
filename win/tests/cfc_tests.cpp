@@ -256,8 +256,8 @@ void test_curves(const std::filesystem::path& dir) {
     check(!defaults.show_rpm && !defaults.show_power, "detail rows default to hidden");
     check(!defaults.fan_assist.enabled && !defaults.force_cooling.enabled,
           "Fan Assist and Force Cooling default to off");
-    check(defaults.force_cooling.target_temp == 87,
-          "Force Cooling defaults to one 87 C target");
+    check(defaults.force_cooling.target_temp == 60,
+          "Force Cooling defaults to the 60 C quick-cool target");
     check(defaults.cpu.safety_temp == 95, "CPU default safety temperature remains 95 C");
     check(defaults.gpu.safety_temp == 87, "GPU default safety temperature is 87 C");
     check(defaults.cpu.speed_at(0) == 8 && defaults.cpu.points.front().second == 8,
@@ -356,6 +356,9 @@ void test_curves(const std::filesystem::path& dir) {
     auto legacy_loaded = cfc::load_curves(legacy.string());
     check(legacy_loaded && !legacy_loaded->show_rpm && !legacy_loaded->show_power,
           "old curve.toml gets the hidden-by-default rows once");
+    check(legacy_loaded && legacy_loaded->force_cooling.enabled &&
+              legacy_loaded->force_cooling.target_temp == 60,
+          "pre-v2.15 Force Cooling target migrates once to 60 C while keeping enabled");
 
     std::string raw_curve;
     {
@@ -519,9 +522,10 @@ void test_fan_policy() {
     check(out.assist_active[0],
           "a stale primary GPU reading does not instantly drop an active assist");
 
-    // Force Cooling is a manual switch. Temperature only decides when that
-    // manually started cooling run is finished.
-    force.target_temp = 87;
+    // Force Cooling: manual ON performs one temperature check. It only becomes
+    // full-speed when at least one source is at/above target; if both are
+    // already below target, the manual request cancels itself.
+    force.target_temp = 60;
     force.enabled = false;
     cfc::FanPolicy manual_policy;
     in = healthy_policy_input();
@@ -535,105 +539,111 @@ void test_fan_policy() {
 
     force.enabled = true;
     in = healthy_policy_input();
-    in.cpu_temp = 50;
-    in.gpu_temp = 50;
+    in.cpu_temp = 59;
+    in.gpu_temp = 59;
     out = manual_policy.evaluate(assist, force, in, 0);
-    check(out.force_cooling,
-          "manually enabling Force Cooling starts full speed immediately even below target");
+    check(!out.force_cooling && out.force_cooling_finished,
+          "manual ON below the target cancels instead of ramping the fans up");
+    in.cpu_temp = 80;
     out = manual_policy.evaluate(assist, force, in, ms);
-    check(out.force_cooling,
-          "a manual run that started cool keeps running until switched off");
+    check(!out.force_cooling && out.force_cooling_finished,
+          "a cancelled manual request does not restart when temperature rises later");
+
+    // A new manual ON at exactly target starts full speed; dropping both below
+    // target finishes it, and it must not re-arm while still marked completed.
     force.enabled = false;
     out = manual_policy.evaluate(assist, force, in, 2 * ms);
-    check(!out.force_cooling, "switching Force Cooling off releases the override immediately");
-
-    // Manual ON while hot, then both below target: automatic end after cooling.
-    manual_policy.reset();
-    force.enabled = true;
-    in = healthy_policy_input();
-    in.gpu_state = cfc::TempReadState::Absent;
-    in.cpu_temp = 90;
-    out = manual_policy.evaluate(assist, force, in, 0);
-    check(out.force_cooling, "manual Force Cooling works during a hot CPU cycle");
-    in.cpu_temp = 87;
-    out = manual_policy.evaluate(assist, force, in, ms);
-    check(out.force_cooling && !out.force_cooling_finished,
-          "a source exactly at target is not below target");
-    in.cpu_temp = 86;
-    out = manual_policy.evaluate(assist, force, in, 2 * ms);
-    check(!out.force_cooling && out.force_cooling_finished,
-          "both sources below target finish the manual cooling run");
-    in.cpu_temp = 95;
-    out = manual_policy.evaluate(assist, force, in, 3 * ms);
-    check(!out.force_cooling && out.force_cooling_finished,
-          "a finished run does not auto-restart from temperature while still switched on");
-
-    // A new manual request is required before the next run.
-    force.enabled = false;
-    out = manual_policy.evaluate(assist, force, in, 4 * ms);
-    force.enabled = true;
-    out = manual_policy.evaluate(assist, force, in, 5 * ms);
-    check(out.force_cooling && !out.force_cooling_finished,
-          "off then on arms a fresh manual Force Cooling run");
-
-    // GPU high after manual ON, and both must be cool for automatic finish.
-    cfc::FanPolicy gpu_policy;
     force.enabled = true;
     in = healthy_policy_input();
     in.cpu_temp = 60;
-    in.gpu_temp = 90;
-    out = gpu_policy.evaluate(assist, force, in, 0);
-    check(out.force_cooling, "manual Force Cooling also covers a hot GPU with a cool CPU");
-    in.cpu_temp = 86;
-    in.gpu_temp = 87;
-    out = gpu_policy.evaluate(assist, force, in, ms);
-    check(out.force_cooling, "GPU exactly at target prevents automatic finish");
-    in.gpu_temp = 86;
-    out = gpu_policy.evaluate(assist, force, in, 2 * ms);
+    in.gpu_temp = 59;
+    out = manual_policy.evaluate(assist, force, in, 3 * ms);
+    check(out.force_cooling && !out.force_cooling_finished,
+          "manual ON with CPU exactly at 60 C starts Force Cooling");
+    in.cpu_temp = 59;
+    out = manual_policy.evaluate(assist, force, in, 4 * ms);
     check(!out.force_cooling && out.force_cooling_finished,
-          "run finishes only when both CPU and GPU are below target");
+          "both sources below target auto-cancel an active Force Cooling run");
+    in.cpu_temp = 80;
+    out = manual_policy.evaluate(assist, force, in, 5 * ms);
+    check(!out.force_cooling && out.force_cooling_finished,
+          "finished Force Cooling does not auto-restart from heat");
+    force.enabled = false;
+    out = manual_policy.evaluate(assist, force, in, 6 * ms);
+    check(!out.force_cooling && !out.force_cooling_finished,
+          "switching off clears the finished latch for the next manual request");
 
-    // A manual run started cool later sees heat, then cools: it should finish.
-    cfc::FanPolicy warmup_policy;
+    // The GPU alone can pass the 60 C check; both sources must be below target
+    // before the active override ends.
+    cfc::FanPolicy gpu_policy;
+    force.enabled = true;
+    in = healthy_policy_input();
+    in.cpu_temp = 59;
+    in.gpu_temp = 60;
+    out = gpu_policy.evaluate(assist, force, in, 0);
+    check(out.force_cooling, "manual ON with GPU exactly at 60 C starts Force Cooling");
+    in.gpu_temp = 60;
+    out = gpu_policy.evaluate(assist, force, in, ms);
+    check(out.force_cooling, "GPU exactly at target is not below target");
+    in.gpu_temp = 62;
+    out = gpu_policy.evaluate(assist, force, in, 2 * ms);
+    check(out.force_cooling, "a hot GPU keeps the active override on");
+    in.gpu_temp = 59;
+    out = gpu_policy.evaluate(assist, force, in, 3 * ms);
+    check(!out.force_cooling && out.force_cooling_finished,
+          "GPU below target finishes only when the CPU is also below target");
+
+    // CPU-only machines ignore the absent GPU for the initial check and finish.
+    cfc::FanPolicy cpu_policy;
     force.enabled = true;
     in = healthy_policy_input();
     in.gpu_state = cfc::TempReadState::Absent;
-    in.cpu_temp = 50;
-    out = warmup_policy.evaluate(assist, force, in, 0);
-    check(out.force_cooling, "manual cooling run starts while already cool");
-    in.cpu_temp = 90;
-    out = warmup_policy.evaluate(assist, force, in, ms);
-    check(out.force_cooling, "later heat is observed during the manual run");
-    in.cpu_temp = 80;
-    out = warmup_policy.evaluate(assist, force, in, 2 * ms);
+    in.cpu_temp = 60;
+    out = cpu_policy.evaluate(assist, force, in, 0);
+    check(out.force_cooling, "CPU-only machine starts at the 60 C target");
+    in.cpu_temp = 59;
+    out = cpu_policy.evaluate(assist, force, in, ms);
     check(!out.force_cooling && out.force_cooling_finished,
-          "manual run auto-finishes after later heat and both-below-target cooling");
+          "CPU-only machine cancels once its CPU is below target");
 
-    // Fresh-evidence gaps: stale readings never count as cold.
+    // Missing readings are neither hot nor cold. Pending ON waits; active runs
+    // and below-target checks are blocked by a stale expected sensor.
     cfc::FanPolicy stale_policy;
     force.enabled = true;
     in = healthy_policy_input();
     in.gpu_state = cfc::TempReadState::Absent;
-    in.cpu_temp = 90;
-    out = stale_policy.evaluate(assist, force, in, 0);
     in.cpu_state = cfc::TempReadState::Stale;
-    in.cpu_temp = 70;
-    out = stale_policy.evaluate(assist, force, in, ms);
-    check(out.force_cooling && !out.force_cooling_finished,
-          "a stale CPU reading never auto-finishes Force Cooling");
+    in.cpu_temp = 50;
+    out = stale_policy.evaluate(assist, force, in, 0);
+    check(!out.force_cooling && !out.force_cooling_finished,
+          "manual ON with a stale CPU stays pending rather than starting or cancelling");
     in.cpu_state = cfc::TempReadState::Fresh;
-    in.gpu_state = cfc::TempReadState::Stale;
-    in.gpu_temp = 50;
+    in.cpu_temp = 59;
+    out = stale_policy.evaluate(assist, force, in, ms);
+    check(!out.force_cooling && out.force_cooling_finished,
+          "fresh below-target CPU then cancels the pending manual request");
+    force.enabled = false;
     out = stale_policy.evaluate(assist, force, in, 2 * ms);
-    check(out.force_cooling, "a stale monitored GPU blocks Force Cooling auto-finish");
-    in.gpu_state = cfc::TempReadState::IdleKnown;
+    force.enabled = true;
+    in.cpu_temp = 70;
     out = stale_policy.evaluate(assist, force, in, 3 * ms);
+    check(out.force_cooling, "fresh CPU above 60 C arms the next sample");
+    in.cpu_state = cfc::TempReadState::Stale;
+    in.cpu_temp = 40;
+    out = stale_policy.evaluate(assist, force, in, 4 * ms);
+    check(out.force_cooling && !out.force_cooling_finished,
+          "a stale CPU reading never auto-finishes active Force Cooling");
+    in.cpu_state = cfc::TempReadState::Fresh;
+    in.cpu_temp = 59;
+    in.gpu_state = cfc::TempReadState::Stale;
+    in.gpu_temp = 40;
+    out = stale_policy.evaluate(assist, force, in, 5 * ms);
+    check(out.force_cooling && !out.force_cooling_finished,
+          "a stale monitored GPU blocks Force Cooling auto-finish");
+    in.gpu_state = cfc::TempReadState::IdleKnown;
+    out = stale_policy.evaluate(assist, force, in, 6 * ms);
     check(!out.force_cooling && out.force_cooling_finished,
           "known-cool idle GPU permits auto-finish when CPU is also below target");
-    force.enabled = false;
-    out = stale_policy.evaluate(assist, force, in, 4 * ms);
-    check(!out.force_cooling && !out.force_cooling_finished,
-          "switching off clears the finished latch for the next manual run");
 }
 
 void test_dts() {

@@ -4,6 +4,7 @@
 #include "display_sensors.hpp"
 #include "log.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -341,6 +342,33 @@ void test_curve_ramp_continues_until_target() {
     control.stop();
 }
 
+void test_force_cooling_checks_target_before_starting() {
+    const auto cfg = make_config(200);
+    auto curves = cfc::default_curves();
+    curves.enabled = true;
+    curves.interval_sec = 1;
+    curves.show_rpm = false;
+    curves.show_power = false;
+    curves.force_cooling.enabled = true;
+    curves.force_cooling.target_temp = 90;
+
+    FakeEc ec;
+    FakeSensors sensors;
+    sensors.cpu_temp = 70; // below the manually armed target
+    cfc::Control control(cfg, ec, sensors, &curves);
+    std::string err;
+    check(control.probe(&err), "probe for below-target Force Cooling case");
+    control.start();
+    const bool cancelled = wait_until(
+        [&] { return control.snapshot().policy.force_cooling_finished; }, 2500ms);
+    check(cancelled && !control.snapshot().policy.force_cooling,
+          "manual Force Cooling checks temperature and cancels below target");
+    std::this_thread::sleep_for(300ms);
+    check(ec.speed(1) < 100 && ec.speed(2) < 100,
+          "below-target manual Force Cooling never drives either fan to 100%");
+    control.stop();
+}
+
 void test_force_cooling_overrides_rate_limit() {
     const auto cfg = make_config(200);
     auto curves = cfc::default_curves();
@@ -357,9 +385,9 @@ void test_force_cooling_overrides_rate_limit() {
 
     FakeEc ec;
     FakeSensors sensors;
-    // Manual Force Cooling starts immediately even though the temperature is
-    // already below the target and the normal curve would not request 100%.
-    sensors.cpu_temp = 70;
+    // At the target, the manual request passes its first check and overrides
+    // the ordinary ramp.
+    sensors.cpu_temp = 90;
     cfc::Control control(cfg, ec, sensors, &curves);
     std::string err;
     check(control.probe(&err), "probe for Force Cooling integration case");
@@ -367,20 +395,10 @@ void test_force_cooling_overrides_rate_limit() {
     const bool cpu_full = ec.wait_for_speed(1, 100, 3000ms);
     const bool gpu_full = ec.wait_for_speed(2, 100, 1000ms);
     check(cpu_full && gpu_full,
-          "manual Force Cooling drives both fans to 100% immediately even below target");
+          "manual Force Cooling drives both fans to 100% when CPU is at target");
     check(control.snapshot().policy.force_cooling,
           "Force Cooling state is published for UI status");
 
-    // A cooling run that started cool must observe a hot period before the
-    // both-below-target auto-finish can apply.
-    sensors.cpu_temp = 90;
-    const bool hot_seen = wait_until(
-        [&] {
-            const auto snap = control.snapshot();
-            return snap.fans[0].temp == 90 && snap.policy.force_cooling;
-        },
-        2500ms);
-    check(hot_seen, "the manual cooling run observes a hot sampling cycle");
     sensors.cpu_temp = 70;
     const bool released = wait_until(
         [&] { return !control.snapshot().policy.force_cooling; }, 2500ms);
@@ -389,6 +407,72 @@ void test_force_cooling_overrides_rate_limit() {
               ec.speed(1) > 90,
           "automatic Force Cooling release returns to the normal slew-limited curve");
     control.stop();
+}
+
+void test_curve_hot_update_keeps_snapshot_and_duties() {
+    const auto cfg = make_config(200);
+    auto curves = cfc::default_curves();
+    curves.enabled = true;
+    curves.interval_sec = 1;
+    curves.rate_limit = false;
+    curves.show_rpm = false;
+    curves.show_power = false;
+    curves.cpu.points = {{0, 60}, {100, 60}};
+    curves.gpu.points = {{0, 45}, {100, 45}};
+
+    FakeEc ec;
+    FakeSensors sensors;
+    sensors.gpu_is_present = true;
+    sensors.cpu_temp = 55;
+    sensors.gpu_temp = 55;
+    cfc::Control control(cfg, ec, sensors, &curves);
+    std::string err;
+    check(control.probe(&err), "probe for hot curve-update case");
+    control.start();
+    const bool running = wait_until(
+        [&] { return ec.speed(1) == 60 && ec.speed(2) == 45; }, 2500ms);
+    check(running, "initial flat curves reach 60% CPU and 45% GPU");
+    const auto before = control.snapshot();
+    check(before.fans[0].temp == 55 && before.fans[1].temp == 55,
+          "snapshot has cached CPU/GPU temperatures before the settings change");
+
+    // Simulate Engine::update_curves(): stop workers without touching the EC,
+    // change the rules, reset transient latches, then restart immediately.
+    control.stop();
+    const auto cpu_history_before = ec.history(1).size();
+    const auto gpu_history_before = ec.history(2).size();
+    curves.cpu.points = {{0, 70}, {100, 70}};
+    curves.gpu.points = {{0, 50}, {100, 50}};
+    control.prepare_for_curves_update();
+    const auto cached = control.snapshot();
+    check(cached.fans[0].temp == 55 && cached.fans[1].temp == 55 &&
+              cached.fans[0].speed == 60 && cached.fans[1].speed == 45,
+          "hot update keeps cached temperatures and last fan duties");
+    control.start(true);
+    const bool updated = wait_until(
+        [&] { return ec.speed(1) == 70 && ec.speed(2) == 50; }, 800ms);
+    check(updated, "immediate re-sample applies the new flat curves promptly");
+    const auto cpu_history = ec.history(1);
+    const auto gpu_history = ec.history(2);
+    check(std::all_of(cpu_history.begin() + cpu_history_before, cpu_history.end(),
+                      [](int speed) { return speed >= 60; }) &&
+              std::all_of(gpu_history.begin() + gpu_history_before, gpu_history.end(),
+                          [](int speed) { return speed >= 45; }),
+          "hot update never drops either fan back to the 20% initial duty");
+    const auto after = control.snapshot();
+    check(after.fans[0].temp == 55 && after.fans[1].temp == 55,
+          "temperatures stay cached while the new settings take effect");
+    control.stop();
+
+    // A newly constructed Control (full Engine reload) can seed the same cache.
+    FakeEc ec2;
+    FakeSensors sensors2;
+    cfc::Control reloaded(cfg, ec2, sensors2, &curves);
+    reloaded.seed_snapshot(before);
+    const auto seeded = reloaded.snapshot();
+    check(seeded.fans[0].temp == 55 && seeded.fans[1].temp == 55 &&
+              seeded.fans[0].speed == 60 && seeded.fans[1].speed == 45,
+          "new Control seeds cached temperatures and duties across a full reload");
 }
 
 void test_fan_assist_raises_auxiliary_fan_only() {
@@ -507,7 +591,9 @@ int main() {
     test_rpm_reads_follow_display_setting();
     test_gpu_process_queries_are_throttled();
     test_curve_ramp_continues_until_target();
+    test_force_cooling_checks_target_before_starting();
     test_force_cooling_overrides_rate_limit();
+    test_curve_hot_update_keeps_snapshot_and_duties();
     test_fan_assist_raises_auxiliary_fan_only();
     test_display_worker_is_visible_only();
 

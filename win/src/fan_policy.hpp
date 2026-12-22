@@ -46,9 +46,11 @@ struct FanAssistConfig {
 
 struct ForceCoolingConfig {
     bool enabled = false;
-    // One thermostat-style target: either heat source reaching it forces both
-    // fans to 100%; the override stops once both sources are below it.
-    int target_temp = 87;
+    // Manual quick-cool target. Enabling the switch first checks the readings:
+    // either heat source at/above target starts the full-speed override; if both
+    // are already below it, the request is cancelled. While active, both below
+    // target finishes the run. enabled alone never starts from temperature.
+    int target_temp = 60;
 };
 
 bool valid_fan_assist(const FanAssistConfig& cfg);
@@ -92,7 +94,6 @@ private:
     Latch gpu_to_cpu_;
     bool force_active_ = false;
     bool force_completed_ = false;
-    bool force_heat_seen_ = false; // only auto-finish after a hot period in this run
 };
 
 } // namespace cfc

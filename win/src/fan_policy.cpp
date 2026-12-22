@@ -48,7 +48,6 @@ void FanPolicy::reset() {
     gpu_to_cpu_ = {};
     force_active_ = false;
     force_completed_ = false;
-    force_heat_seen_ = false;
 }
 
 PolicyOutput FanPolicy::evaluate(const FanAssistConfig& assist, const ForceCoolingConfig& force,
@@ -59,41 +58,40 @@ PolicyOutput FanPolicy::evaluate(const FanAssistConfig& assist, const ForceCooli
     if (!force.enabled) {
         force_active_ = false;
         force_completed_ = false;
-        force_heat_seen_ = false;
     } else if (force_completed_) {
-        // The user's manual request has finished cooling. Wait for it to be
-        // switched off (or reloaded) instead of starting another run by temp.
+        // The manual request was cancelled or finished. Wait for it to be
+        // switched off instead of starting another run by temperature.
         out.force_cooling_finished = true;
     } else {
         const bool cpu_fresh = in.cpu_state == TempReadState::Fresh;
         const bool gpu_fresh = in.gpu_state == TempReadState::Fresh;
         const bool hot = (cpu_fresh && in.cpu_temp >= force.target_temp) ||
                          (gpu_fresh && in.gpu_temp >= force.target_temp);
-        if (!force_active_) {
-            // Manual activation: switching Force Cooling on starts it at once,
-            // regardless of the current temperatures. Temperatures are only
-            // used to decide when this cooling run may finish.
-            force_active_ = true;
-            force_heat_seen_ = false;
+        // Fresh evidence of both sides being cool. A missing reading is not
+        // cold; an absent GPU is ignored and an idle-paused GPU's last low
+        // reading is usable.
+        const bool cpu_below = cpu_fresh && in.cpu_temp < force.target_temp;
+        bool gpu_below = true;
+        if (in.gpu_state != TempReadState::Absent) {
+            gpu_below = (in.gpu_state == TempReadState::Fresh ||
+                         in.gpu_state == TempReadState::IdleKnown) &&
+                        in.gpu_temp < force.target_temp;
         }
-        if (hot)
-            force_heat_seen_ = true;
-        if (force_heat_seen_) {
-            // "Both below target" needs fresh evidence. A missing reading is not
-            // cold: stale CPU/GPU data keeps the override active. An absent GPU is
-            // ignored; an idle-paused GPU's last low reading is usable.
-            const bool cpu_below = cpu_fresh && in.cpu_temp < force.target_temp;
-            bool gpu_below = true;
-            if (in.gpu_state != TempReadState::Absent) {
-                gpu_below = (in.gpu_state == TempReadState::Fresh ||
-                             in.gpu_state == TempReadState::IdleKnown) &&
-                            in.gpu_temp < force.target_temp;
-            }
-            if (cpu_below && gpu_below) {
-                force_active_ = false;
+        const bool both_below = cpu_below && gpu_below;
+        if (!force_active_) {
+            // Manual ON first checks temperature instead of blindly ramping up.
+            // One hot source starts the full override; confirmed-cool readings
+            // cancel the request; missing readings leave it pending.
+            if (hot) {
+                force_active_ = true;
+            } else if (both_below) {
                 force_completed_ = true;
                 out.force_cooling_finished = true;
             }
+        } else if (both_below) {
+            force_active_ = false;
+            force_completed_ = true;
+            out.force_cooling_finished = true;
         }
     }
     out.force_cooling = force_active_;
