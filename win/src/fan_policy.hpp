@@ -66,6 +66,9 @@ struct FanPolicyInput {
 
 struct PolicyOutput {
     bool force_cooling = false;
+    // True while a manually started cooling run has completed and its
+    // enabled=true request still needs to be cleared from curve.toml by the UI.
+    bool force_cooling_finished = false;
     int assist_add[2] = {0, 0}; // [0] = CPU fan (GPU->CPU), [1] = GPU fan (CPU->GPU)
     bool assist_active[2] = {false, false};
 };
@@ -88,6 +91,8 @@ private:
     Latch cpu_to_gpu_;
     Latch gpu_to_cpu_;
     bool force_active_ = false;
+    bool force_completed_ = false;
+    bool force_heat_seen_ = false; // only auto-finish after a hot period in this run
 };
 
 } // namespace cfc

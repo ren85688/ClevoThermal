@@ -357,7 +357,9 @@ void test_force_cooling_overrides_rate_limit() {
 
     FakeEc ec;
     FakeSensors sensors;
-    sensors.cpu_temp = 90; // below the curve's 95 C safety override, at the single target
+    // Manual Force Cooling starts immediately even though the temperature is
+    // already below the target and the normal curve would not request 100%.
+    sensors.cpu_temp = 70;
     cfc::Control control(cfg, ec, sensors, &curves);
     std::string err;
     check(control.probe(&err), "probe for Force Cooling integration case");
@@ -365,15 +367,26 @@ void test_force_cooling_overrides_rate_limit() {
     const bool cpu_full = ec.wait_for_speed(1, 100, 3000ms);
     const bool gpu_full = ec.wait_for_speed(2, 100, 1000ms);
     check(cpu_full && gpu_full,
-          "Force Cooling drives both fans to 100% despite a 1 %/s slew limit");
+          "manual Force Cooling drives both fans to 100% immediately even below target");
     check(control.snapshot().policy.force_cooling,
           "Force Cooling state is published for UI status");
 
+    // A cooling run that started cool must observe a hot period before the
+    // both-below-target auto-finish can apply.
+    sensors.cpu_temp = 90;
+    const bool hot_seen = wait_until(
+        [&] {
+            const auto snap = control.snapshot();
+            return snap.fans[0].temp == 90 && snap.policy.force_cooling;
+        },
+        2500ms);
+    check(hot_seen, "the manual cooling run observes a hot sampling cycle");
     sensors.cpu_temp = 70;
     const bool released = wait_until(
         [&] { return !control.snapshot().policy.force_cooling; }, 2500ms);
     const bool dropping = wait_until([&] { return ec.speed(1) < 100; }, 800ms);
-    check(released && dropping && ec.speed(1) > 90,
+    check(released && control.snapshot().policy.force_cooling_finished && dropping &&
+              ec.speed(1) > 90,
           "automatic Force Cooling release returns to the normal slew-limited curve");
     control.stop();
 }

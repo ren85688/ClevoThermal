@@ -40,7 +40,7 @@ namespace {
 constexpr wchar_t kClassName[] = L"CfcMainWnd";
 constexpr wchar_t kSimClassName[] = L"CfcMainWndSim";
 constexpr wchar_t kAppName[] = L"Clevo 风扇控制";
-constexpr wchar_t kAppVersion[] = L"2.13.0";
+constexpr wchar_t kAppVersion[] = L"2.14.0";
 constexpr wchar_t kTaskName[] = L"ClevoFanControl";
 constexpr wchar_t kMutexName[] = L"ClevoFanControl.Win.3";
 constexpr wchar_t kSimMutexName[] = L"ClevoFanControl.Win.3.Sim";
@@ -773,6 +773,33 @@ void reload_config(HWND hwnd) {
     start_engine(hwnd);
 }
 
+// Force Cooling is a manually started cooling run. When the policy reports that
+// both CPU and GPU have dropped below the target, turn the persisted switch off
+// so it stays off after the next launch/reload. The running Control already
+// keeps its own completed latch; no engine restart is needed here.
+void persist_finished_force_cooling(HWND hwnd) {
+    if (!g_force_cooling_enabled)
+        return;
+    const auto snap = g_engine.snapshot();
+    if (!snap.policy.force_cooling_finished)
+        return;
+    auto curves = cfc::load_curves(cfc::to_utf8(g_curve_path));
+    if (!curves) {
+        g_force_cooling_enabled = false;
+        cfc::errorf("Force Cooling finished, but curve.toml could not be read");
+        ::InvalidateRect(hwnd, nullptr, FALSE);
+        return;
+    }
+    if (curves->force_cooling.enabled) {
+        curves->force_cooling.enabled = false;
+        if (!cfc::save_curves(cfc::to_utf8(g_curve_path), *curves))
+            cfc::errorf("Force Cooling finished, but curve.toml could not be saved");
+    }
+    g_force_cooling_enabled = false;
+    cfc::log("Force Cooling finished: CPU and GPU are both below target");
+    ::InvalidateRect(hwnd, nullptr, FALSE);
+}
+
 // Southbridge / SSD cooling: switch the active power plan's PCIe link state
 // power management to maximum savings (and bounce the plan so it applies).
 void toggle_pcie_saving(HWND hwnd) {
@@ -827,7 +854,10 @@ void toggle_policy(HWND hwnd, bool assist) {
     if (assist)
         curves->fan_assist.enabled = !curves->fan_assist.enabled;
     else
-        curves->force_cooling.enabled = !curves->force_cooling.enabled;
+        // Force Cooling can be auto-finished in the UI before a new manual
+        // request: base the next state on the displayed switch, not on a
+        // potentially stale persisted value.
+        curves->force_cooling.enabled = !g_force_cooling_enabled;
     if (!cfc::save_curves(cfc::to_utf8(g_curve_path), *curves)) {
         ::MessageBoxW(hwnd, L"无法写入 curve.toml。", kAppName, MB_ICONERROR | MB_OK);
         return;
@@ -917,11 +947,11 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             add_tip(3, g_assist_rect,
                     L"风扇联动辅助：当一侧风扇已接近满转、另一侧热源仍较凉时，为较凉一侧风扇"
                     L"额外增加 5/10/15% PWM，帮助整机排热。只在曲线模式生效；详细阈值、方向"
-                    L"和补偿可在「风扇曲线」里展开「联动参数」调整。");
+                    L"和补偿可在「风扇曲线」的「联动辅助」分页调整。");
             add_tip(4, g_force_rect,
-                    L"强制冷却：CPU 或 GPU 达到设定温度后，两个风扇强制 100% 全速运行；温度"
-                    L"降到退出阈值并持续一段时间后恢复曲线控制。具体温度与回差可在「风扇曲线」"
-                    L"中调整。");
+                    L"强制冷却：手动开启后两个风扇立即 100% 全速运行，用于游戏后快速降温；"
+                    L"CPU 与 GPU 都降到目标温度以下后自动关闭，也可再次点击手动关闭。"
+                    L"不会因温度升高自动开启，目标温度在「风扇曲线」中设置。");
         }
 
         ::SendMessageW(hwnd, WM_SETICON, ICON_BIG,
@@ -1000,6 +1030,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         // and updates the tray tooltip; it never calls hardware/system sensors.
         {
             static int ticks = 0;
+            persist_finished_force_cooling(hwnd);
             const bool visible = ::IsWindowVisible(hwnd) != FALSE;
             if (g_display)
                 g_display->set_visible(visible);

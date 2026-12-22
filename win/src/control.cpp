@@ -62,6 +62,15 @@ bool Control::probe(std::string* err) {
 }
 
 void Control::start() {
+    if (curves_ && curves_->force_cooling.enabled) {
+        // Force Cooling is a manual switch: publish its full-speed override
+        // before the first sampler delay so enabling it takes effect at once.
+        std::lock_guard lock(mu_);
+        PolicyOutput initial;
+        initial.force_cooling = true;
+        snap_.policy = initial;
+        ++snapshot_seq_;
+    }
     threads_.emplace_back([this](std::stop_token s) { sampler_loop(s); });
     threads_.emplace_back([this](std::stop_token s) { fan_loop(s, 1); });
     threads_.emplace_back([this](std::stop_token s) { fan_loop(s, 2); });

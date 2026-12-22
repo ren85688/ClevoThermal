@@ -553,7 +553,7 @@ void draw_force_row(HDC dc, const Editor& ed) {
     text(dc, L"°C", unit, ed.font_small, kMuted,
          DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
     RECT hint{s(478), s(632), s(956), s(656)};
-    text(dc, L"任一温度达到目标即双风扇满速；CPU 与 GPU 均低于目标后自动关闭。", hint,
+    text(dc, L"手动开启即双风扇满速；CPU 与 GPU 均低于目标后自动关闭，不会自动开启。", hint,
          ed.font_small, kMuted,
          DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
 }
@@ -931,7 +931,7 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         ed->static_disk_unit = mk_child(L"STATIC", L"秒（刷新间隔）", SS_LEFT, s(508), s(600),
                                        s(140), s(24), 0);
 
-        ed->chk_force = mk_child(L"BUTTON", L"启用强制冷却（双风扇满速）", BS_AUTOCHECKBOX, s(24),
+        ed->chk_force = mk_child(L"BUTTON", L"手动开启强制冷却（双风扇满速）", BS_AUTOCHECKBOX, s(24),
                                  s(632), s(244), s(24), ID_FORCE_COOLING);
         ed->chk_assist = mk_child(L"BUTTON", L"启用风扇联动辅助", BS_AUTOCHECKBOX, s(24), s(86),
                                   s(190), s(24), ID_FAN_ASSIST);
