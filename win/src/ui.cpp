@@ -46,7 +46,7 @@ namespace {
 constexpr wchar_t kClassName[] = L"CfcMainWnd";
 constexpr wchar_t kSimClassName[] = L"CfcMainWndSim";
 constexpr wchar_t kAppName[] = L"Clevo 风扇控制";
-constexpr wchar_t kAppVersion[] = L"2.17.1";
+constexpr wchar_t kAppVersion[] = L"2.17.2";
 constexpr wchar_t kTaskName[] = L"ClevoFanControl";
 constexpr wchar_t kMutexName[] = L"ClevoFanControl.Win.3";
 constexpr wchar_t kSimMutexName[] = L"ClevoFanControl.Win.3.Sim";
@@ -825,6 +825,10 @@ void curve_update_worker(std::stop_token stop) {
             g_curve_update_result_error = std::move(why);
             g_curve_update_result_ready = true;
         }
+        // finish_curve_updates() may already be waiting for this exact
+        // transition. PostMessage wakes the normal UI loop, not that condition
+        // variable, so always notify waiters after releasing the mutex.
+        g_curve_update_cv.notify_all();
         if (HWND hwnd = g_curve_notify_window.load())
             ::PostMessageW(hwnd, WM_CURVE_UPDATED, 0, 0);
     }
@@ -891,9 +895,15 @@ void toggle_pause(HWND hwnd) {
         start_engine(hwnd);
     } else {
         g_engine.stop();
-        g_paused = true;
-        g_error = false;
-        g_error_text.clear();
+        if (g_engine.auto_restore_failed()) {
+            g_paused = false;
+            g_error = true;
+            g_error_text = L"暂停时交还 EC 自动控制失败，请检查风扇状态后重新加载或退出。";
+        } else {
+            g_paused = true;
+            g_error = false;
+            g_error_text.clear();
+        }
         update_pause_button(hwnd);
         ::InvalidateRect(hwnd, nullptr, FALSE);
     }
@@ -968,15 +978,26 @@ void persist_finished_force_cooling(HWND hwnd) {
 void poll_control_fault(HWND hwnd) {
     if (g_error || g_starting || !g_engine.running())
         return;
-    if (!g_engine.snapshot().cpu_temp_fault)
+    const auto snap = g_engine.snapshot();
+    const bool cpu_fault = snap.cpu_temp_fault;
+    const bool gpu_fault = snap.gpu_temp_fault;
+    if (!cpu_fault && !gpu_fault)
         return;
     finish_curve_updates(hwnd);
     g_engine.stop();
     g_error = true;
-    g_error_text =
-        L"CPU 温度连续读取失败，已停止软件调速并交还 EC 自动控制。请检查温度后端或 PawnIO 后重新加载。";
+    if (g_engine.auto_restore_failed()) {
+        g_error_text =
+            (cpu_fault ? L"CPU 温度连续读取失败" : L"GPU 温度连续读取失败") +
+            std::wstring(L"；软件调速已停止，但交还 EC 自动控制失败。请立即检查风扇状态或退出程序。");
+    } else {
+        g_error_text =
+            (cpu_fault ? L"CPU 温度连续读取失败" : L"GPU 温度连续读取失败") +
+            std::wstring(L"，已停止软件调速并交还 EC 自动控制。请检查温度后端后重新加载。");
+    }
     g_paused = false;
-    cfc::errorf("CPU temperature fault surfaced to UI; fan control stopped and EC auto restored");
+    cfc::errorf("sensor fault surfaced to UI; fan control stopped; EC auto restore {}",
+                g_engine.auto_restore_failed() ? "FAILED" : "succeeded");
     update_pause_button(hwnd);
     ::InvalidateRect(hwnd, nullptr, FALSE);
     tray_update(hwnd);

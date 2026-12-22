@@ -1,6 +1,34 @@
 # ClevoFanControl Windows 更新记录
 
-当前版本：**v2.17.1**。
+当前版本：**v2.17.2**。
+
+## v2.17.2（2026-12-22）
+
+依据第三次静态审查修复后台更新唤醒、EC auto 恢复确认、在途写入竞态和 GPU 温度持续失效保护。
+
+### 修复内容
+
+- **后台更新条件变量唤醒**：`curve_update_worker` 在锁内写完 `busy=false`、完成代次、结果和
+  `result_ready=true` 后，释放锁并调用 `g_curve_update_cv.notify_all()`，再投递窗口消息。修改曲线后
+  立即暂停/重载/退出，或 CPU/GPU 故障与后台更新重叠时，`finish_curve_updates` 不再永久等待。
+- **EC auto 恢复检查与重试**：`Control::halt_for_sensor_fault` 对两个风扇分别最多尝试 3 次
+  `set_auto`（失败间隔 100ms），任一失败则设置 `Snapshot::auto_restore_failed`。`Engine::stop`
+  同样逐风扇检查、重试并记录结果，通过 `auto_restore_failed()` 提供给 UI。
+- **故障恢复以真实结果为准**：UI 主界面区分「已交还 EC 自动控制」与「交还失败，请立即检查风扇状态」；
+  暂停时交还失败也进入错误状态而不是显示已暂停。包含 CPU 温度故障和 GPU 温度故障的对应提示。
+- **等待在途 EC 写入结束后再最终 auto**：移除 2.5 秒超时后直接恢复的做法。故障处理器会等待
+  `fan_exits_ == 2`；若超过 2.5 秒仍未退出，每 2.5 秒记录线程退出数量与耗时告警并继续等待，
+  两个风扇线程确认退出后才执行最终重试与 auto 恢复，避免被在途 `set_speed` 覆盖。
+- **GPU 温度持续失败保护**：新增独立 `consecutive_gpu_temp_failures_` 与 `gpu_temp_fault`。
+  仅在实际调用 `gpu_meter` 且未处于正常空闲暂停时，Timeout/失败才递增；Ok 或 GPU 不存在时清零。
+  连续 3 次失败触发与 CPU 相同的安全停机/EC auto 流程并单独在 UI 报 GPU 温度读取失败。
+  正常空闲暂停不调用 meter、不增加计数；`gpu_clients` 进程查询超时也不算温度读取失败。
+- 新增回归：CPU 故障时 fail2→第 3 次成功、另一风扇 fail1→第 2 次成功的重试计数；GPU 持续超时
+  触发故障、fan2 三次 auto 均失败时 `auto_restore_failed=true` 且 fan1 已 auto；正常 GPU 空闲暂停
+  跨一个采样周期仍无故障、无额外 meter 调用。
+
+验证：MinGW-w64 GCC 16.2 `-O2 -DNDEBUG` 编译通过；单元与控制测试合计 **141 + 74 项断言全部通过**，
+控制/后台线程测试额外重复运行一次仍为 74 项全通过。
 
 ## v2.17.1（2026-12-22）
 

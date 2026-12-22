@@ -40,6 +40,8 @@ struct Snapshot {
     bool gpu_mode = false;   // fan 2 is following the dGPU
     bool gpu_present = false;
     bool cpu_temp_fault = false; // sustained CPU sensor failure: software control halted
+    bool gpu_temp_fault = false; // sustained GPU meter failure: software control halted
+    bool auto_restore_failed = false; // final EC auto request failed after a sensor fault
     PolicyOutput policy;     // evaluated once per sampler snapshot
 };
 
@@ -67,6 +69,11 @@ public:
 private:
     void sampler_loop(std::stop_token stop, bool sample_now);
     void fan_loop(std::stop_token stop, int fan);
+    void halt_for_sensor_fault(bool cpu, const char* sensor, int failures);
+    bool any_sensor_fault() const {
+        return cpu_fault_.load(std::memory_order_acquire) ||
+               gpu_fault_.load(std::memory_order_acquire);
+    }
 
     const Config& cfg_;
     IEc& ec_;
@@ -99,7 +106,9 @@ private:
     bool prev_gpu_active_ = false;
     bool prev_timeout_ = false;
     std::atomic<bool> cpu_fault_{false};
+    std::atomic<bool> gpu_fault_{false};
     int consecutive_cpu_temp_failures_ = 0;
+    int consecutive_gpu_temp_failures_ = 0;
 
     // Curve-mode hysteresis: the last temperature each fan's duty was computed
     // from, so a temperature that wobbles by less than transition_c does not

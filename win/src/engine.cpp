@@ -3,7 +3,9 @@
 #include "log.hpp"
 #include "platform.hpp"
 
+#include <chrono>
 #include <filesystem>
+#include <thread>
 
 namespace cfc {
 
@@ -83,6 +85,7 @@ bool Engine::start(const std::string& config_path, std::string* err) {
     backend_ = ec_->backend();
     temp_source_ = sensors_->temp_source_name();
     running_ = true;
+    auto_restore_failed_ = false;
     logf("control started ({} backend)", backend_);
     return true;
 }
@@ -120,9 +123,22 @@ void Engine::stop() {
         // Calling set_auto on a half-initialised PawnIO backend would dereference
         // a null execute entry point.
         if (running_) {
-            ec_->set_auto(1);
-            ec_->set_auto(2);
-            log("fans restored to EC auto");
+            bool ok1 = false;
+            bool ok2 = false;
+            for (int attempt = 1; attempt <= 3 && !(ok1 && ok2); ++attempt) {
+                if (!ok1)
+                    ok1 = ec_->set_auto(1) == 0;
+                if (!ok2)
+                    ok2 = ec_->set_auto(2) == 0;
+                if (!(ok1 && ok2) && attempt < 3)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            auto_restore_failed_ = !(ok1 && ok2);
+            if (auto_restore_failed_)
+                errorf("failed to hand both fans back to EC auto after 3 attempts (fan1 {}, fan2 {})",
+                       ok1 ? "auto" : "FAILED", ok2 ? "auto" : "FAILED");
+            else
+                log("fans restored to EC auto");
         }
         ec_.reset();
     }

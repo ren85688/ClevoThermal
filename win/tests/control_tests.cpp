@@ -5,6 +5,7 @@
 #include "log.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -97,6 +98,11 @@ public:
     int set_auto(int fan) override {
         if (fan != 1 && fan != 2)
             return -1;
+        ++auto_calls_[fan - 1];
+        if (auto_fail_remaining[fan - 1].load() > 0) {
+            auto_fail_remaining[fan - 1].fetch_sub(1);
+            return -1;
+        }
         std::lock_guard lock(mu_);
         auto_[fan - 1] = true;
         return 0;
@@ -106,6 +112,7 @@ public:
         std::lock_guard lock(mu_);
         return auto_[fan - 1];
     }
+    int auto_calls(int fan) const { return auto_calls_[fan - 1].load(); }
 
     bool read_rpms(int* fan1_rpm, int* fan2_rpm) override {
         if (!fan1_rpm || !fan2_rpm)
@@ -135,6 +142,8 @@ public:
 
     std::atomic<int> rpm_batches{0};
     std::atomic<bool> fail_writes{false};
+    std::array<std::atomic<int>, 2> auto_fail_remaining{0, 0};
+    std::array<std::atomic<int>, 2> auto_calls_{0, 0};
 
 private:
     mutable std::mutex mu_;
@@ -752,13 +761,16 @@ void test_cpu_temperature_fault_hands_fans_back_to_auto() {
           "a fresh reading resets the failure counter and normal curve control continues");
 
     reads = sensors.cpu_reads.load();
+    ec.auto_fail_remaining[0] = 2;
+    ec.auto_fail_remaining[1] = 1;
     sensors.cpu_temp_fail = true;
     const bool faulted = wait_until(
         [&] { return control.snapshot().cpu_temp_fault; }, 4500ms);
     const bool auto_returned = wait_until(
         [&] { return ec.is_auto(1) && ec.is_auto(2); }, 1500ms);
-    check(faulted && auto_returned,
-          "three consecutive CPU temperature failures halt control and hand both fans to EC auto");
+    check(faulted && auto_returned && !control.snapshot().auto_restore_failed &&
+              ec.auto_calls(1) >= 3 && ec.auto_calls(2) >= 2,
+          "CPU sensor fault retries EC auto per fan and reports successful recovery");
     const auto count1 = ec.history(1).size();
     const auto count2 = ec.history(2).size();
     std::this_thread::sleep_for(300ms);
@@ -800,6 +812,67 @@ void test_stale_gpu_meter_cannot_enter_idle_pause() {
     check(timed_out_twice && control.snapshot().gpu_mode &&
               sensors.gpu_client_reads.load() == 0 && !ec.is_auto(1),
           "timed-out GPU meter readings never enter idle pause or trigger a process query");
+    control.stop();
+}
+
+void test_gpu_temperature_fault_and_restore_failure_are_reported() {
+    const auto cfg = make_config(200);
+    auto curves = cfc::default_curves();
+    curves.interval_sec = 1;
+    curves.show_rpm = false;
+    curves.show_power = false;
+    FakeEc ec;
+    FakeSensors sensors;
+    sensors.gpu_is_present = true;
+    sensors.gpu_temp = 70;
+    sensors.gpu_meter_timeout = true;
+    ec.auto_fail_remaining[1] = 3; // fan 2 rejects all three Control retries
+    cfc::Control control(cfg, ec, sensors, &curves);
+    std::string err;
+    check(control.probe(&err), "probe for persistent GPU meter failure case");
+    control.start(true);
+    const bool faulted = wait_until(
+        [&] { return control.snapshot().gpu_temp_fault; }, 3800ms);
+    const bool result_ready = wait_until(
+        [&] { return control.snapshot().auto_restore_failed; }, 1200ms);
+    const auto snap = control.snapshot();
+    check(faulted && result_ready && !snap.cpu_temp_fault && ec.is_auto(1) &&
+              !ec.is_auto(2) && ec.auto_calls(2) == 3,
+          "sustained GPU meter failures halt control, retry each fan, and report auto-restore failure");
+    control.stop();
+}
+
+void test_gpu_idle_pause_does_not_count_as_failure() {
+    const auto cfg = make_config(200);
+    auto settings = cfg;
+    settings.gpu_detect.enabled = true;
+    settings.gpu_detect.sleep_temp = 60;
+    settings.gpu_detect.delay_ms = 30000;
+    auto curves = cfc::default_curves();
+    curves.interval_sec = 1;
+    curves.show_rpm = false;
+    curves.show_power = false;
+    FakeEc ec;
+    FakeSensors sensors;
+    sensors.gpu_is_present = true;
+    sensors.gpu_temp = 50;
+    sensors.gpu_util = 0;
+    sensors.gpu_clients_in_use = false;
+    cfc::Control control(settings, ec, sensors, &curves);
+    std::string err;
+    check(control.probe(&err), "probe for intentional GPU idle pause case");
+    control.start(true);
+    const bool paused = wait_until(
+        [&] {
+            const auto snap = control.snapshot();
+            return !snap.gpu_mode && sensors.gpu_client_reads.load() == 1;
+        },
+        1200ms);
+    std::this_thread::sleep_for(1150ms);
+    const auto snap = control.snapshot();
+    check(paused && sensors.gpu_meter_calls.load() == 1 && !snap.gpu_temp_fault &&
+              !snap.cpu_temp_fault && !ec.is_auto(1),
+          "intentional idle pause skips GPU metering without counting failures or faulting");
     control.stop();
 }
 
@@ -929,6 +1002,8 @@ int main() {
     test_cpu_power_baseline_survives_read_failures();
     test_cpu_temperature_fault_hands_fans_back_to_auto();
     test_stale_gpu_meter_cannot_enter_idle_pause();
+    test_gpu_temperature_fault_and_restore_failure_are_reported();
+    test_gpu_idle_pause_does_not_count_as_failure();
     test_fan_assist_raises_auxiliary_fan_only();
     test_display_worker_is_visible_only();
 

@@ -21,6 +21,7 @@ constexpr std::size_t kPowerDisplaySamples = kMaxPowerSamples;
 // Keep the last good reading through brief sensor glitches, but never steer the
 // fans on a frozen CPU temperature indefinitely.
 constexpr int kCpuTempFailureLimit = 3;
+constexpr int kGpuTempFailureLimit = 3;
 
 // Process-list queries spawn nvidia-smi even when NVML supplies the GPU meter.
 // While the GPU remains cool and idle, checking every 5 s is frequent enough to
@@ -141,6 +142,74 @@ Snapshot Control::snapshot() const {
     return snap_;
 }
 
+void Control::halt_for_sensor_fault(bool cpu, const char* sensor, int failures) {
+    if (cpu)
+        cpu_fault_.store(true, std::memory_order_release);
+    else
+        gpu_fault_.store(true, std::memory_order_release);
+    {
+        std::lock_guard lock(mu_);
+        if (cpu)
+            snap_.cpu_temp_fault = true;
+        else
+            snap_.gpu_temp_fault = true;
+        snap_.policy = {};
+        ++snapshot_seq_;
+    }
+    data_cv_.notify_all();
+
+    // Wait for both fan threads to acknowledge exit. If one is blocked in an EC
+    // transaction, say so explicitly and keep waiting: setting auto before that
+    // write returns could leave the hardware on the stale manual target.
+    const auto started = std::chrono::steady_clock::now();
+    int warnings = 0;
+    while (fan_exits_.load(std::memory_order_acquire) < 2) {
+        const auto elapsed = std::chrono::steady_clock::now() - started;
+        if (elapsed >= std::chrono::milliseconds(2500) * (warnings + 1)) {
+            ++warnings;
+            errorf("{} fault: waiting for fan threads to finish in-flight writes before final EC auto "
+                   "(fan exits {}/2, {} ms elapsed)",
+                   sensor, fan_exits_.load(std::memory_order_acquire),
+                   static_cast<long long>(
+                       std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    bool all_ok = true;
+    for (int fan = 1; fan <= 2; ++fan) {
+        bool restored = false;
+        for (int attempt = 1; attempt <= 3; ++attempt) {
+            if (ec_.set_auto(fan) == 0) {
+                restored = true;
+                break;
+            }
+            if (attempt < 3)
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        if (!restored) {
+            all_ok = false;
+            errorf("{} fault: fan {} could not be restored to EC auto after 3 attempts",
+                   sensor, fan);
+        }
+    }
+    {
+        std::lock_guard lock(mu_);
+        snap_.auto_restore_failed = !all_ok;
+        ++snapshot_seq_;
+    }
+    data_cv_.notify_all();
+    if (all_ok) {
+        errorf("{} failed {} consecutive reads; software fan control halted and both fans "
+               "restored to EC auto",
+               sensor, failures);
+    } else {
+        errorf("{} failed {} consecutive reads; software fan control halted but EC auto "
+               "restore FAILED for at least one fan",
+               sensor, failures);
+    }
+}
+
 void Control::sampler_loop(std::stop_token stop, bool sample_now) {
     // There is one control law now: curve.toml supplies both the period and the
     // targets. RPM and package power are optional display readouts with
@@ -160,7 +229,7 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
     bool skip_wait = sample_now;
 
     while (!stop.stop_requested() &&
-           !cpu_fault_.load(std::memory_order_acquire)) {
+           !any_sensor_fault()) {
         if (!skip_wait) {
             {
                 std::unique_lock lock(sampler_mu_);
@@ -204,32 +273,9 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
         }
         if (consecutive_cpu_temp_failures_ >= kCpuTempFailureLimit) {
             // A frozen last reading is fine for a brief glitch, never for an
-            // indefinite fan decision. Stop steering first, wake the fan
-            // threads so they exit without another write, then hand both fans
-            // to the EC. The UI timer observes the fault snapshot, joins the
-            // workers and enters a persistent error state until reload.
-            cpu_fault_.store(true, std::memory_order_release);
-            {
-                std::lock_guard lock(mu_);
-                snap_.cpu_temp_fault = true;
-                snap_.policy = {};
-                snap_.fans[0].temp = cpu_temp_now;
-                ++snapshot_seq_;
-            }
-            data_cv_.notify_all();
-            ec_.set_auto(1);
-            ec_.set_auto(2);
-            // Fans may have been in the middle of a write when the latch was
-            // published. Wait for both worker threads to leave, then issue auto
-            // once more so the final hardware state cannot be overwritten.
-            for (int wait = 0; wait < 250 && fan_exits_.load(std::memory_order_acquire) < 2;
-                 ++wait)
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            const int auto1 = ec_.set_auto(1);
-            const int auto2 = ec_.set_auto(2);
-            errorf("CPU temperature failed {} consecutive reads; software fan control halted, "
-                   "EC auto requested (fan1 {}, fan2 {})",
-                   consecutive_cpu_temp_failures_, auto1, auto2);
+            // indefinite fan decision. The shared helper stops steering, waits
+            // for in-flight writes, then restores EC auto with retries.
+            halt_for_sensor_fault(true, "CPU temperature", consecutive_cpu_temp_failures_);
             break;
         }
         if (!want_power)
@@ -283,14 +329,17 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
                     fresh_reading = true;
                     util = m.util_pct;
                     gpu_read_state = TempReadState::Fresh;
+                    consecutive_gpu_temp_failures_ = 0;
                 } else if (st == QueryStatus::Timeout) {
                     // A timeout reuses the last good display values, but it is
                     // NOT a fresh power sample. Never append the cached value to
                     // the GPU power history on a timeout.
                     timeout_now = true;
+                    ++consecutive_gpu_temp_failures_;
                     gpu_read_state = TempReadState::Stale;
                 } else {
                     debug("nvidia-smi query failed; keeping last reading");
+                    ++consecutive_gpu_temp_failures_;
                     gpu_read_state = TempReadState::Stale;
                 }
                 used_real_gpu = have_gpu_;
@@ -317,6 +366,8 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
                     }
                 }
             }
+        } else {
+            consecutive_gpu_temp_failures_ = 0;
         }
 
         if (used_real_gpu && fresh_reading)
@@ -339,6 +390,10 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
             else
                 log("nvidia-smi responding again");
             prev_timeout_ = timeout_now;
+        }
+        if (consecutive_gpu_temp_failures_ >= kGpuTempFailureLimit) {
+            halt_for_sensor_fault(false, "GPU temperature", consecutive_gpu_temp_failures_);
+            break;
         }
 
         // The policy sees unassisted/unforced targets reported by the fan
@@ -431,7 +486,7 @@ void Control::fan_loop(std::stop_token stop, int fan) {
     // controller thread; keep the error visible in the snapshot until a write
     // succeeds.
     while (!stop.stop_requested() &&
-           !cpu_fault_.load(std::memory_order_acquire)) {
+           !any_sensor_fault()) {
         const int result = ec_.set_speed(fan, cur_speed);
         {
             std::lock_guard lock(mu_);
@@ -444,7 +499,7 @@ void Control::fan_loop(std::stop_token stop, int fan) {
         data_cv_.wait_for(lock, stop, std::chrono::seconds(1), [] { return false; });
     }
     if (stop.stop_requested() ||
-        cpu_fault_.load(std::memory_order_acquire))
+        any_sensor_fault())
         return;
     {
         std::lock_guard lock(mu_);
@@ -462,7 +517,7 @@ void Control::fan_loop(std::stop_token stop, int fan) {
     std::optional<std::chrono::milliseconds> periodic_wait;
 
     while (!stop.stop_requested() &&
-           !cpu_fault_.load(std::memory_order_acquire)) {
+           !any_sensor_fault()) {
         FanInput in;
         PolicyOutput policy;
         bool woken_by_sample = false;
@@ -476,7 +531,7 @@ void Control::fan_loop(std::stop_token stop, int fan) {
                 data_cv_.wait(lock, stop, new_sample);
             if (stop.stop_requested())
                 break;
-            if (cpu_fault_.load(std::memory_order_acquire))
+            if (any_sensor_fault())
                 break;
             woken_by_sample = snapshot_seq_ != seen_seq;
             seen_seq = snapshot_seq_;

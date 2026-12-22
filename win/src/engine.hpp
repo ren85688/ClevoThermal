@@ -33,6 +33,9 @@ public:
     void stop();
 
     bool running() const { return running_; }
+    // Result of the most recent hand-back to EC auto while stopping a running
+    // engine. False means both fans accepted auto (or no stop has run yet).
+    bool auto_restore_failed() const { return auto_restore_failed_; }
     Snapshot snapshot() const;
     const Config* config() const { return running_ || cfg_loaded_ ? &cfg_ : nullptr; }
     std::string backend() const { return backend_; }
@@ -50,6 +53,7 @@ private:
     Curves curves_{};
     bool cfg_loaded_ = false;
     bool running_ = false;
+    bool auto_restore_failed_ = false;
     // Kept after stop() so the window can still show what the fans were doing
     // and which backend was in use while it displays the paused state.
     Snapshot last_snap_{};
