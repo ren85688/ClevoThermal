@@ -13,6 +13,7 @@ namespace cfc {
 enum class Level { Norm, Debug };
 
 void init_log(const std::string& path);
+void shutdown_log();
 void set_level(Level lv);
 Level level();
 bool debug_enabled();

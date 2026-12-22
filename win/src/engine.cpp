@@ -88,12 +88,18 @@ bool Engine::start(const std::string& config_path, std::string* err) {
     return true;
 }
 
-bool Engine::update_curves(const Curves& curves, std::string* err) {
+bool Engine::update_curves(const Curves& curves, std::string* err, bool rearm_force_cooling) {
     if (!running_ || !control_) {
         if (err)
             *err = "engine is not running";
         return false;
     }
+    // Switching from curve mode to the original power law needs a working CPU
+    // package-energy counter. Validate before stopping the old workers so a
+    // driverless temperature backend cannot accidentally enter config-law mode.
+    if (!control_->validate_mode(curves.enabled, err))
+        return false;
+    const Curves previous = curves_;
     // Curve-only settings do not require reopening sensors, releasing the EC
     // to auto, or rebuilding Control's power histories. Stop the workers,
     // replace the shared Curves object, reset only transient rule latches, then
@@ -101,7 +107,7 @@ bool Engine::update_curves(const Curves& curves, std::string* err) {
     control_->stop();
     curves_ = curves;
     curve_mode_ = curves_.enabled;
-    control_->prepare_for_curves_update();
+    control_->prepare_for_curves_update(previous.fan_assist, rearm_force_cooling);
     control_->start(true);
     logf("fan settings updated in place ({} mode)", curve_mode_ ? "curve" : "config law");
     return true;

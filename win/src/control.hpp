@@ -25,6 +25,7 @@ struct FanInput {
     int speed = 0; // percent, last duty written
     int rpm = 0;   // measured
     int base_target = 0; // unassisted/unforced target; feeds Fan Assist, not its output
+    bool write_error = false; // last EC write failed and no later write has succeeded
 
     // Curve mode (curve.toml): the temperature -> speed table that applies to
     // this fan, and the duty it selects right now. curve is null when the curve
@@ -46,13 +47,17 @@ public:
 
     // Opens the CPU sensors. Called before any worker starts; false is fatal.
     bool probe(std::string* err);
+    // Checks whether a proposed mode can be controlled safely with the already
+    // opened sensors. Config-law mode needs the CPU package energy counter.
+    bool validate_mode(bool curve_enabled, std::string* err);
 
     // Carry cached display values and last applied duties across a hot config
     // update. Call only while stopped and before start().
     void seed_snapshot(const Snapshot& previous);
-    // Keep the current readings/history/duties but discard transient curve and
-    // policy latches before restarting in-place with updated Curves settings.
-    void prepare_for_curves_update();
+    // Keep readings/history/duties and preserve Force Cooling when it is still
+    // enabled. Only rule families whose configuration changed are reset.
+    void prepare_for_curves_update(const FanAssistConfig& previous_assist,
+                                   bool rearm_force_cooling = false);
     // sample_now publishes one sample without waiting a full interval; used
     // after a hot settings update so new rules take effect promptly.
     void start(bool sample_now = false);
@@ -90,6 +95,7 @@ private:
     double last_gpu_power_ = 0.0;
     bool have_gpu_ = false;
     int last_cpu_temp_ = 0;
+    bool energy_counter_available_ = false;
 
     bool logged_gpu_mode_ = false;
     bool prev_gpu_active_ = false;

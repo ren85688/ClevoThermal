@@ -48,12 +48,16 @@ bool Control::probe(std::string* err) {
             *err = "CPU temperature is unavailable; refusing to control the fans";
         return false;
     }
+    energy_counter_available_ = sensors_.cpu_energy_uj().has_value();
+    return validate_mode(curves_ != nullptr && curves_->enabled, err);
+}
+
+bool Control::validate_mode(bool curve_enabled, std::string* err) {
     // The curve mode only needs temperatures; the package energy counter is
     // used by the power-based law and by the power display. A driverless
     // temperature source (EC via WMI) has no MSR, so the counter is optional
     // when the curve is in charge.
-    const bool curve_mode = curves_ != nullptr && curves_->enabled;
-    if (!curve_mode && !sensors_.cpu_energy_uj()) {
+    if (!curve_enabled && !energy_counter_available_) {
         if (err)
             *err = "CPU package energy counter is unavailable; refusing to control the fans";
         return false;
@@ -80,14 +84,39 @@ void Control::seed_snapshot(const Snapshot& previous) {
     seeded_ = true;
 }
 
-void Control::prepare_for_curves_update() {
-    fan_policy_.reset();
+void Control::prepare_for_curves_update(const FanAssistConfig& previous_assist,
+                                        bool rearm_force_cooling) {
     for (int i = 0; i < 2; ++i) {
         have_curve_temp_[i] = false;
         have_curve_target_[i] = false;
     }
     std::lock_guard lock(mu_);
-    snap_.policy = {};
+    const bool assist_enabled = curves_ && curves_->fan_assist.enabled;
+    if (!assist_enabled || !(previous_assist == curves_->fan_assist)) {
+        fan_policy_.reset_assist();
+        snap_.policy.assist_add[0] = 0;
+        snap_.policy.assist_add[1] = 0;
+        snap_.policy.assist_active[0] = false;
+        snap_.policy.assist_active[1] = false;
+    }
+    const bool force_enabled = curves_ && curves_->force_cooling.enabled;
+    if (rearm_force_cooling) {
+        // A finished/cancelled request remains enabled=true in the running
+        // snapshot until the UI persists the off state. A new click is a new
+        // manual request even when both the old runtime flag and the new config
+        // read true, so explicitly clear the completed latch before re-checking.
+        fan_policy_.reset_force_cooling();
+        snap_.policy.force_cooling = false;
+        snap_.policy.force_cooling_finished = false;
+    }
+    const bool keep_force =
+        force_enabled && (snap_.policy.force_cooling || snap_.policy.force_cooling_finished);
+    if (!keep_force)
+        fan_policy_.reset_force_cooling();
+    if (!force_enabled) {
+        snap_.policy.force_cooling = false;
+        snap_.policy.force_cooling_finished = false;
+    }
     seeded_ = true;
 }
 
@@ -211,6 +240,15 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
         TempReadState gpu_read_state = TempReadState::Absent;
 
         if (sensors_.gpu_present()) {
+            const bool force_monitoring = curves_ && curves_->force_cooling.enabled;
+            if (force_monitoring && pause_until_ns_) {
+                // Idle pausing freezes the last low GPU reading. That is unsafe
+                // for the Force Cooling exit test if a workload starts during
+                // the pause, so keep GPU metering live while the manual request
+                // is enabled.
+                pause_until_ns_.reset();
+                log("Force Cooling enabled: resuming nvidia-smi metering");
+            }
             const bool pausing = pause_until_ns_.has_value() && now_ns < *pause_until_ns_;
             if (!pausing && pause_until_ns_) {
                 pause_until_ns_.reset();
@@ -235,11 +273,10 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
                     util = m.util_pct;
                     gpu_read_state = TempReadState::Fresh;
                 } else if (st == QueryStatus::Timeout) {
-                    // A timeout is a late reading, not a broken one: this cycle
-                    // reuses the last good values.
+                    // A timeout reuses the last good display values, but it is
+                    // NOT a fresh power sample. Never append the cached value to
+                    // the GPU power history on a timeout.
                     timeout_now = true;
-                    if (have_gpu_)
-                        fresh_reading = true;
                     gpu_read_state = TempReadState::Stale;
                 } else {
                     debug("nvidia-smi query failed; keeping last reading");
@@ -252,7 +289,7 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
                 const bool clients_due =
                     !last_gpu_clients_check_ns_ ||
                     now_ns - *last_gpu_clients_check_ns_ >= kGpuClientsCheckIntervalNs;
-                if (used_real_gpu && cfg_.gpu_detect.enabled &&
+                if (used_real_gpu && !force_monitoring && cfg_.gpu_detect.enabled &&
                     last_gpu_temp_ < cfg_.gpu_detect.sleep_temp && util == 0 && clients_due) {
                     last_gpu_clients_check_ns_ = now_ns;
                     GpuProcList procs{};
@@ -285,8 +322,8 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
 
         if (timeout_now != prev_timeout_) {
             if (timeout_now)
-                errorf("nvidia-smi exceeded the {} s timeout; GPU data falls back to the last "
-                       "good reading this cycle",
+                errorf("nvidia-smi exceeded the {} s timeout (meter or process query); "
+                       "using last good GPU data where needed",
                        kNvidiaSmiTimeoutMs / 1000);
             else
                 log("nvidia-smi responding again");
@@ -359,6 +396,8 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
             next.fans[1].speed = snap_.fans[1].speed;
             next.fans[0].base_target = snap_.fans[0].base_target;
             next.fans[1].base_target = snap_.fans[1].base_target;
+            next.fans[0].write_error = snap_.fans[0].write_error;
+            next.fans[1].write_error = snap_.fans[1].write_error;
             snap_ = next;
             ++snapshot_seq_;
         }
@@ -380,10 +419,24 @@ void Control::fan_loop(std::stop_token stop, int fan) {
         seen_seq = snapshot_seq_ > 0 ? snapshot_seq_ - 1 : 0;
     }
 
-    if (ec_.set_speed(fan, cur_speed) != 0) {
-        errorf("fan {}: cannot apply the initial speed; fan thread stopped", fan);
-        return;
+    // Initialisation uses the same backoff-and-retry policy as runtime writes.
+    // An EC that is momentarily resetting must not permanently kill the fan
+    // controller thread; keep the error visible in the snapshot until a write
+    // succeeds.
+    while (!stop.stop_requested()) {
+        const int result = ec_.set_speed(fan, cur_speed);
+        {
+            std::lock_guard lock(mu_);
+            snap_.fans[index].write_error = result != 0;
+        }
+        if (result == 0)
+            break;
+        errorf("fan {}: initial EC write failed; retrying in 1 s", fan);
+        std::unique_lock lock(mu_);
+        data_cv_.wait_for(lock, stop, std::chrono::seconds(1), [] { return false; });
     }
+    if (stop.stop_requested())
+        return;
     {
         std::lock_guard lock(mu_);
         snap_.fans[index].speed = cur_speed;
@@ -518,10 +571,22 @@ void Control::fan_loop(std::stop_token stop, int fan) {
             // outage longer; back off for a second and try the same target again.
             if (ec_.set_speed(fan, target) == 0) {
                 cur_speed = target;
+                std::lock_guard lock(mu_);
+                snap_.fans[index].write_error = false;
             } else {
                 write_pause_until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+                {
+                    std::lock_guard lock(mu_);
+                    snap_.fans[index].write_error = true;
+                }
                 errorf("fan {}: EC write failed, backing off 1 s (temp {})", fan, in.temp);
             }
+        } else if (target == cur_speed) {
+            // A previous target write may have failed, but the current desired
+            // speed is the duty that is already applied. No retry is pending and
+            // the controller is healthy again.
+            std::lock_guard lock(mu_);
+            snap_.fans[index].write_error = false;
         }
 
         {

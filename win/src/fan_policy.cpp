@@ -44,8 +44,16 @@ bool valid_force_cooling(const ForceCoolingConfig& c) {
 }
 
 void FanPolicy::reset() {
+    reset_assist();
+    reset_force_cooling();
+}
+
+void FanPolicy::reset_assist() {
     cpu_to_gpu_ = {};
     gpu_to_cpu_ = {};
+}
+
+void FanPolicy::reset_force_cooling() {
     force_active_ = false;
     force_completed_ = false;
 }
@@ -67,14 +75,14 @@ PolicyOutput FanPolicy::evaluate(const FanAssistConfig& assist, const ForceCooli
         const bool gpu_fresh = in.gpu_state == TempReadState::Fresh;
         const bool hot = (cpu_fresh && in.cpu_temp >= force.target_temp) ||
                          (gpu_fresh && in.gpu_temp >= force.target_temp);
-        // Fresh evidence of both sides being cool. A missing reading is not
-        // cold; an absent GPU is ignored and an idle-paused GPU's last low
-        // reading is usable.
+        // Fresh evidence of both sides being cool. A missing or idle-paused GPU
+        // reading is not cold for this safety override: during idle pausing the
+        // cached GPU value can be stale if a workload starts again. The sampler
+        // resumes GPU metering while Force Cooling is enabled.
         const bool cpu_below = cpu_fresh && in.cpu_temp < force.target_temp;
         bool gpu_below = true;
         if (in.gpu_state != TempReadState::Absent) {
-            gpu_below = (in.gpu_state == TempReadState::Fresh ||
-                         in.gpu_state == TempReadState::IdleKnown) &&
+            gpu_below = in.gpu_state == TempReadState::Fresh &&
                         in.gpu_temp < force.target_temp;
         }
         const bool both_below = cpu_below && gpu_below;

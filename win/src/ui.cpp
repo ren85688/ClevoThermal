@@ -27,12 +27,18 @@
 #include <uxtheme.h>
 
 #include <array>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cwchar>
 #include <filesystem>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <stop_token>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -40,7 +46,7 @@ namespace {
 constexpr wchar_t kClassName[] = L"CfcMainWnd";
 constexpr wchar_t kSimClassName[] = L"CfcMainWndSim";
 constexpr wchar_t kAppName[] = L"Clevo 风扇控制";
-constexpr wchar_t kAppVersion[] = L"2.15.0";
+constexpr wchar_t kAppVersion[] = L"2.16.0";
 constexpr wchar_t kTaskName[] = L"ClevoFanControl";
 constexpr wchar_t kMutexName[] = L"ClevoFanControl.Win.3";
 constexpr wchar_t kSimMutexName[] = L"ClevoFanControl.Win.3.Sim";
@@ -49,6 +55,7 @@ constexpr UINT WM_TRAY = WM_APP + 1;
 constexpr UINT WM_START_ENGINE = WM_APP + 2;
 constexpr UINT WM_SHOW_WINDOW = WM_APP + 3;
 constexpr UINT WM_SCREENSHOT = WM_APP + 4;
+constexpr UINT WM_CURVE_UPDATED = WM_APP + 5;
 
 // Control IDs.
 constexpr int ID_PAUSE = 1001;
@@ -122,9 +129,30 @@ RECT g_assist_rect{};
 RECT g_force_rect{};
 bool g_fan_assist_enabled = false;
 bool g_force_cooling_enabled = false;
+bool g_force_cooling_persist_pending = false;
+ULONGLONG g_force_cooling_retry_at = 0;
 bool g_pcie_wanted = false;
 bool g_pcie_restore_scheduled = false;
 HWND g_tooltip = nullptr;
+
+// Curves/policy hot updates run off the UI thread because stopping a sampler
+// may have to wait for a blocking nvidia-smi query. Only the newest queued
+// settings are applied; the UI paints optimistically and reverts if rejected.
+struct PendingCurveUpdate {
+    cfc::Curves curves;
+    bool rearm_force_cooling = false;
+};
+std::mutex g_curve_update_mu;
+std::condition_variable g_curve_update_cv;
+std::jthread g_curve_update_worker;
+std::atomic<HWND> g_curve_notify_window{nullptr};
+std::optional<PendingCurveUpdate> g_curve_update_request;
+std::uint64_t g_curve_update_request_gen = 0;
+std::uint64_t g_curve_update_done_gen = 0;
+bool g_curve_update_busy = false;
+bool g_curve_update_result_ready = false;
+bool g_curve_update_result_ok = true;
+std::string g_curve_update_result_error;
 
 struct Layout {
     RECT cpu;
@@ -535,6 +563,8 @@ void paint(HDC dc, const RECT& rc) {
     const cfc::DisplaySnapshot display =
         g_display ? g_display->snapshot() : cfc::DisplaySnapshot{};
     const bool running = g_engine.running() && !g_error && !g_starting;
+    const bool write_error =
+        running && (snap.fans[0].write_error || snap.fans[1].write_error);
     const bool forced = running && snap.policy.force_cooling;
     const bool assisted =
         running && !forced && (snap.policy.assist_active[0] || snap.policy.assist_active[1]);
@@ -544,11 +574,14 @@ void paint(HDC dc, const RECT& rc) {
     const std::wstring status = g_starting   ? L"启动中…"
                                 : g_error    ? L"错误"
                                 : g_paused   ? L"已暂停"
+                                : write_error ? L"控制异常"
                                 : forced     ? L"强制冷却"
                                 : assisted   ? L"联动辅助"
                                              : L"运行中";
     const COLORREF pill =
-        g_error ? kRed : (g_paused || g_starting) ? kMuted : forced ? kOrange : assisted ? kAccent : kGreen;
+        g_error || write_error ? kRed
+                               : (g_paused || g_starting) ? kMuted
+                                                         : forced ? kOrange : assisted ? kAccent : kGreen;
     const int pill_w = s(88);
     RECT pill_rect{rc.right - s(20) - pill_w, s(20), rc.right - s(20), s(46)};
     fill_round(dc, pill_rect, s(13), pill, pill);
@@ -575,6 +608,8 @@ void paint(HDC dc, const RECT& rc) {
             footer += L" / " + temp;
         footer += g_engine.curve_mode() ? L" · 曲线调速"
                                         : L" · 原始算法";
+        if (write_error)
+            footer += L" · 风扇写入失败，重试中";
         if (forced)
             footer += L" · 强制冷却中";
         else if (assisted)
@@ -583,7 +618,8 @@ void paint(HDC dc, const RECT& rc) {
         if (g_paused)
             footer += L" · 已暂停";
     }
-    draw_text(dc, footer, g_layout.footer, g_font_small, g_error ? kRed : kMuted,
+    draw_text(dc, footer, g_layout.footer, g_font_small,
+              g_error || write_error ? kRed : kMuted,
               DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
 
     const std::wstring signature = std::wstring(L"浮生如梦三千 · v") + kAppVersion;
@@ -671,7 +707,9 @@ void tray_update(HWND hwnd) {
     else if (g_paused || !g_engine.running())
         tip = L"Clevo 风扇控制：已暂停";
     else {
-        const wchar_t* state = snap.policy.force_cooling
+        const wchar_t* state =
+            (snap.fans[0].write_error || snap.fans[1].write_error) ? L"控制异常 · "
+            : snap.policy.force_cooling
                                    ? L"强制冷却 · "
                                    : (snap.policy.assist_active[0] || snap.policy.assist_active[1])
                                          ? L"联动辅助 · "
@@ -755,7 +793,113 @@ void start_engine(HWND hwnd) {
     ::InvalidateRect(hwnd, nullptr, FALSE);
 }
 
+void sync_curve_ui_settings(HWND hwnd, const cfc::Curves& curves) {
+    g_show_rpm = curves.show_rpm;
+    g_show_power = curves.show_power;
+    g_show_pch = curves.show_pch;
+    g_show_disk = curves.show_disk;
+    g_fan_assist_enabled = curves.fan_assist.enabled;
+    g_force_cooling_enabled = curves.force_cooling.enabled;
+    if (!curves.force_cooling.enabled) {
+        g_force_cooling_persist_pending = false;
+        g_force_cooling_retry_at = 0;
+    }
+    if (g_display)
+        g_display->configure(curves);
+    resize_for_mode(hwnd);
+    ::InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+void curve_update_worker(std::stop_token stop) {
+    for (;;) {
+        cfc::Curves next;
+        std::uint64_t generation = 0;
+        bool rearm = false;
+        {
+            std::unique_lock lock(g_curve_update_mu);
+            g_curve_update_cv.wait(lock, [&] {
+                return stop.stop_requested() || g_curve_update_request.has_value();
+            });
+            if (stop.stop_requested())
+                return;
+            next = std::move(g_curve_update_request->curves);
+            rearm = g_curve_update_request->rearm_force_cooling;
+            g_curve_update_request.reset();
+            generation = g_curve_update_request_gen;
+            g_curve_update_busy = true;
+        }
+        std::string why;
+        const bool ok = g_engine.update_curves(next, &why, rearm);
+        {
+            std::lock_guard lock(g_curve_update_mu);
+            g_curve_update_busy = false;
+            g_curve_update_done_gen = generation;
+            g_curve_update_result_ok = ok;
+            g_curve_update_result_error = std::move(why);
+            g_curve_update_result_ready = true;
+        }
+        if (HWND hwnd = g_curve_notify_window.load())
+            ::PostMessageW(hwnd, WM_CURVE_UPDATED, 0, 0);
+    }
+}
+
+void ensure_curve_update_worker() {
+    if (!g_curve_update_worker.joinable())
+        g_curve_update_worker = std::jthread(curve_update_worker);
+}
+
+void poll_curve_update_result(HWND hwnd) {
+    bool failed = false;
+    std::string why;
+    {
+        std::lock_guard lock(g_curve_update_mu);
+        if (!g_curve_update_result_ready || g_curve_update_busy ||
+            g_curve_update_request.has_value() ||
+            g_curve_update_done_gen != g_curve_update_request_gen)
+            return;
+        g_curve_update_result_ready = false;
+        failed = !g_curve_update_result_ok;
+        why = g_curve_update_result_error;
+    }
+    if (!failed)
+        return;
+    // Engine::update_curves validates before changing anything, so the running
+    // Control still uses its previous mode/settings. Restore the just-saved
+    // curve.toml and the displayed switches to that still-running state.
+    cfc::errorf("curve settings update rejected: {}", why);
+    const cfc::Curves current = g_engine.curves();
+    if (!cfc::save_curves(cfc::to_utf8(g_curve_path), current))
+        cfc::errorf("could not restore curve.toml after rejected update");
+    sync_curve_ui_settings(hwnd, current);
+    const std::wstring message = L"设置未应用，已保留原来的控制模式。\n\n" + cfc::to_utf16(why);
+    ::MessageBoxW(hwnd, message.c_str(), kAppName, MB_ICONWARNING | MB_OK);
+}
+
+// Only explicit pause/reload/exit wait for an in-flight hot update. Ordinary
+// setting changes never block the UI on a long GPU sensor query.
+void finish_curve_updates(HWND hwnd) {
+    if (g_curve_update_worker.joinable()) {
+        std::unique_lock lock(g_curve_update_mu);
+        g_curve_update_cv.wait(lock, [&] {
+            return !g_curve_update_busy && !g_curve_update_request.has_value();
+        });
+    }
+    poll_curve_update_result(hwnd);
+}
+
+void stop_curve_update_worker() {
+    if (!g_curve_update_worker.joinable())
+        return;
+    {
+        std::lock_guard lock(g_curve_update_mu);
+        g_curve_update_worker.request_stop();
+    }
+    g_curve_update_cv.notify_all();
+    g_curve_update_worker.join();
+}
+
 void toggle_pause(HWND hwnd) {
+    finish_curve_updates(hwnd);
     if (g_paused) {
         start_engine(hwnd);
     } else {
@@ -769,29 +913,29 @@ void toggle_pause(HWND hwnd) {
 }
 
 void reload_config(HWND hwnd) {
+    finish_curve_updates(hwnd);
     g_engine.stop();
     start_engine(hwnd);
 }
 
 // Curve/assist/force settings only need a rules update. Keep the backend,
-// cached temperatures and current fan duties in place instead of releasing the
-// fans to EC auto and restarting from the 20% initial duty.
+// cached temperatures and current fan duties in place, and perform the join
+// that may wait on a sensor query on the worker thread rather than the UI.
 void apply_curve_settings(HWND hwnd, const cfc::Curves& curves) {
-    g_show_rpm = curves.show_rpm;
-    g_show_power = curves.show_power;
-    g_show_pch = curves.show_pch;
-    g_show_disk = curves.show_disk;
-    g_fan_assist_enabled = curves.fan_assist.enabled;
-    g_force_cooling_enabled = curves.force_cooling.enabled;
-    if (g_display)
-        g_display->configure(curves);
-    std::string err;
-    if (!g_engine.running() || !g_engine.update_curves(curves, &err)) {
+    if (!g_engine.running()) {
         reload_config(hwnd);
         return;
     }
-    resize_for_mode(hwnd);
-    ::InvalidateRect(hwnd, nullptr, FALSE);
+    ensure_curve_update_worker();
+    const bool rearm_force = curves.force_cooling.enabled && !g_force_cooling_enabled;
+    sync_curve_ui_settings(hwnd, curves);
+    {
+        std::lock_guard lock(g_curve_update_mu);
+        g_curve_update_request = PendingCurveUpdate{curves, rearm_force};
+        ++g_curve_update_request_gen;
+        g_curve_update_result_ready = false;
+    }
+    g_curve_update_cv.notify_one();
 }
 
 // Force Cooling is a manual request. The policy reports it finished when an
@@ -802,21 +946,31 @@ void persist_finished_force_cooling(HWND hwnd) {
     if (!g_force_cooling_enabled)
         return;
     const auto snap = g_engine.snapshot();
-    if (!snap.policy.force_cooling_finished)
+    if (!g_force_cooling_persist_pending && !snap.policy.force_cooling_finished)
         return;
+    const ULONGLONG now = ::GetTickCount64();
+    if (g_force_cooling_persist_pending && now < g_force_cooling_retry_at)
+        return;
+    const auto fail_retry = [&](const char* message) {
+        g_force_cooling_persist_pending = true;
+        g_force_cooling_retry_at = now + 5000;
+        cfc::errorf("{}; retrying in 5 s", message);
+    };
     auto curves = cfc::load_curves(cfc::to_utf8(g_curve_path));
     if (!curves) {
-        g_force_cooling_enabled = false;
-        cfc::errorf("Force Cooling finished, but curve.toml could not be read");
-        ::InvalidateRect(hwnd, nullptr, FALSE);
+        fail_retry("Force Cooling finished, but curve.toml could not be read");
         return;
     }
     if (curves->force_cooling.enabled) {
         curves->force_cooling.enabled = false;
-        if (!cfc::save_curves(cfc::to_utf8(g_curve_path), *curves))
-            cfc::errorf("Force Cooling finished, but curve.toml could not be saved");
+        if (!cfc::save_curves(cfc::to_utf8(g_curve_path), *curves)) {
+            fail_retry("Force Cooling finished, but curve.toml could not be saved");
+            return;
+        }
     }
     g_force_cooling_enabled = false;
+    g_force_cooling_persist_pending = false;
+    g_force_cooling_retry_at = 0;
     cfc::log("Force Cooling finished/cancelled: CPU and GPU are both below target");
     ::InvalidateRect(hwnd, nullptr, FALSE);
 }
@@ -904,6 +1058,8 @@ void toggle_autostart(HWND hwnd, bool on) {
 }
 
 void shutdown_app(HWND hwnd) {
+    finish_curve_updates(hwnd);
+    stop_curve_update_worker();
     g_engine.stop();
     tray_remove(hwnd);
     ::DestroyWindow(hwnd);
@@ -917,6 +1073,10 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_tray_added = false;
         g_tray_attempts = 0;
         tray_add(hwnd);
+        return 0;
+    }
+    if (msg == WM_CURVE_UPDATED) {
+        poll_curve_update_result(hwnd);
         return 0;
     }
 
@@ -987,6 +1147,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         tray_add(hwnd);
         g_taskbar_created = ::RegisterWindowMessageW(L"TaskbarCreated");
         g_main_window = hwnd;
+        g_curve_notify_window.store(hwnd);
         g_kbd_hook = ::SetWindowsHookExW(WH_KEYBOARD_LL, low_level_keyboard, nullptr, 0);
         if (!g_kbd_hook)
             cfc::errorf("keyboard hook failed: {}", ::GetLastError());
@@ -1053,6 +1214,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         // and updates the tray tooltip; it never calls hardware/system sensors.
         {
             static int ticks = 0;
+            poll_curve_update_result(hwnd);
             persist_finished_force_cooling(hwnd);
             const bool visible = ::IsWindowVisible(hwnd) != FALSE;
             if (g_display)
@@ -1242,12 +1404,16 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_ENDSESSION:
-        if (wp) // system is really shutting down: hand the fans back
+        if (wp) { // system is really shutting down: hand the fans back
+            finish_curve_updates(hwnd);
+            stop_curve_update_worker();
             g_engine.stop();
+        }
         return 0;
 
     case WM_DESTROY:
         ::KillTimer(hwnd, 1);
+        g_curve_notify_window.store(nullptr);
         if (g_kbd_hook) {
             ::UnhookWindowsHookEx(g_kbd_hook);
             g_kbd_hook = nullptr;
@@ -1381,6 +1547,7 @@ int run_probe() {
 
     ::MessageBoxW(nullptr, report.c_str(), kAppName, MB_ICONINFORMATION | MB_OK);
     cfc::pch::shutdown();
+    cfc::shutdown_log();
     return 0;
 }
 
@@ -1468,6 +1635,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
                                   rc.bottom - rc.top, nullptr, nullptr, inst, nullptr);
     if (!hwnd) {
         ::MessageBoxW(nullptr, L"无法创建主窗口。", kAppName, MB_ICONERROR | MB_OK);
+        cfc::shutdown_log();
         return 1;
     }
 
@@ -1483,10 +1651,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
         ::DispatchMessageW(&msg);
     }
 
+    stop_curve_update_worker();
     g_engine.stop();
     if (g_display)
         g_display->stop();
     cfc::pch::shutdown();
+    cfc::shutdown_log();
     if (mutex)
         ::CloseHandle(mutex);
     return 0;

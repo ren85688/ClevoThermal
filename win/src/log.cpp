@@ -1,6 +1,7 @@
 #include "log.hpp"
 #include "platform.hpp"
 
+#include <atomic>
 #include <ctime>
 
 namespace cfc {
@@ -8,7 +9,7 @@ namespace {
 
 std::mutex g_mu;
 std::FILE* g_file = nullptr;
-Level g_level = Level::Norm;
+std::atomic<Level> g_level_atomic{Level::Norm};
 std::string g_last;
 
 // Rotation keeps the log from growing without bound in a tray app that can run
@@ -44,16 +45,23 @@ void init_log(const std::string& path) {
 }
 
 void set_level(Level lv) {
-    std::lock_guard lock(g_mu);
-    g_level = lv;
+    g_level_atomic.store(lv, std::memory_order_release);
 }
 
-Level level() {
-    std::lock_guard lock(g_mu);
-    return g_level;
+Level level() { return g_level_atomic.load(std::memory_order_acquire); }
+
+bool debug_enabled() {
+    return g_level_atomic.load(std::memory_order_relaxed) == Level::Debug;
 }
 
-bool debug_enabled() { return level() == Level::Debug; }
+void shutdown_log() {
+    std::lock_guard lock(g_mu);
+    if (g_file) {
+        std::fflush(g_file);
+        std::fclose(g_file);
+        g_file = nullptr;
+    }
+}
 
 void log_line(const char* kind, std::string_view msg) {
     char ts[32]{};
@@ -67,7 +75,11 @@ void log_line(const char* kind, std::string_view msg) {
     g_last.assign(msg);
     if (g_file) {
         std::fprintf(g_file, "%s\n", line.c_str());
-        std::fflush(g_file);
+        // INFO/DBG stay in the stdio buffer. Errors hit the disk immediately so
+        // a crash or forced shutdown still leaves the relevant line behind;
+        // shutdown_log() flushes normal lines on a clean exit.
+        if (kind[0] == 'E')
+            std::fflush(g_file);
     }
     ::OutputDebugStringA(line.c_str());
     ::OutputDebugStringA("\n");

@@ -149,14 +149,19 @@ public:
     }
 
     std::optional<std::uint64_t> cpu_energy_uj() override {
+        if (!energy_available.load())
+            return std::nullopt;
         return energy.fetch_add(2'000'000ULL) + 2'000'000ULL;
     }
 
     bool gpu_present() const override { return gpu_is_present.load(); }
 
     cfc::QueryStatus gpu_meter(cfc::GpuMeter* out) override {
+        ++gpu_meter_calls;
+        if (gpu_meter_timeout.load())
+            return cfc::QueryStatus::Timeout;
         out->temp_c = gpu_temp.load();
-        out->power_w = 20.0;
+        out->power_w = gpu_power.load();
         out->util_pct = gpu_util.load();
         return cfc::QueryStatus::Ok;
     }
@@ -179,6 +184,10 @@ public:
     std::atomic<bool> gpu_clients_in_use{true};
     std::atomic<int> cpu_reads{0};
     std::atomic<int> gpu_client_reads{0};
+    std::atomic<int> gpu_meter_calls{0};
+    std::atomic<bool> gpu_meter_timeout{false};
+    std::atomic<double> gpu_power{20.0};
+    std::atomic<bool> energy_available{true};
     std::atomic<std::uint64_t> energy{0};
 };
 
@@ -443,7 +452,7 @@ void test_curve_hot_update_keeps_snapshot_and_duties() {
     const auto gpu_history_before = ec.history(2).size();
     curves.cpu.points = {{0, 70}, {100, 70}};
     curves.gpu.points = {{0, 50}, {100, 50}};
-    control.prepare_for_curves_update();
+    control.prepare_for_curves_update(curves.fan_assist);
     const auto cached = control.snapshot();
     check(cached.fans[0].temp == 55 && cached.fans[1].temp == 55 &&
               cached.fans[0].speed == 60 && cached.fans[1].speed == 45,
@@ -473,6 +482,228 @@ void test_curve_hot_update_keeps_snapshot_and_duties() {
     check(seeded.fans[0].temp == 55 && seeded.fans[1].temp == 55 &&
               seeded.fans[0].speed == 60 && seeded.fans[1].speed == 45,
           "new Control seeds cached temperatures and duties across a full reload");
+}
+
+void test_hot_update_preserves_active_force_cooling() {
+    const auto cfg = make_config(200);
+    auto curves = cfc::default_curves();
+    curves.enabled = true;
+    curves.interval_sec = 1;
+    curves.rate_limit = false;
+    curves.show_rpm = false;
+    curves.show_power = false;
+    curves.force_cooling.enabled = true;
+    curves.force_cooling.target_temp = 60;
+
+    FakeEc ec;
+    FakeSensors sensors;
+    sensors.cpu_temp = 70;
+    cfc::Control control(cfg, ec, sensors, &curves);
+    std::string err;
+    check(control.probe(&err), "probe for Force Cooling hot-update preservation");
+    control.start(true);
+    const bool active = wait_until(
+        [&] {
+            const auto snap = control.snapshot();
+            return snap.policy.force_cooling && snap.fans[0].speed == 100 &&
+                   snap.fans[1].speed == 100;
+        },
+        1500ms);
+    check(active, "hot-update preservation starts from an active Force Cooling run");
+
+    const auto previous_assist = curves.fan_assist;
+    control.stop();
+    // Change unrelated curve points only, as the curve editor does on save.
+    curves.cpu.points = {{0, 55}, {100, 55}};
+    control.prepare_for_curves_update(previous_assist);
+    check(control.snapshot().policy.force_cooling &&
+              !control.snapshot().policy.force_cooling_finished,
+          "ordinary curve update preserves the active Force Cooling latch");
+    const auto before = ec.history(1).size();
+    control.start(true);
+    const bool resampled = wait_until(
+        [&] {
+            const auto snap = control.snapshot();
+            return snap.policy.force_cooling && snap.fans[0].base_target == 55;
+        },
+        1500ms);
+    const auto after = ec.history(1);
+    check(resampled && ec.speed(1) == 100 &&
+              std::all_of(after.begin() + before, after.end(),
+                          [](int speed) { return speed == 100; }),
+          "new curve is evaluated while the active override keeps both fans at 100%");
+
+    // Actually disabling Force Cooling in the new settings must clear its latch.
+    control.stop();
+    curves.force_cooling.enabled = false;
+    control.prepare_for_curves_update(previous_assist);
+    check(!control.snapshot().policy.force_cooling &&
+              !control.snapshot().policy.force_cooling_finished,
+          "disabling Force Cooling clears its latch on the hot update");
+    control.start(true);
+    const bool released = wait_until([&] { return ec.speed(1) == 55; }, 1500ms);
+    check(released && !control.snapshot().policy.force_cooling,
+          "disabled Force Cooling returns to the new curve target");
+    control.stop();
+
+    // Regression for re-arming after an auto-finished run. The UI persists the
+    // off state, but the still-running Engine keeps its runtime copy enabled
+    // until the next hot update. A fresh manual click must clear the completed
+    // latch even though both runtime and new request read enabled=true.
+    curves.force_cooling.enabled = true;
+    sensors.cpu_temp = 70;
+    control.start(true);
+    const bool active_again = wait_until(
+        [&] { return control.snapshot().policy.force_cooling; }, 1500ms);
+    check(active_again, "a new manual request starts a fresh Force Cooling run");
+    sensors.cpu_temp = 50;
+    const bool auto_finished = wait_until(
+        [&] { return control.snapshot().policy.force_cooling_finished; }, 1800ms);
+    check(auto_finished && !control.snapshot().policy.force_cooling,
+          "a cooling run below target reaches the finished latch");
+    control.stop();
+    sensors.cpu_temp = 70;
+    control.prepare_for_curves_update(previous_assist, true);
+    const auto rearmed = control.snapshot();
+    check(!rearmed.policy.force_cooling && !rearmed.policy.force_cooling_finished,
+          "manual re-enable clears the finished latch before the temperature check");
+    control.start(true);
+    const bool active_once_more = wait_until(
+        [&] { return control.snapshot().policy.force_cooling; }, 1500ms);
+    check(active_once_more,
+          "re-enabled Force Cooling activates after a fresh above-target reading");
+    control.stop();
+}
+
+void test_gpu_timeout_does_not_extend_power_history() {
+    const auto cfg = make_config(500);
+    auto curves = cfc::default_curves();
+    curves.enabled = false; // original law reads CPU package power
+    curves.show_rpm = false;
+    curves.show_power = false;
+
+    FakeEc ec;
+    FakeSensors sensors;
+    sensors.gpu_is_present = true;
+    sensors.gpu_temp = 50;
+    sensors.gpu_power = 10.0;
+    cfc::Control control(cfg, ec, sensors, &curves);
+    std::string err;
+    check(control.probe(&err), "probe for GPU timeout power-history case");
+    control.start(true);
+    const bool first = wait_until(
+        [&] {
+            const auto snap = control.snapshot();
+            return snap.gpu_mode && snap.fans[1].avg_power > 9.5;
+        },
+        1500ms);
+    check(first, "first real GPU meter reading enters the power history");
+
+    sensors.gpu_power = 30.0;
+    const bool mixed = wait_until(
+        [&] {
+            const auto snap = control.snapshot();
+            return snap.gpu_mode && std::abs(snap.fans[1].avg_power - 20.0) < 0.05;
+        },
+        1500ms);
+    check(mixed, "fresh 10 W then 30 W readings average to 20 W");
+
+    const int calls_before_timeout = sensors.gpu_meter_calls.load();
+    sensors.gpu_meter_timeout = true;
+    const bool timed_out = wait_until(
+        [&] { return sensors.gpu_meter_calls.load() >= calls_before_timeout + 2; }, 2000ms);
+    const auto snap = control.snapshot();
+    check(timed_out && std::abs(snap.fans[1].avg_power - 20.0) < 0.05,
+          "timed-out GPU meter keeps cached display power but never appends it as fresh history");
+    control.stop();
+}
+
+void test_mode_validation_rejects_missing_energy_counter() {
+    const auto cfg = make_config(200);
+    auto curves = cfc::default_curves();
+    curves.enabled = true;
+    FakeEc ec;
+    FakeSensors sensors;
+    sensors.energy_available = false;
+    cfc::Control control(cfg, ec, sensors, &curves);
+    std::string err;
+    check(control.probe(&err), "curve mode probes without a package-energy counter");
+    check(control.validate_mode(true, &err),
+          "curve mode remains valid when the package-energy counter is unavailable");
+    check(!control.validate_mode(false, &err) && !err.empty(),
+          "config-law hot switch is rejected without a usable package-energy counter");
+}
+
+void test_initial_write_failure_retries_and_clears_error() {
+    const auto cfg = make_config(200);
+    auto curves = cfc::default_curves();
+    curves.enabled = true;
+    curves.interval_sec = 1;
+    curves.show_rpm = false;
+    curves.show_power = false;
+    FakeEc ec;
+    FakeSensors sensors;
+    ec.fail_writes = true;
+    cfc::Control control(cfg, ec, sensors, &curves);
+    std::string err;
+    check(control.probe(&err), "probe for initial EC write failure case");
+    control.start(true);
+    const bool failed = wait_until(
+        [&] {
+            const auto snap = control.snapshot();
+            return snap.fans[0].write_error && snap.fans[1].write_error;
+        },
+        1000ms);
+    check(failed && ec.history(1).empty() && ec.history(2).empty(),
+          "initial EC write failures are reported in the snapshot without killing the threads");
+    ec.fail_writes = false;
+    const bool recovered = wait_until(
+        [&] {
+            const auto snap = control.snapshot();
+            return !snap.fans[0].write_error && !snap.fans[1].write_error &&
+                   !ec.history(1).empty() && !ec.history(2).empty();
+        },
+        2500ms);
+    check(recovered, "initial write retries recover and clear the error once EC accepts a duty");
+    control.stop();
+}
+
+void test_force_cooling_keeps_fresh_gpu_metering() {
+    const auto cfg = make_config(100);
+    auto curves = cfc::default_curves();
+    curves.enabled = false;
+    curves.show_rpm = false;
+    curves.show_power = false;
+    curves.force_cooling.enabled = true;
+    curves.force_cooling.target_temp = 60;
+
+    auto settings = cfg;
+    settings.gpu_detect.enabled = true;
+    settings.gpu_detect.sleep_temp = 60;
+    settings.gpu_detect.delay_ms = 30000;
+    FakeEc ec;
+    FakeSensors sensors;
+    sensors.cpu_temp = 70;
+    sensors.gpu_is_present = true;
+    sensors.gpu_temp = 50;
+    sensors.gpu_util = 0;
+    sensors.gpu_clients_in_use = false; // idle detection would normally pause nvidia-smi
+    cfc::Control control(settings, ec, sensors, &curves);
+    std::string err;
+    check(control.probe(&err), "probe for Force Cooling GPU freshness case");
+    control.start(true);
+    const bool active = wait_until(
+        [&] {
+            const auto snap = control.snapshot();
+            return snap.policy.force_cooling && snap.gpu_mode;
+        },
+        1000ms);
+    std::this_thread::sleep_for(350ms);
+    const auto snap = control.snapshot();
+    check(active && snap.gpu_mode && snap.policy.force_cooling &&
+              sensors.gpu_client_reads.load() == 0 && sensors.gpu_meter_calls.load() >= 3,
+          "Force Cooling keeps querying fresh GPU readings instead of entering idle-pause");
+    control.stop();
 }
 
 void test_fan_assist_raises_auxiliary_fan_only() {
@@ -594,6 +825,11 @@ int main() {
     test_force_cooling_checks_target_before_starting();
     test_force_cooling_overrides_rate_limit();
     test_curve_hot_update_keeps_snapshot_and_duties();
+    test_hot_update_preserves_active_force_cooling();
+    test_gpu_timeout_does_not_extend_power_history();
+    test_mode_validation_rejects_missing_energy_counter();
+    test_initial_write_failure_retries_and_clears_error();
+    test_force_cooling_keeps_fresh_gpu_metering();
     test_fan_assist_raises_auxiliary_fan_only();
     test_display_worker_is_visible_only();
 

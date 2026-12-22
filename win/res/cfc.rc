@@ -13,8 +13,8 @@ IDI_APPICON ICON "ClevoFanControl.ico"
 // This port is distributed under GPL-3.0, same as upstream.
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 2,15,0,0
- PRODUCTVERSION 2,15,0,0
+ FILEVERSION 2,16,0,0
+ PRODUCTVERSION 2,16,0,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -26,13 +26,13 @@ BEGIN
         BLOCK "080404b0"
         BEGIN
             VALUE "CompanyName", "浮生如梦三千"
-            VALUE "FileDescription", "Clevo Fan Control for Windows v2.15"
-            VALUE "FileVersion", "2.15.0.0"
+            VALUE "FileDescription", "Clevo Fan Control for Windows v2.16"
+            VALUE "FileVersion", "2.16.0.0"
             VALUE "InternalName", "cfc"
             VALUE "LegalCopyright", "GPL-3.0 (upstream: elight2)"
             VALUE "OriginalFilename", "cfc.exe"
             VALUE "ProductName", "ClevoFanControl Windows"
-            VALUE "ProductVersion", "2.15"
+            VALUE "ProductVersion", "2.16"
         END
     END
     BLOCK "VarFileInfo"

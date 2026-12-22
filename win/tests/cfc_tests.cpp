@@ -642,8 +642,12 @@ void test_fan_policy() {
           "a stale monitored GPU blocks Force Cooling auto-finish");
     in.gpu_state = cfc::TempReadState::IdleKnown;
     out = stale_policy.evaluate(assist, force, in, 6 * ms);
+    check(out.force_cooling && !out.force_cooling_finished,
+          "an idle-paused cached GPU reading is not fresh enough to finish Force Cooling");
+    in.gpu_state = cfc::TempReadState::Fresh;
+    out = stale_policy.evaluate(assist, force, in, 7 * ms);
     check(!out.force_cooling && out.force_cooling_finished,
-          "known-cool idle GPU permits auto-finish when CPU is also below target");
+          "a fresh below-target GPU reading permits Force Cooling auto-finish");
 }
 
 void test_dts() {

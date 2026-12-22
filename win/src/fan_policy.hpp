@@ -42,6 +42,8 @@ struct FanAssistConfig {
     int trigger_delay_ms = 2000;
     int release_delay_ms = 5000;
     int release_hysteresis = 5; // shared by primary duty and primary temperature
+
+    bool operator==(const FanAssistConfig&) const = default;
 };
 
 struct ForceCoolingConfig {
@@ -80,6 +82,11 @@ public:
     PolicyOutput evaluate(const FanAssistConfig& assist, const ForceCoolingConfig& force,
                           const FanPolicyInput& input, std::uint64_t now_ns);
     void reset();
+    // Ordinary curve edits must not cancel an active Force Cooling run. Reset
+    // the two policy families independently so callers only discard the state
+    // whose configuration actually changed.
+    void reset_assist();
+    void reset_force_cooling();
 
 private:
     struct Latch {

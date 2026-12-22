@@ -8,6 +8,7 @@
 #include "sensors.hpp"
 
 #include <memory>
+#include <atomic>
 #include <string>
 
 namespace cfc {
@@ -27,7 +28,7 @@ public:
     // Applies updated curves/policy settings in place. Backends, cached
     // temperature snapshot and current fan duties are preserved; one immediate
     // sample re-evaluates the new settings. Returns false when not running.
-    bool update_curves(const Curves& curves, std::string* err);
+    bool update_curves(const Curves& curves, std::string* err, bool rearm_force_cooling = false);
 
     // Stops the threads and hands both fans back to the EC's own control.
     void stop();
@@ -38,7 +39,10 @@ public:
     std::string backend() const { return backend_; }
     // "MSR" or "EC": which backend actually supplies the CPU temperature.
     std::string temp_source() const { return temp_source_; }
-    bool curve_mode() const { return curve_mode_; }
+    bool curve_mode() const { return curve_mode_.load(std::memory_order_relaxed); }
+    // Current in-memory curves. Safe to read from the UI thread after the
+    // asynchronous curves update has completed.
+    const Curves& curves() const { return curves_; }
     // False when the user hid RPM/duty/power; the sampler then skips those reads.
     bool show_rpm() const { return curves_.show_rpm; }
     bool show_power() const { return curves_.show_power; }
@@ -47,7 +51,7 @@ private:
     Config cfg_{};
     Curves curves_{};
     bool cfg_loaded_ = false;
-    bool curve_mode_ = false;
+    std::atomic<bool> curve_mode_{false};
     bool running_ = false;
     // Kept after stop() so the window can still show what the fans were doing
     // and which backend was in use while it displays the paused state.
