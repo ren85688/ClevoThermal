@@ -1,6 +1,37 @@
 # ClevoFanControl Windows 更新记录
 
-当前版本：**v2.17.2**。
+当前版本：**v2.17.3**。
+
+## v2.17.3（2026-12-23）
+
+依据第四次审查，处理底层 EC/驱动调用不返回时 UI 可能无限等待的问题。
+
+### EC/WMI 超时与独立故障状态
+
+- 新增 `ec_timeout.hpp/cpp`：`make_timed_ec` 把真实风扇后端包在 `TimedEc` 中，所有 `init/set_speed/set_auto/
+  read_rpms` 都交由一个专用 I/O 线程执行；调用者最多等待 3500 ms，超时返回 `kEcTimeout (-2)` 并把
+  后端永久标记 `unresponsive()`。后续调用检查该原子标记后立即失败，不再重新排队等超时。
+- 超时的原生调用无法安全取消。实现将挂起的 I/O 线程持有独立 `shared_ptr<State>` 并 detached，其生命周期
+  不依赖已销毁的 wrapper/Engine；只有该调用将来返回后才清理真实后端。未超时的正常关闭会短暂等待
+  worker 退出以释放原后端（等待严格有界）。
+- `make_real_ec` 的所有 WMI/PawnIO/Hybrid 返回路径都经过 timed wrapper；`IEc` 新增虚方法
+  `unresponsive()` 与返回码 `kEcTimeout`，`TimedEc::unresponsive()` 同时反映内层（WMI）状态。
+- `wmi_acpi.cpp` 改为统一监督线程：原生 WMI 调用（`open/read_fan_info/read_device/set_duty/set_auto` 等）
+  最多等待 3000 ms。超时后全局 `wmi::unresponsive()` 置位，所有后续 WMI 调用（包括 WMI CPU 温度读取、
+  WmiEc watchdog 与进程查询）立即失败，不再因前一个原生调用持有 `g_mu` 而卡住采样/UI 线程。
+  `WmiEc::unresponsive()` 返回该状态，外层 TimedEc 也会把 auto/读写快速判失败。
+- 控制线程在 `set_speed` 返回超时、`read_rpms` 超时或采样循环发现 `ec_.unresponsive()` 时调用
+  `Control::latch_ec_unresponsive()`：原子 `ec_fault_` 点亮，快照 `ec_unresponsive=true`、policy 清零并唤醒
+  风扇线程退出。`halt_requested()` 同时覆盖 CPU/GPU 故障和 EC unresponsive；期间不会被普通快照覆盖。
+- UI 识别 `ec_unresponsive` 后停止引擎并显示「EC 底层操作超时，硬件状态不确定」；Engine 的交还 auto
+  会因 unresponsive 立即失败并设置 `auto_restore_failed`，界面明确显示交还失败与需要立即检查风扇状态，
+  不伪装已自动恢复。Engine/Control 的 stop、wrapper 销毁不再等待永不返回的原生调用。
+- 新增 `BlockingEc` 回归：80ms 超时 wrapper 在期限返回 `kEcTimeout`、后续 `set_auto` 在 200ms 内失败且
+  未触碰内层后端、销毁 wrapper 小于 500ms、放行阻塞调用后 detached worker 释放资源；Control 集成确认
+  双风扇线程锁存超时、`Control::stop()` 小于 1200ms 返回、unresponsive 后端 auto 快速失败。
+
+验证：MinGW-w64 GCC 16.2 `-O2 -DNDEBUG` 编译通过；单元与控制/后台线程合计 **141 + 82 项断言全部通过**，
+控制测试额外重复运行一次仍为 82 项全通过。
 
 ## v2.17.2（2026-12-22）
 

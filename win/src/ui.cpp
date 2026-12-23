@@ -46,7 +46,7 @@ namespace {
 constexpr wchar_t kClassName[] = L"CfcMainWnd";
 constexpr wchar_t kSimClassName[] = L"CfcMainWndSim";
 constexpr wchar_t kAppName[] = L"Clevo 风扇控制";
-constexpr wchar_t kAppVersion[] = L"2.17.2";
+constexpr wchar_t kAppVersion[] = L"2.17.3";
 constexpr wchar_t kTaskName[] = L"ClevoFanControl";
 constexpr wchar_t kMutexName[] = L"ClevoFanControl.Win.3";
 constexpr wchar_t kSimMutexName[] = L"ClevoFanControl.Win.3.Sim";
@@ -981,19 +981,22 @@ void poll_control_fault(HWND hwnd) {
     const auto snap = g_engine.snapshot();
     const bool cpu_fault = snap.cpu_temp_fault;
     const bool gpu_fault = snap.gpu_temp_fault;
-    if (!cpu_fault && !gpu_fault)
+    const bool ec_fault = snap.ec_unresponsive;
+    if (!cpu_fault && !gpu_fault && !ec_fault)
         return;
     finish_curve_updates(hwnd);
     g_engine.stop();
     g_error = true;
+    const std::wstring source =
+        ec_fault ? L"EC 底层操作超时，硬件状态不确定"
+                 : (cpu_fault ? L"CPU 温度连续读取失败" : L"GPU 温度连续读取失败");
     if (g_engine.auto_restore_failed()) {
-        g_error_text =
-            (cpu_fault ? L"CPU 温度连续读取失败" : L"GPU 温度连续读取失败") +
-            std::wstring(L"；软件调速已停止，但交还 EC 自动控制失败。请立即检查风扇状态或退出程序。");
+        g_error_text = source +
+            std::wstring(L"；软件调速已停止，但交还 EC 自动控制失败。请立即检查风扇状态，"
+                         L"必要时退出程序或断电重启 EC。");
     } else {
-        g_error_text =
-            (cpu_fault ? L"CPU 温度连续读取失败" : L"GPU 温度连续读取失败") +
-            std::wstring(L"，已停止软件调速并交还 EC 自动控制。请检查温度后端后重新加载。");
+        g_error_text = source +
+            std::wstring(L"；软件调速已停止并交还 EC 自动控制。请检查硬件后端后重新加载。");
     }
     g_paused = false;
     cfc::errorf("sensor fault surfaced to UI; fan control stopped; EC auto restore {}",

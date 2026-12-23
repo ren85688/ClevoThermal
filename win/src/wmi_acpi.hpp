@@ -20,6 +20,10 @@ struct FanInfo {
 bool open(std::string* err);
 void close();
 bool available();
+// True after any native WMI call exceeded its deadline. All further calls fail
+// immediately; the hung worker is detached because an ACPI call cannot be
+// cancelled safely in-process.
+bool unresponsive();
 
 bool read_fan_info(int fan, FanInfo* out);              // fan 1 or 2
 bool read_device(std::uint8_t* out, std::size_t size);  // method 0x0C, 256 bytes

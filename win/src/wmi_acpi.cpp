@@ -4,8 +4,18 @@
 
 #include <windows.h>
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
 #include <format>
+#include <functional>
+#include <memory>
 #include <mutex>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
 
 namespace cfc::wmi {
 namespace {
@@ -16,10 +26,11 @@ using pfn_close = ULONG(WINAPI*)(PVOID);
 
 constexpr ULONG kExecute = 0x0010;
 constexpr wchar_t kInstance[] = L"ACPI\\PNP0C14\\0_0";
+constexpr std::chrono::milliseconds kNativeTimeout{3000};
 
 GUID kGuid = {0xABBC0F6D, 0x8EA1, 0x11D1, {0x00, 0xA0, 0xC9, 0x06, 0x29, 0x10, 0x00, 0x00}};
 
-std::mutex g_mu;
+// Native WMI state is touched only by the dedicated supervisor worker.
 HMODULE g_lib = nullptr;
 pfn_open g_open = nullptr;
 pfn_exec g_exec = nullptr;
@@ -27,10 +38,83 @@ pfn_close g_close = nullptr;
 PVOID g_block = nullptr;
 bool g_tried = false;
 std::string g_error;
+std::atomic<bool> g_available{false};
+std::atomic<bool> g_unresponsive{false};
+
+struct Supervisor {
+    std::mutex caller_mu;
+    std::mutex mu;
+    std::condition_variable cv;
+    bool request_ready = false;
+    bool reply_ready = false;
+    std::function<void()> task;
+};
+
+std::shared_ptr<Supervisor> g_supervisor;
+std::once_flag g_supervisor_once;
+
+void supervisor_worker(std::shared_ptr<Supervisor> state) {
+    for (;;) {
+        std::function<void()> task;
+        {
+            std::unique_lock lock(state->mu);
+            state->cv.wait(lock, [&] { return state->request_ready; });
+            task = std::move(state->task);
+            state->request_ready = false;
+        }
+        try {
+            task();
+        } catch (...) {
+            errorf("WMI supervisor task threw an exception");
+        }
+        {
+            std::lock_guard lock(state->mu);
+            state->reply_ready = true;
+        }
+        state->cv.notify_all();
+    }
+}
+
+void ensure_supervisor() {
+    std::call_once(g_supervisor_once, [] {
+        g_supervisor = std::make_shared<Supervisor>();
+        std::thread([state = g_supervisor] { supervisor_worker(state); }).detach();
+    });
+}
+
+// Runs one native WMI operation on the detached worker. A blocked ACPI call
+// cannot be safely cancelled; after the deadline every WMI caller fails fast,
+// while the worker/state stay alive until process exit.
+bool invoke(std::function<void()> task) {
+    ensure_supervisor();
+    const auto state = g_supervisor;
+    std::lock_guard call_lock(state->caller_mu);
+    if (g_unresponsive.load(std::memory_order_acquire))
+        return false;
+    std::unique_lock lock(state->mu);
+    state->task = std::move(task);
+    state->request_ready = true;
+    state->reply_ready = false;
+    state->cv.notify_all();
+    const bool answered = state->cv.wait_for(lock, kNativeTimeout, [&] {
+        return state->reply_ready;
+    });
+    if (!answered) {
+        if (!g_unresponsive.exchange(true, std::memory_order_acq_rel))
+            errorf("ACPI WMI operation timed out after {} ms; hardware fan state is uncertain, "
+                   "all further WMI calls are refused",
+                   kNativeTimeout.count());
+        g_available.store(false, std::memory_order_release);
+        return false;
+    }
+    return true;
+}
 
 bool ensure(std::string* err) {
-    if (g_block)
+    if (g_block) {
+        g_available.store(true, std::memory_order_release);
         return true;
+    }
     if (g_tried) {
         if (err)
             *err = g_error;
@@ -63,8 +147,10 @@ bool ensure(std::string* err) {
     if (!g_block) {
         if (err)
             *err = g_error;
+        g_available.store(false, std::memory_order_release);
         return false;
     }
+    g_available.store(true, std::memory_order_release);
     return true;
 }
 
@@ -85,77 +171,141 @@ bool call_locked(ULONG method, std::uint32_t arg, std::uint8_t* out, ULONG* out_
 } // namespace
 
 bool open(std::string* err) {
-    std::lock_guard lock(g_mu);
-    return ensure(err);
+    if (g_unresponsive.load(std::memory_order_acquire)) {
+        if (err)
+            *err = "ACPI WMI 已进入硬件状态不确定状态（此前调用超时）";
+        return false;
+    }
+    struct Result {
+        bool ok = false;
+        std::string error;
+    };
+    auto result = std::make_shared<Result>();
+    const bool completed = invoke([result] { result->ok = ensure(&result->error); });
+    if (!completed) {
+        if (err)
+            *err = "ACPI WMI 调用超时，硬件状态不确定";
+        return false;
+    }
+    if (!result->ok && err)
+        *err = result->error;
+    return result->ok;
 }
 
 void close() {
-    std::lock_guard lock(g_mu);
-    if (g_block && g_close)
-        g_close(g_block);
-    g_block = nullptr;
-    g_tried = false;
-    g_error.clear();
+    if (g_unresponsive.load(std::memory_order_acquire))
+        return;
+    struct Result {
+        bool ok = false;
+    };
+    auto result = std::make_shared<Result>();
+    const bool completed = invoke([result] {
+        if (g_block && g_close)
+            g_close(g_block);
+        g_block = nullptr;
+        g_tried = false;
+        g_error.clear();
+        g_available.store(false, std::memory_order_release);
+        result->ok = true;
+    });
+    (void)completed;
+    (void)result;
 }
 
-bool available() { return g_block != nullptr; }
+bool available() { return g_available.load(std::memory_order_acquire); }
+
+bool unresponsive() { return g_unresponsive.load(std::memory_order_acquire); }
 
 bool read_fan_info(int fan, FanInfo* out) {
     if (!out || fan < 1 || fan > 2)
         return false;
-    std::lock_guard lock(g_mu);
-    if (!ensure(nullptr))
+    struct Result {
+        bool ok = false;
+        FanInfo info;
+    };
+    auto result = std::make_shared<Result>();
+    const bool completed = invoke([result, fan] {
+        if (!ensure(nullptr))
+            return;
+        std::uint8_t buf[64] = {};
+        ULONG size = sizeof(buf);
+        if (!call_locked(static_cast<ULONG>(0x63 + fan - 1), 0, buf, &size) || size < 4)
+            return;
+        const std::uint32_t v = static_cast<std::uint32_t>(buf[0]) |
+                                (static_cast<std::uint32_t>(buf[1]) << 8) |
+                                (static_cast<std::uint32_t>(buf[2]) << 16) |
+                                (static_cast<std::uint32_t>(buf[3]) << 24);
+        result->info.duty = static_cast<int>(v & 0xFF);
+        const int local = static_cast<int>((v >> 8) & 0xFF);
+        const int remote = static_cast<int>((v >> 16) & 0xFF);
+        result->info.local_c = (local >= 10 && local <= 110) ? local : -1;
+        result->info.remote_c = (remote >= 10 && remote <= 110) ? remote : -1;
+        result->ok = true;
+    });
+    if (!completed || !result->ok)
         return false;
-
-    std::uint8_t buf[64] = {};
-    ULONG size = sizeof(buf);
-    if (!call_locked(static_cast<ULONG>(0x63 + fan - 1), 0, buf, &size) || size < 4)
-        return false;
-
-    const std::uint32_t v = static_cast<std::uint32_t>(buf[0]) |
-                            (static_cast<std::uint32_t>(buf[1]) << 8) |
-                            (static_cast<std::uint32_t>(buf[2]) << 16) |
-                            (static_cast<std::uint32_t>(buf[3]) << 24);
-    out->duty = static_cast<int>(v & 0xFF);
-    const int local = static_cast<int>((v >> 8) & 0xFF);
-    const int remote = static_cast<int>((v >> 16) & 0xFF);
-    out->local_c = (local >= 10 && local <= 110) ? local : -1;
-    out->remote_c = (remote >= 10 && remote <= 110) ? remote : -1;
+    *out = result->info;
     return true;
 }
 
 bool read_device(std::uint8_t* out, std::size_t size) {
-    if (!out || size < 32)
+    if (!out || size < 32 || g_unresponsive.load(std::memory_order_acquire))
         return false;
-    std::lock_guard lock(g_mu);
-    if (!ensure(nullptr))
+    struct Result {
+        bool ok = false;
+        std::vector<std::uint8_t> data;
+    };
+    auto result = std::make_shared<Result>();
+    result->data.resize(size);
+    const bool completed = invoke([result, size] {
+        if (!ensure(nullptr))
+            return;
+        ULONG len = static_cast<ULONG>(size);
+        if (!call_locked(0x0C, 0, result->data.data(), &len) || len < 8)
+            return;
+        result->data.resize(len);
+        result->ok = true;
+    });
+    if (!completed || !result->ok)
         return false;
-    ULONG len = static_cast<ULONG>(size);
-    return call_locked(0x0C, 0, out, &len) && len >= 8;
+    const std::size_t count = result->data.size() > size ? size : result->data.size();
+    std::memcpy(out, result->data.data(), count);
+    return true;
 }
 
 bool set_duty(int d1, int d2) {
     if (d1 < 0 || d1 > 255 || d2 < 0 || d2 > 255)
         return false;
-    std::lock_guard lock(g_mu);
-    if (!ensure(nullptr))
+    if (g_unresponsive.load(std::memory_order_acquire))
         return false;
-    const std::uint32_t arg = static_cast<std::uint32_t>(d1) |
-                              (static_cast<std::uint32_t>(d2) << 8) |
-                              (static_cast<std::uint32_t>(d2) << 16) |
-                              (static_cast<std::uint32_t>(d2) << 24);
-    std::uint8_t buf[64] = {};
-    ULONG size = sizeof(buf);
-    return call_locked(0x68, arg, buf, &size) && size >= 4;
+    auto ok = std::make_shared<std::atomic<bool>>(false);
+    const bool completed = invoke([ok, d1, d2] {
+        if (!ensure(nullptr))
+            return;
+        const std::uint32_t arg = static_cast<std::uint32_t>(d1) |
+                                  (static_cast<std::uint32_t>(d2) << 8) |
+                                  (static_cast<std::uint32_t>(d2) << 16) |
+                                  (static_cast<std::uint32_t>(d2) << 24);
+        std::uint8_t buf[64] = {};
+        ULONG size = sizeof(buf);
+        ok->store(call_locked(0x68, arg, buf, &size) && size >= 4, std::memory_order_release);
+    });
+    return completed && ok->load(std::memory_order_acquire);
 }
 
 bool set_auto(unsigned mask) {
-    std::lock_guard lock(g_mu);
-    if (!ensure(nullptr))
+    if (g_unresponsive.load(std::memory_order_acquire))
         return false;
-    std::uint8_t buf[64] = {};
-    ULONG size = sizeof(buf);
-    return call_locked(0x69, mask & 0x0F, buf, &size) && size >= 4;
+    auto ok = std::make_shared<std::atomic<bool>>(false);
+    const bool completed = invoke([ok, mask] {
+        if (!ensure(nullptr))
+            return;
+        std::uint8_t buf[64] = {};
+        ULONG size = sizeof(buf);
+        ok->store(call_locked(0x69, mask & 0x0F, buf, &size) && size >= 4,
+                  std::memory_order_release);
+    });
+    return completed && ok->load(std::memory_order_acquire);
 }
 
 } // namespace cfc::wmi

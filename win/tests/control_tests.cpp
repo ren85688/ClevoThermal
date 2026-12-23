@@ -2,6 +2,7 @@
 // throttle. No hardware or driver is touched: the backends are small fakes.
 #include "control.hpp"
 #include "display_sensors.hpp"
+#include "ec_timeout.hpp"
 #include "log.hpp"
 
 #include <algorithm>
@@ -152,6 +153,46 @@ private:
     int set_calls_[2] = {0, 0};
     bool auto_[2] = {true, true};
     std::vector<int> history_[2];
+};
+
+class BlockingEc final : public cfc::IEc {
+public:
+    struct Shared {
+        std::atomic<bool> entered{false};
+        std::atomic<bool> release{false};
+        std::atomic<int> auto_calls{0};
+        std::mutex mu;
+        std::condition_variable cv;
+    };
+
+    explicit BlockingEc(std::shared_ptr<Shared> shared) : shared_(std::move(shared)) {}
+
+    bool init(std::string*) override { return true; }
+
+    int set_speed(int, int) override {
+        shared_->entered.store(true);
+        std::unique_lock lock(shared_->mu);
+        shared_->cv.wait(lock, [&] { return shared_->release.load(); });
+        return 0;
+    }
+
+    int set_auto(int) override {
+        ++shared_->auto_calls;
+        return 0;
+    }
+
+    bool read_rpms(int* fan1_rpm, int* fan2_rpm) override {
+        if (!fan1_rpm || !fan2_rpm)
+            return false;
+        *fan1_rpm = 1111;
+        *fan2_rpm = 2222;
+        return true;
+    }
+
+    const char* backend() const override { return "blocking-test"; }
+
+private:
+    std::shared_ptr<Shared> shared_;
 };
 
 class FakeSensors final : public cfc::ISensors {
@@ -876,6 +917,70 @@ void test_gpu_idle_pause_does_not_count_as_failure() {
     control.stop();
 }
 
+void test_timed_ec_bounds_blocked_calls() {
+    auto shared = std::make_shared<BlockingEc::Shared>();
+    auto timed = cfc::make_timed_ec(std::make_unique<BlockingEc>(shared),
+                                    std::chrono::milliseconds(80));
+    const auto started = Clock::now();
+    const int result = timed->set_speed(1, 50);
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started);
+    check(result == cfc::kEcTimeout && elapsed >= std::chrono::milliseconds(60) &&
+              elapsed < std::chrono::milliseconds(900) && timed->unresponsive(),
+          "a blocked EC write returns kEcTimeout at its deadline and marks the backend unresponsive");
+    const auto retry_started = Clock::now();
+    const int auto_result = timed->set_auto(1);
+    const auto retry_elapsed =
+        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - retry_started);
+    check(auto_result == cfc::kEcTimeout && retry_elapsed < std::chrono::milliseconds(200) &&
+              shared->auto_calls.load() == 0,
+          "an unresponsive backend rejects later auto calls immediately without waiting again");
+    std::weak_ptr<BlockingEc::Shared> observed = shared;
+    const auto destroy_started = Clock::now();
+    timed.reset();
+    const auto destroy_elapsed =
+        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - destroy_started);
+    check(destroy_elapsed < std::chrono::milliseconds(500),
+          "destroying a timed wrapper does not join a permanently blocked native call");
+    shared->release = true;
+    shared->cv.notify_all();
+    shared.reset();
+    const bool released = wait_until([&] { return observed.expired(); }, 1800ms);
+    check(released, "the detached I/O worker releases its backend after the stuck call eventually returns");
+}
+
+void test_control_latches_ec_timeout_without_hanging() {
+    const auto cfg = make_config(200);
+    auto curves = cfc::default_curves();
+    curves.interval_sec = 1;
+    curves.show_rpm = false;
+    curves.show_power = false;
+    auto shared = std::make_shared<BlockingEc::Shared>();
+    auto timed = cfc::make_timed_ec(std::make_unique<BlockingEc>(shared),
+                                    std::chrono::milliseconds(100));
+    FakeSensors sensors;
+    cfc::Control control(cfg, *timed, sensors, &curves);
+    std::string err;
+    check(control.probe(&err), "probe for blocked EC integration case");
+    control.start(true);
+    const bool latched = wait_until(
+        [&] { return control.snapshot().ec_unresponsive; }, 1300ms);
+    check(latched && timed->unresponsive(),
+          "fan threads latch EC unresponsiveness after bounded timeouts");
+    const auto stop_started = Clock::now();
+    control.stop();
+    const auto stop_elapsed =
+        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - stop_started);
+    check(stop_elapsed < std::chrono::milliseconds(1200),
+          "Control::stop returns promptly even while the underlying EC call is stuck");
+    const auto auto_started = Clock::now();
+    check(timed->set_auto(1) == cfc::kEcTimeout &&
+              std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - auto_started) <
+                  std::chrono::milliseconds(200),
+          "auto recovery on the unresponsive backend fails fast for the Engine/UI to report");
+    shared->release = true;
+    shared->cv.notify_all();
+}
+
 void test_fan_assist_raises_auxiliary_fan_only() {
     const auto cfg = make_config(200);
     auto curves = cfc::default_curves();
@@ -1004,6 +1109,8 @@ int main() {
     test_stale_gpu_meter_cannot_enter_idle_pause();
     test_gpu_temperature_fault_and_restore_failure_are_reported();
     test_gpu_idle_pause_does_not_count_as_failure();
+    test_timed_ec_bounds_blocked_calls();
+    test_control_latches_ec_timeout_without_hanging();
     test_fan_assist_raises_auxiliary_fan_only();
     test_display_worker_is_visible_only();
 

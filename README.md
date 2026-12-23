@@ -164,7 +164,26 @@ pcie_saving=false    # 南桥（PCH）降温开关状态，启动时自动恢复
 - 若最终 EC auto 恢复失败，快照记录 `auto_restore_failed`，主界面明确显示「交还 EC 自动控制失败，请立即
   检查风扇状态」，不会再声称已恢复；暂停时恢复失败也进入错误状态。
 - 新增回归：CPU 故障时 fan1 前两次 auto 失败后第三次成功、fan2 第一次失败后重试成功；GPU 持续超时触发故障、fan2
-  三次 auto 都失败时快照标记恢复失败且 fan1 已 auto；正常 GPU 空闲暂停跨采样不增加失败计数。
+三次 auto 都失败时快照标记恢复失败且 fan1 已 auto；正常 GPU 空闲暂停跨采样不增加失败计数。
+
+### EC 调用超时与硬件状态不确定（v2.17.3）
+
+- 真实风扇 EC 后端（WMI 与 PawnIO/Hybrid）统一包在 `TimedEc` 中：所有 `init/set_speed/set_auto/read_rpms`
+  由一个专用 I/O 线程执行，调用方最多等待 **3500 ms**。超时返回 `kEcTimeout (-2)`，后端永久标记
+  `unresponsive`，之后的调用立即失败，不再让另一个线程排队等同样的超时。
+- 卡死的原生调用无法安全取消，因此超时后挂起的 I/O 工作线程与其状态会被刻意分离（detached），不会被
+  `Control/Engine/UI` 线程 join；正常空闲或正常完成的 I/O 线程仍会退出并释放真实后端。
+- ACPI WMI 层另有 **3000 ms** 硬期限和统一监督线程，覆盖风扇 EC、WMI CPU 温度、WMI watchdog/RPM 与进程内
+  所有 WMI 调用者；原生 `WmiExecuteMethodW`/打开过程超过期限后，其余 WMI 调用直接失败，不再抢 `g_mu`
+  或无限阻塞采样线程。`WmiEc::unresponsive()` 会把该状态传给外层 `TimedEc`。
+- 任一次 `init/set_speed/set_auto/read_rpms` 超时都会触发明确错误；采样线程看到后端 unresponsive 后
+  锁存 `Snapshot::ec_unresponsive`，风扇线程由 `halt_requested()` 退出。UI 显示「EC 底层操作超时，
+  硬件状态不确定」；此时自动控制恢复调用会快速失败并如实显示交还 EC auto 失败，而不是宣称已经恢复。
+- UI 对故障引擎的停止、销毁缓存都变为有界等待；`Control::stop()` 与 `Engine::stop()` 不再被永不返回的
+  EC 原生调用卡死。若挂起调用日后自行返回，分离的 I/O 线程会清理并释放其资源。
+- 回归测试使用 `BlockingEc` 模拟永不返回的驱动调用：验证 80 ms 超时测试中调用在期限返回 `kEcTimeout`、
+  后续 `set_auto` 在 200 ms 内快速失败且不触碰卡死后端、销毁 wrapper 不超过 500 ms、放行阻塞调用后
+  detached worker 释放资源；`Control::stop()` 在底层调用仍卡住时小于 1200 ms 返回并正确锁存状态。
 
 ## 风扇联动辅助与强制冷却（v2.9 起）
 
@@ -343,7 +362,7 @@ WMI 方法号与返回格式依 BIOS 版本而变，其他机型请先跑 `/prob
 
 ## 作者
 
-**浮生如梦三千** — Windows 移植与维护（WMI 后端、界面、PCH / 硬盘温度功能）。当前版本 **v2.17.2**。
+**浮生如梦三千** — Windows 移植与维护（WMI 后端、界面、PCH / 硬盘温度功能）。当前版本 **v2.17.3**。
 
 ## 致谢与协议来源
 

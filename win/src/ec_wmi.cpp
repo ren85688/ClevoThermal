@@ -113,6 +113,7 @@ public:
     }
 
     const char* backend() const override { return "WMI"; }
+    bool unresponsive() const override { return wmi::unresponsive(); }
 
 private:
     void stop() {

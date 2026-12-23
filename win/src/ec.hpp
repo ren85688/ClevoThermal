@@ -7,6 +7,11 @@
 
 namespace cfc {
 
+// Returned by timed EC wrappers when an operation exceeded its deadline. A
+// timed-out backend is permanently marked unresponsive: the in-flight native
+// call cannot be safely cancelled and the hardware state is uncertain.
+inline constexpr int kEcTimeout = -2;
+
 // Interface kept close to the original Ec class so the control law is unchanged.
 class IEc {
 public:
@@ -18,6 +23,7 @@ public:
     // fan is 1 (CPU) or 2 (GPU); percent is 0-100.
     virtual int set_speed(int fan, int percent) = 0;
     virtual int set_auto(int fan) = 0;
+    virtual bool unresponsive() const { return false; }
 
     // Reads both tachometers in one backend transaction. Some interfaces (WMI
     // 0x0C, DCHU _DSM) return both fans in the same buffer, so querying them

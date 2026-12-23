@@ -1,4 +1,5 @@
 #include "ec.hpp"
+#include "ec_timeout.hpp"
 
 #include "log.hpp"
 
@@ -467,17 +468,17 @@ private:
 
 std::unique_ptr<IEc> make_real_ec(const std::string& backend) {
     if (backend == "pawnio")
-        return std::make_unique<HybridEc>();
+        return make_timed_ec(std::make_unique<HybridEc>());
     if (backend == "wmi")
-        return make_wmi_ec();
+        return make_timed_ec(make_wmi_ec());
 
     // auto: prefer the driverless WMI path, fall back to PawnIO.
-    auto wmi = make_wmi_ec();
+    auto wmi = make_timed_ec(make_wmi_ec());
     std::string why;
     if (wmi->init(&why))
         return wmi;
     logf("WMI backend unavailable ({}); falling back to PawnIO", why);
-    return std::make_unique<HybridEc>();
+    return make_timed_ec(std::make_unique<HybridEc>());
 }
 std::unique_ptr<IEc> make_sim_ec() { return std::make_unique<SimEc>(); }
 

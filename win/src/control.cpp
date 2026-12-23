@@ -210,6 +210,20 @@ void Control::halt_for_sensor_fault(bool cpu, const char* sensor, int failures) 
     }
 }
 
+void Control::latch_ec_unresponsive() {
+    const bool first = !ec_fault_.exchange(true, std::memory_order_acq_rel);
+    {
+        std::lock_guard lock(mu_);
+        snap_.ec_unresponsive = true;
+        snap_.policy = {};
+        ++snapshot_seq_;
+    }
+    data_cv_.notify_all();
+    if (first)
+        errorf("EC backend is unresponsive after an operation timeout; software control halted, "
+               "hardware state is uncertain");
+}
+
 void Control::sampler_loop(std::stop_token stop, bool sample_now) {
     // There is one control law now: curve.toml supplies both the period and the
     // targets. RPM and package power are optional display readouts with
@@ -229,7 +243,7 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
     bool skip_wait = sample_now;
 
     while (!stop.stop_requested() &&
-           !any_sensor_fault()) {
+           !halt_requested()) {
         if (!skip_wait) {
             {
                 std::unique_lock lock(sampler_mu_);
@@ -238,6 +252,12 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
             }
             if (stop.stop_requested())
                 break;
+            if (ec_fault_.load(std::memory_order_acquire))
+                break;
+            if (ec_.unresponsive()) {
+                latch_ec_unresponsive();
+                break;
+            }
         }
         skip_wait = false;
 
@@ -288,6 +308,10 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
         if (want_rpm && !ec_.read_rpms(&rpm1, &rpm2)) {
             rpm1 = -1;
             rpm2 = -1;
+            if (ec_.unresponsive()) {
+                latch_ec_unresponsive();
+                break;
+            }
         }
 
         bool used_real_gpu = false;
@@ -449,17 +473,27 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
 
         {
             std::lock_guard lock(mu_);
-            // The fan threads own speed; keep what they last wrote.
-            next.fans[0].speed = snap_.fans[0].speed;
-            next.fans[1].speed = snap_.fans[1].speed;
-            next.fans[0].base_target = snap_.fans[0].base_target;
-            next.fans[1].base_target = snap_.fans[1].base_target;
-            next.fans[0].write_error = snap_.fans[0].write_error;
-            next.fans[1].write_error = snap_.fans[1].write_error;
-            snap_ = next;
+            if (ec_fault_.load(std::memory_order_acquire)) {
+                // A fan thread detected the EC timeout while this sample was in
+                // progress. Never overwrite its unresponsive latch with a new
+                // ordinary snapshot.
+                snap_.ec_unresponsive = true;
+                snap_.policy = {};
+            } else {
+                // The fan threads own speed; keep what they last wrote.
+                next.fans[0].speed = snap_.fans[0].speed;
+                next.fans[1].speed = snap_.fans[1].speed;
+                next.fans[0].base_target = snap_.fans[0].base_target;
+                next.fans[1].base_target = snap_.fans[1].base_target;
+                next.fans[0].write_error = snap_.fans[0].write_error;
+                next.fans[1].write_error = snap_.fans[1].write_error;
+                snap_ = next;
+            }
             ++snapshot_seq_;
         }
         data_cv_.notify_all();
+        if (ec_fault_.load(std::memory_order_acquire))
+            break;
     }
 }
 
@@ -486,7 +520,7 @@ void Control::fan_loop(std::stop_token stop, int fan) {
     // controller thread; keep the error visible in the snapshot until a write
     // succeeds.
     while (!stop.stop_requested() &&
-           !any_sensor_fault()) {
+           !halt_requested()) {
         const int result = ec_.set_speed(fan, cur_speed);
         {
             std::lock_guard lock(mu_);
@@ -494,12 +528,16 @@ void Control::fan_loop(std::stop_token stop, int fan) {
         }
         if (result == 0)
             break;
+        if (ec_.unresponsive()) {
+            latch_ec_unresponsive();
+            return;
+        }
         errorf("fan {}: initial EC write failed; retrying in 1 s", fan);
         std::unique_lock lock(mu_);
         data_cv_.wait_for(lock, stop, std::chrono::seconds(1), [] { return false; });
     }
     if (stop.stop_requested() ||
-        any_sensor_fault())
+        halt_requested())
         return;
     {
         std::lock_guard lock(mu_);
@@ -517,7 +555,7 @@ void Control::fan_loop(std::stop_token stop, int fan) {
     std::optional<std::chrono::milliseconds> periodic_wait;
 
     while (!stop.stop_requested() &&
-           !any_sensor_fault()) {
+           !halt_requested()) {
         FanInput in;
         PolicyOutput policy;
         bool woken_by_sample = false;
@@ -531,7 +569,7 @@ void Control::fan_loop(std::stop_token stop, int fan) {
                 data_cv_.wait(lock, stop, new_sample);
             if (stop.stop_requested())
                 break;
-            if (any_sensor_fault())
+            if (halt_requested())
                 break;
             woken_by_sample = snapshot_seq_ != seen_seq;
             seen_seq = snapshot_seq_;
@@ -612,6 +650,10 @@ void Control::fan_loop(std::stop_token stop, int fan) {
                 {
                     std::lock_guard lock(mu_);
                     snap_.fans[index].write_error = true;
+                }
+                if (ec_.unresponsive()) {
+                    latch_ec_unresponsive();
+                    return;
                 }
                 errorf("fan {}: EC write failed, backing off 1 s (temp {})", fan, in.temp);
             }

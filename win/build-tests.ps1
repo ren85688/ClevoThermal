@@ -32,6 +32,7 @@ $controlSrc = @(
     (Join-Path $win 'src\control.cpp'),
     (Join-Path $win 'src\curve.cpp'),
     (Join-Path $win 'src\display_sensors.cpp'),
+    (Join-Path $win 'src\ec_timeout.cpp'),
     (Join-Path $win 'src\fan_policy.cpp'),
     (Join-Path $win 'src\log.cpp')
 )
