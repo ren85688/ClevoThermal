@@ -46,7 +46,7 @@ namespace {
 constexpr wchar_t kClassName[] = L"CfcMainWnd";
 constexpr wchar_t kSimClassName[] = L"CfcMainWndSim";
 constexpr wchar_t kAppName[] = L"Clevo 风扇控制";
-constexpr wchar_t kAppVersion[] = L"2.17.4";
+constexpr wchar_t kAppVersion[] = L"2.17.5";
 constexpr wchar_t kTaskName[] = L"ClevoFanControl";
 constexpr wchar_t kMutexName[] = L"ClevoFanControl.Win.3";
 constexpr wchar_t kSimMutexName[] = L"ClevoFanControl.Win.3.Sim";
@@ -1533,11 +1533,21 @@ int run_probe() {
         return 1;
     }
     line(L"[通过] 驱动/EC：" + cfc::to_utf16(ec->backend()));
+    const auto restore_probe_auto = [&] {
+        const bool ok1 = ec->set_auto(1) == 0;
+        const bool ok2 = ec->set_auto(2) == 0;
+        if (!ok1 || !ok2)
+            line(L"[失败] 探测后恢复 EC 自动控制失败，请立即检查风扇");
+        else
+            line(L"[信息] 已恢复 EC 自动控制");
+        return ok1 && ok2;
+    };
 
     auto sensors = cfc::simulation_mode() ? cfc::make_sim_sensors()
                                           : cfc::make_real_sensors(cpu_source, temp_backend);
     if (!sensors->open(&err)) {
         line(L"[失败] 传感器：" + cfc::to_utf16(err));
+        restore_probe_auto();
         ::MessageBoxW(nullptr, report.c_str(), kAppName, MB_ICONERROR | MB_OK);
         return 1;
     }
@@ -1594,6 +1604,7 @@ int run_probe() {
         line(L"风扇转速：读取失败");
     line(L"自检不写入风扇，程序即将退出。");
 
+    restore_probe_auto();
     ::MessageBoxW(nullptr, report.c_str(), kAppName, MB_ICONINFORMATION | MB_OK);
     cfc::pch::shutdown();
     cfc::shutdown_log();

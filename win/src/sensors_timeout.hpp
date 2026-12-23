@@ -14,6 +14,7 @@ inline constexpr std::chrono::milliseconds kDefaultSensorTimeout{6000};
 
 std::unique_ptr<ISensors> make_timed_sensors(
     std::unique_ptr<ISensors> inner,
-    std::chrono::milliseconds timeout = kDefaultSensorTimeout);
+    std::chrono::milliseconds timeout = kDefaultSensorTimeout,
+    bool process_lifetime_latch = true);
 
 } // namespace cfc

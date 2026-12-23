@@ -20,6 +20,7 @@ struct GpuMeter {
     int temp_c = 0;
     double power_w = 0.0;
     int util_pct = 0;
+    bool util_valid = false;
 };
 
 struct GpuProcList {

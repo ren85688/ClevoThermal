@@ -66,6 +66,10 @@ void Control::seed_snapshot(const Snapshot& previous) {
     // sample re-evaluates them against the new settings and current readings.
     snap_.policy = {};
     snap_.cpu_temp_fault = false;
+    snap_.gpu_temp_fault = false;
+    snap_.ec_unresponsive = false;
+    snap_.sensor_unresponsive = false;
+    snap_.auto_restore_failed = false;
     snap_.fans[0].params = &cfg_.cpu;
     snap_.fans[1].params = snap_.gpu_mode ? &cfg_.gpu : &cfg_.gpu_cpu_only;
     for (auto& fan : snap_.fans) {
@@ -382,7 +386,7 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
                     last_gpu_power_ = m.power_w;
                     have_gpu_ = true;
                     fresh_reading = true;
-                    util = m.util_pct;
+                    util = m.util_valid ? m.util_pct : 100;
                     gpu_read_state = TempReadState::Fresh;
                     consecutive_gpu_temp_failures_ = 0;
                 } else if (st == QueryStatus::Timeout) {

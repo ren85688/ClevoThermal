@@ -69,8 +69,13 @@ bool Engine::start(const std::string& config_path, std::string* err) {
         if (err)
             *err = why;
         control_.reset();
-        ec_->set_auto(1);
-        ec_->set_auto(2);
+        const bool restored1 = ec_->set_auto(1) == 0;
+        const bool restored2 = ec_->set_auto(2) == 0;
+        auto_restore_failed_ = !restored1 || !restored2;
+        if (!restored1 || !restored2) {
+            errorf("failed to restore EC auto control after probe failure (fan1={}, fan2={})",
+                   restored1 ? "ok" : "FAILED", restored2 ? "ok" : "FAILED");
+        }
         ec_.reset();
         sensors_.reset();
         return false;

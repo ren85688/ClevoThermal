@@ -25,12 +25,13 @@ New-Item -ItemType Directory -Force $stageRoot | Out-Null
 
 try {
     Copy-Item $exe $stageRoot
-    Copy-Item (Join-Path $root 'pawnio\release_0_2_11\LpcACPIEC.bin') $stageRoot
-    Copy-Item (Join-Path $root 'pawnio\release_0_2_11\IntelMSR.bin') $stageRoot
+    Copy-Item (Join-Path $root '..\..\pawnio\release_0_2_11\LpcACPIEC.bin') $stageRoot
+    Copy-Item (Join-Path $root '..\..\pawnio\release_0_2_11\IntelMSR.bin') $stageRoot
+    Copy-Item (Join-Path $root '..\..\pawnio\release_0_2_11\IntelPCHThermal.bin') $stageRoot
     Copy-Item (Join-Path $win 'config.toml') $stageRoot
     Copy-Item (Join-Path $win 'README-Windows.md') $stageRoot
     Copy-Item (Join-Path $win 'CHANGELOG-Windows.md') $stageRoot
-    Copy-Item (Join-Path $root 'ClevoFanControl-3.0.0\LICENSE') $stageRoot
+    Copy-Item (Join-Path $root 'LICENSE') $stageRoot
 
     $zip = Join-Path $dist "$name.zip"
     if (Test-Path $zip) { Remove-Item $zip -Force }

@@ -1,6 +1,31 @@
 # ClevoFanControl Windows 更新记录
 
-当前版本：**v2.17.4**。
+当前版本：**v2.17.5**。
+
+## v2.17.5（2026-12-23）
+
+按 v2.17.4 代码审查先处理高优先级安全性问题（其余条目保留待后续逐项验证）：
+
+- `Control::seed_snapshot` 现在完整清除 CPU/GPU 故障、EC/传感器 unresponsive 和 auto 恢复失败等上一
+  Engine 生命周期状态，只继承温度/转速读数。
+- 真实 EC 外层期限由 3500 提高到 12000 ms，覆盖 WMI 初始化 open+两次读或 watchdog 持有 `mu_` 时的
+  完整复合操作；底层单次 WMI 仍为 3000 ms。超时后仍立即熔断，不再把多个各自有界的正常调用
+  累计耗时误判为卡死。
+- TimedSensors 增加进程级熔断：默认真实后端一旦超时，本进程后续 Reload 不再创建新 worker 或再次
+  进入可能卡死的 MSR/PawnIO `g_mu`，而是返回明确的 `UnavailableSensors`（需重启进程）。测试用
+  `process_lifetime_latch=false` 隔离。
+- `/probe` 在 EC 初始化后所有后续退出路径（传感器失败及正常完成）都会分别调用两个风扇 `set_auto`，
+  失败在报告中明确提示；不再留下初始化阶段设置的 Custom 模式。
+- `Engine::start()` 在 `Control::probe` 失败后检查两个 `set_auto` 返回值，记录失败并设置
+  `auto_restore_failed_`。
+- nvidia-smi meter 改用严格整数/浮点解析：拒绝 N/A、Not Supported、带尾随垃圾、越界/非有限值；
+  温度未知即判查询失败。`GpuMeter::util_valid` 区分真实 0% 与未知，NVML 利用率查询失败不再被
+  当作空闲，控制策略选择非空闲分支。
+- `win/package.ps1` 修正 PawnIO 模块与 LICENSE 的实际路径，并补入 IntelPCHThermal.bin。
+
+仍待处理（本轮未声称修复）：WMI auto 读回验证/“未确认”状态、NVML 失败后的退避恢复、硬盘枚举/
+睡眠、电源计划原值持久化与失败回滚、低斜率 slew、Engine 异步启动、非 ASCII/长路径、截图
+GetDIBits 顺序、autostart 删除结果等审查条目。
 
 ## v2.17.4（2026-12-23）
 

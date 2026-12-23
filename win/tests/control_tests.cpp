@@ -254,6 +254,7 @@ public:
         out->temp_c = gpu_temp.load();
         out->power_w = gpu_power.load();
         out->util_pct = gpu_util.load();
+        out->util_valid = true;
         return cfc::QueryStatus::Ok;
     }
 
@@ -1016,7 +1017,7 @@ void test_control_latches_ec_timeout_without_hanging() {
 void test_timed_sensors_bounds_hung_msr_or_nvml_call() {
     auto shared = std::make_shared<BlockingEc::Shared>();
     auto timed = cfc::make_timed_sensors(
-        std::make_unique<BlockingSensors>(shared), std::chrono::milliseconds(80));
+        std::make_unique<BlockingSensors>(shared), std::chrono::milliseconds(80), false);
     std::string err;
     check(timed->open(&err) && !timed->gpu_present() &&
               timed->temp_source_name() == "blocking-sensor",
@@ -1057,7 +1058,7 @@ void test_control_latches_hung_sensor_without_hanging() {
     auto shared = std::make_shared<BlockingEc::Shared>();
     shared->block_enabled = false;
     auto timed = cfc::make_timed_sensors(
-        std::make_unique<BlockingSensors>(shared), std::chrono::milliseconds(100));
+        std::make_unique<BlockingSensors>(shared), std::chrono::milliseconds(100), false);
     FakeEc ec;
     cfc::Control control(cfg, ec, *timed, &curves);
     std::string err;

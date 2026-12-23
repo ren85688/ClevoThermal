@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cerrno>
 #include <cmath>
 #include <cpuid.h>
 #include <cstdio>
@@ -506,23 +507,44 @@ public:
         std::optional<int> temp;
         double power = 0.0;
         int util = 0;
+        bool util_valid = false;
+        const auto parse_int = [](const std::string& s, long lo, long hi, long* value) {
+            if (s.empty() || s[0] == '[')
+                return false;
+            char* end = nullptr;
+            errno = 0;
+            const long v = std::strtol(s.c_str(), &end, 10);
+            if (errno != 0 || end != s.c_str() + s.size() || v < lo || v > hi)
+                return false;
+            *value = v;
+            return true;
+        };
         std::size_t pos = 0;
         while (pos <= line.size()) {
             const auto comma = line.find(',', pos);
             const std::string part =
                 trim(line.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos));
             if (field == 0) {
-                if (!part.empty() && part[0] != '[')
-                    temp = std::atoi(part.c_str());
+                long v = 0;
+                if (parse_int(part, 0, 150, &v))
+                    temp = static_cast<int>(v);
             } else if (field == 1) {
                 // Power can read "[N/A]" on a suspended laptop GPU. That is not a
                 // failed query: the temperature is the value the control law
                 // needs, so an unavailable wattage is treated as zero.
-                if (!part.empty() && part[0] != '[')
-                    power = std::atof(part.c_str());
+                char* end = nullptr;
+                errno = 0;
+                const double v = std::strtod(part.c_str(), &end);
+                if (!part.empty() && part[0] != '[' && errno == 0 &&
+                    end == part.c_str() + part.size() && std::isfinite(v) && v >= 0.0 &&
+                    v < 100000.0)
+                    power = v;
             } else if (field == 2) {
-                if (!part.empty() && part[0] != '[')
-                    util = std::atoi(part.c_str());
+                long v = 0;
+                if (parse_int(part, 0, 100, &v)) {
+                    util = static_cast<int>(v);
+                    util_valid = true;
+                }
             }
             field++;
             if (comma == std::string::npos)
@@ -530,11 +552,12 @@ public:
             pos = comma + 1;
         }
 
-        if (!temp || field < 3)
+        if (!temp || field < 2)
             return QueryStatus::Failed;
         out->temp_c = *temp;
         out->power_w = power;
         out->util_pct = util < 0 ? 0 : (util > 100 ? 100 : util);
+        out->util_valid = util_valid;
         return QueryStatus::Ok;
     }
 
@@ -591,13 +614,17 @@ public:
         if (nvml_power_(dev_, &milliwatts) == 0)
             power = milliwatts / 1000.0;
         int util = 0;
+        bool util_valid = false;
         NvmlUtilization usage{};
-        if (nvml_util_(dev_, &usage) == 0)
+        if (nvml_util_(dev_, &usage) == 0) {
             util = static_cast<int>(usage.gpu);
+            util_valid = true;
+        }
 
         out->temp_c = static_cast<int>(temp);
         out->power_w = power;
         out->util_pct = util < 0 ? 0 : (util > 100 ? 100 : util);
+        out->util_valid = util_valid;
         return QueryStatus::Ok;
     }
 
@@ -741,6 +768,7 @@ public:
         out->temp_c = static_cast<int>(52 + 10 * std::sin(t / 11.0));
         out->power_w = 25 + 15 * (0.5 + 0.5 * std::sin(t / 7.0));
         out->util_pct = static_cast<int>(30 + 30 * std::sin(t / 5.0));
+        out->util_valid = true;
         return QueryStatus::Ok;
     }
 
