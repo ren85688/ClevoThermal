@@ -16,5 +16,6 @@ struct DiskTemp {
 // hosts Windows comes first, the rest follow by index. Results are cached for
 // cache_ms.
 bool read_all(std::vector<DiskTemp>* out, std::string* why, unsigned cache_ms = 5000);
+bool unresponsive();
 
 } // namespace cfc::disk

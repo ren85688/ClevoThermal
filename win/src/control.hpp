@@ -42,6 +42,7 @@ struct Snapshot {
     bool cpu_temp_fault = false; // sustained CPU sensor failure: software control halted
     bool gpu_temp_fault = false; // sustained GPU meter failure: software control halted
     bool ec_unresponsive = false; // an EC operation exceeded its deadline; state uncertain
+    bool sensor_unresponsive = false; // MSR/PawnIO/NVML sensor call exceeded its deadline
     bool auto_restore_failed = false; // final EC auto request failed after a sensor fault
     PolicyOutput policy;     // evaluated once per sampler snapshot
 };
@@ -66,18 +67,21 @@ public:
     void stop();
 
     Snapshot snapshot() const;
+    std::uint64_t snapshot_sequence() const;
 
 private:
     void sampler_loop(std::stop_token stop, bool sample_now);
     void fan_loop(std::stop_token stop, int fan);
     void halt_for_sensor_fault(bool cpu, const char* sensor, int failures);
     void latch_ec_unresponsive();
+    void latch_sensor_unresponsive();
     bool any_sensor_fault() const {
         return cpu_fault_.load(std::memory_order_acquire) ||
                gpu_fault_.load(std::memory_order_acquire);
     }
     bool halt_requested() const {
-        return any_sensor_fault() || ec_fault_.load(std::memory_order_acquire);
+        return any_sensor_fault() || ec_fault_.load(std::memory_order_acquire) ||
+               sensor_fault_.load(std::memory_order_acquire);
     }
 
     const Config& cfg_;
@@ -113,6 +117,7 @@ private:
     std::atomic<bool> cpu_fault_{false};
     std::atomic<bool> gpu_fault_{false};
     std::atomic<bool> ec_fault_{false};
+    std::atomic<bool> sensor_fault_{false};
     int consecutive_cpu_temp_failures_ = 0;
     int consecutive_gpu_temp_failures_ = 0;
 

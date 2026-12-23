@@ -41,7 +41,8 @@ try {
 
 # ---- compile + link -------------------------------------------------------
 $sources = @(
-    'platform.cpp', 'log.cpp', 'wmi_acpi.cpp', 'ec_wmi.cpp', 'ec_win.cpp', 'ec_timeout.cpp', 'msr_pawnio.cpp',
+    'platform.cpp', 'log.cpp', 'wmi_acpi.cpp', 'ec_wmi.cpp', 'ec_win.cpp', 'ec_timeout.cpp', 'timed_executor.cpp',
+    'sensors_timeout.cpp', 'msr_pawnio.cpp',
     'sensors_win.cpp', 'config.cpp', 'curve.cpp', 'control.cpp', 'engine.cpp', 'ui.cpp',
     'curve_ui.cpp', 'screenshot.cpp', 'pch.cpp', 'power.cpp', 'disk.cpp',
     'fan_policy.cpp', 'display_sensors.cpp'

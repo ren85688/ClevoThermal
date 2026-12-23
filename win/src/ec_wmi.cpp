@@ -4,6 +4,7 @@
 #include "log.hpp"
 #include "wmi_acpi.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -67,15 +68,22 @@ public:
         std::lock_guard lock(mu_);
         if (failed_)
             return -1;
-
-        duty_[fan - 1] = percent * 255 / 100;
-        if (!wmi::set_duty(duty_[0], duty_[1])) {
+        if (auto_mode_[0] || auto_mode_[1])
+            return -1; // a partial auto hand-off cannot be safely mixed with 0x68
+        int next[2] = {duty_[0], duty_[1]};
+        next[fan - 1] = percent * 255 / 100;
+        if (next[0] < 0 || next[1] < 0)
+            return -1;
+        if (!wmi::set_duty(next[0], next[1])) {
             note_failure("set duty");
             return -1;
         }
+        duty_[0] = next[0];
+        duty_[1] = next[1];
         expect_[0] = duty_[0];
         expect_[1] = duty_[1];
         wrote_ = true;
+        read_failures_ = 0;
         // The BIOS/EC needs a moment to apply a new duty. Sleep until the first
         // meaningful readback instead of waking the old worker every 500 ms.
         next_check_at_ = clock::now() + std::chrono::milliseconds(1500);
@@ -87,9 +95,14 @@ public:
         if (fan != 1 && fan != 2)
             return -1;
         std::lock_guard lock(mu_);
-        wrote_ = false;
-        duty_[fan - 1] = -1;
         const bool ok = wmi::set_auto(fan == 1 ? 0x1u : 0x2u);
+        if (ok) {
+            auto_mode_[fan - 1] = true;
+            duty_[fan - 1] = -1;
+            wrote_ = false;
+            read_failures_ = 0;
+            strikes_ = 0;
+        }
         wake_cv_.notify_all();
         return ok ? 0 : -1;
     }
@@ -113,7 +126,9 @@ public:
     }
 
     const char* backend() const override { return "WMI"; }
-    bool unresponsive() const override { return wmi::unresponsive(); }
+    bool unresponsive() const override {
+        return wmi::unresponsive() || failed_latched_.load(std::memory_order_acquire);
+    }
 
 private:
     void stop() {
@@ -130,6 +145,7 @@ private:
 
     void note_failure(const char* what) {
         failed_ = true;
+        failed_latched_.store(true, std::memory_order_release);
         wrote_ = false;
         errorf("WMI fan write failed ({}); restoring EC auto", what);
         wmi::set_auto(0x0F);
@@ -154,9 +170,18 @@ private:
 
             wmi::FanInfo i1, i2;
             if (!wmi::read_fan_info(1, &i1) || !wmi::read_fan_info(2, &i2)) {
-                next_check_at_ = clock::now() + std::chrono::milliseconds(500);
+                if (++read_failures_ >= 2) {
+                    errorf("WMI duty readback failed twice; restoring EC auto");
+                    wmi::set_auto(0x0F);
+                    failed_ = true;
+                    failed_latched_.store(true, std::memory_order_release);
+                    wrote_ = false;
+                } else {
+                    next_check_at_ = clock::now() + std::chrono::milliseconds(500);
+                }
                 continue;
             }
+            read_failures_ = 0;
             const bool ok1 = std::abs(i1.duty - expect_[0]) <= kDutyTolerance;
             const bool ok2 = std::abs(i2.duty - expect_[1]) <= kDutyTolerance;
             if (ok1 && ok2) {
@@ -172,6 +197,7 @@ private:
                    expect_[0], expect_[1], i1.duty, i2.duty);
             wmi::set_auto(0x0F);
             failed_ = true;
+            failed_latched_.store(true, std::memory_order_release);
             wrote_ = false;
         }
     }
@@ -184,6 +210,9 @@ private:
     bool failed_ = false;
     bool wrote_ = false;
     int strikes_ = 0;
+    int read_failures_ = 0;
+    bool auto_mode_[2] = {false, false};
+    std::atomic<bool> failed_latched_{false};
     int duty_[2] = {-1, -1};
     int expect_[2] = {-1, -1};
     clock::time_point next_check_at_{};

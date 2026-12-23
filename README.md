@@ -183,7 +183,29 @@ pcie_saving=false    # 南桥（PCH）降温开关状态，启动时自动恢复
   EC 原生调用卡死。若挂起调用日后自行返回，分离的 I/O 线程会清理并释放其资源。
 - 回归测试使用 `BlockingEc` 模拟永不返回的驱动调用：验证 80 ms 超时测试中调用在期限返回 `kEcTimeout`、
   后续 `set_auto` 在 200 ms 内快速失败且不触碰卡死后端、销毁 wrapper 不超过 500 ms、放行阻塞调用后
-  detached worker 释放资源；`Control::stop()` 在底层调用仍卡住时小于 1200 ms 返回并正确锁存状态。
+detached worker 释放资源；`Control::stop()` 在底层调用仍卡住时小于 1200 ms 返回并正确锁存状态。
+
+### 后台显示、传感器与管道修复（v2.17.4）
+
+- 新增通用 `TimedExecutor`（detached 单 I/O 线程 + 有界等待）。**PCH 温度读取/关闭**和**磁盘温度读取**
+  各自最多等待 **3500 ms**；超时后后端标记 unresponsive，后续调用立即失败，不再阻塞
+  `DisplaySensors::stop()`/退出。磁盘超时不覆盖 UI 上最后一次有效温度列表。
+- 真实 MSR/PawnIO/NVML 传感器由 `TimedSensors` 包装：`open`、CPU 温度/能耗、GPU meter、GPU 客户端查询
+  最多等待 **6000 ms**（长于 nvidia-smi 的 5000 ms，让正常子进程超时先返回）。超时后
+  `ISensors::unresponsive()` 为真，采样器发布 `Snapshot::sensor_unresponsive` 并停止软件调速；UI 单独提示
+  传感器底层调用超时。挂起的原生调用线程同样被隔离，不会阻止 `Control::stop()`/退出。
+- `run_capture` 不再先等 nvidia-smi 退出再读管道：用 `PeekNamedPipe`/`ReadFile` 在等待期间持续排空
+  stdout/stderr，避免输出超过 64 KiB 管道容量时子进程与父进程互相等待；输出上限 1 MiB，超时/超限会
+  终止并回收进程。nvidia-smi 的 5000 ms 期限保持不变。
+- WMI 风扇后端记录每风扇自动/手动状态：单风扇 `set_auto` 成功后禁止混用 `0x68` 写入，`set_speed` 仅在
+  两个有效 duty 都存在且都非自动时才更新状态；写入失败不再提前污染 `duty_`。watchdog 连续两次回读失败
+  也会恢复 EC auto 并把 WMI 后端锁存为 unresponsive，而不是无限重试且不报错。
+- UI 定时器只有在 `Control` 快照序列或显示传感器代次变化/重新显示时才重绘，不再每秒无条件
+  `InvalidateRect`；`DisplaySensors::configure` 仅在显示开关或刷新间隔实际变化时重排 PCH/磁盘/PCIe 查询，
+  修改联动/强制冷却参数不会顺带强制硬件轮询。风扇降速中间帧的显示频率随采样周期更新。
+
+验证：新增 `BlockingSensors`/`TimedExecutor` 回归覆盖传感器超时快速失败、detached 资源释放、控制层
+`sensor_unresponsive` 锁存与有界 stop；显示 worker 测试确认无关策略修改不触发额外 PCH/磁盘/PCIe 读取。
 
 ## 风扇联动辅助与强制冷却（v2.9 起）
 
@@ -362,7 +384,7 @@ WMI 方法号与返回格式依 BIOS 版本而变，其他机型请先跑 `/prob
 
 ## 作者
 
-**浮生如梦三千** — Windows 移植与维护（WMI 后端、界面、PCH / 硬盘温度功能）。当前版本 **v2.17.3**。
+**浮生如梦三千** — Windows 移植与维护（WMI 后端、界面、PCH / 硬盘温度功能）。当前版本 **v2.17.4**。
 
 ## 致谢与协议来源
 

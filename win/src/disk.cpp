@@ -1,6 +1,7 @@
 #include "disk.hpp"
 
 #include "disk_cache.hpp"
+#include "timed_executor.hpp"
 
 #include <windows.h>
 #include <winioctl.h>
@@ -9,6 +10,7 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -240,7 +242,15 @@ bool read_temperature(const std::wstring& path, int* celsius) {
 
 } // namespace
 
-bool read_all(std::vector<DiskTemp>* out, std::string* why, unsigned cache_ms) {
+namespace {
+TimedExecutor& executor() {
+    static TimedExecutor* const instance =
+        new TimedExecutor(std::chrono::milliseconds(3500), "disk temperature read");
+    return *instance;
+}
+} // namespace
+
+bool read_all_native(std::vector<DiskTemp>* out, std::string* why, unsigned cache_ms) {
     std::lock_guard lock(g_mu);
     const ULONGLONG now = ::GetTickCount64();
     const unsigned cache = cache_ms < 500 ? 500 : cache_ms;
@@ -302,5 +312,28 @@ bool read_all(std::vector<DiskTemp>* out, std::string* why, unsigned cache_ms) {
         *out = g_cache.disks;
     return !g_cache.disks.empty();
 }
+
+bool read_all(std::vector<DiskTemp>* out, std::string* why, unsigned cache_ms) {
+    struct Result {
+        bool ok = false;
+        std::vector<DiskTemp> disks;
+        std::string why;
+    };
+    auto result = std::make_shared<Result>();
+    if (!executor().run([result, cache_ms] {
+            result->ok = read_all_native(&result->disks, &result->why, cache_ms);
+        })) {
+        if (why)
+            *why = "磁盘温度读取超时；设备调用可能卡死";
+        return false;
+    }
+    if (out)
+        *out = std::move(result->disks);
+    if (!result->ok && why)
+        *why = result->why;
+    return result->ok;
+}
+
+bool unresponsive() { return executor().unresponsive(); }
 
 } // namespace cfc::disk

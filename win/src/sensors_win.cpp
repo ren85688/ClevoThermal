@@ -1,4 +1,5 @@
 #include "sensors.hpp"
+#include "sensors_timeout.hpp"
 
 #include "dts.hpp"
 #include "log.hpp"
@@ -94,19 +95,57 @@ QueryStatus run_capture(const std::wstring& cmdline, int timeout_ms, std::string
         return QueryStatus::Failed;
     }
 
-    const DWORD wait = ::WaitForSingleObject(pi.hProcess, static_cast<DWORD>(timeout_ms));
-    const bool timed_out = wait == WAIT_TIMEOUT;
-    if (timed_out)
-        ::TerminateProcess(pi.hProcess, 1);
-
     out.clear();
-    char buf[512];
-    DWORD got = 0;
-    while (::ReadFile(rd, buf, sizeof(buf), &got, nullptr) && got > 0)
-        out.append(buf, got);
+    char buf[4096];
+    constexpr std::size_t kMaxCaptureBytes = 1024 * 1024;
+    bool capture_ok = true;
+    const auto drain_available = [&] {
+        for (;;) {
+            DWORD available = 0;
+            if (!::PeekNamedPipe(rd, nullptr, 0, nullptr, &available, nullptr) || available == 0)
+                return true;
+            const DWORD want = available < sizeof(buf) ? available : sizeof(buf);
+            DWORD got = 0;
+            if (!::ReadFile(rd, buf, want, &got, nullptr) || got == 0)
+                return true;
+            if (out.size() + got > kMaxCaptureBytes)
+                return false;
+            out.append(buf, got);
+        }
+    };
+
+    // Drain stdout/stderr while the child runs. Waiting for exit first can
+    // deadlock when the child fills the pipe and blocks on its next write.
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    bool timed_out = false;
+    bool process_exited = false;
+    for (;;) {
+        capture_ok = drain_available();
+        if (!capture_ok) {
+            ::TerminateProcess(pi.hProcess, 1);
+            break;
+        }
+        if (::WaitForSingleObject(pi.hProcess, 0) != WAIT_TIMEOUT) {
+            process_exited = true;
+            break;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            timed_out = true;
+            ::TerminateProcess(pi.hProcess, 1);
+            break;
+        }
+        const auto remaining =
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+        ::WaitForSingleObject(pi.hProcess,
+                              static_cast<DWORD>(std::clamp<long long>(remaining, 1, 10)));
+    }
+    if (process_exited && capture_ok)
+        capture_ok = drain_available();
     ::CloseHandle(rd);
 
-    if (!timed_out)
+    if (!process_exited)
         ::WaitForSingleObject(pi.hProcess, 1000);
     DWORD code = 0;
     ::GetExitCodeProcess(pi.hProcess, &code);
@@ -115,6 +154,8 @@ QueryStatus run_capture(const std::wstring& cmdline, int timeout_ms, std::string
 
     if (timed_out)
         return QueryStatus::Timeout;
+    if (!capture_ok)
+        return QueryStatus::Failed;
     // Empty output is a valid answer for --query-compute-apps (no clients), so
     // only a non-zero exit code marks the call as failed.
     if (code != 0)
@@ -725,9 +766,9 @@ private:
 
 std::unique_ptr<ISensors> make_real_sensors(const std::string& cpu_temp_source,
                                            const std::string& temp_source) {
-    return std::make_unique<RealSensors>(cpu_temp_source, temp_source);
+    return make_timed_sensors(
+        std::make_unique<RealSensors>(cpu_temp_source, temp_source));
 }
 std::unique_ptr<ISensors> make_sim_sensors() { return std::make_unique<SimSensors>(); }
 
 } // namespace cfc
-

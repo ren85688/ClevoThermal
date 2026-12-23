@@ -37,6 +37,7 @@ public:
     // engine. False means both fans accepted auto (or no stop has run yet).
     bool auto_restore_failed() const { return auto_restore_failed_; }
     Snapshot snapshot() const;
+    std::uint64_t snapshot_sequence() const;
     const Config* config() const { return running_ || cfg_loaded_ ? &cfg_ : nullptr; }
     std::string backend() const { return backend_; }
     // "MSR" or "EC": which backend actually supplies the CPU temperature.

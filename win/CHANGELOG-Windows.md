@@ -1,6 +1,49 @@
 # ClevoFanControl Windows 更新记录
 
-当前版本：**v2.17.3**。
+当前版本：**v2.17.4**。
+
+## v2.17.4（2026-12-23）
+
+修复第五轮审查确认的后台硬件调用边界、nvidia-smi 管道、WMI 单风扇状态，并做两项低风险性能优化。
+
+### 后台显示与传感器超时
+
+- 新增 `timed_executor.hpp/cpp`：通用 `TimedExecutor` 在 detached 单 I/O 线程执行硬件/系统调用，调用方
+  有界等待，超时后永久标记 unresponsive 并拒绝后续调用；正常未超时的析构只短暂等待 worker 退出。
+- PCH：`pch::read`、`pch::shutdown` 的 PawnIO 初始化/读取/释放全部经 3500 ms executor；静态 PawnIO
+  句柄只由该执行线程访问，超时后不再把危险的原生调用 detach 到会访问已卸载库的普通线程。
+- 磁盘：`disk::read_all` 的整次枚举/SMART/DeviceIoControl 查询经 3500 ms executor；超时/后端 unresponsive
+  时 `DisplaySensors` 保留最后有效磁盘快照，不再用空列表覆盖。
+- 真实传感器工厂返回 `TimedSensors`：`open`、CPU 温度、CPU 能耗、GPU meter、GPU clients 全部走
+  6000 ms 有界执行（比 nvidia-smi 5000 ms 长），并缓存 open 后的 GPU present/temp source/debug 元数据。
+  `ISensors::unresponsive()`、`Snapshot::sensor_unresponsive` 独立于 EC unresponsive；采样线程发现后锁存并
+  退出，UI 单独提示传感器底层调用超时，风扇线程经 `halt_requested()` 停止写入。
+- `TimedSensors` 持有 inner 的 `shared_ptr`，任务捕获该引用；超时销毁 wrapper 时挂起调用仍拥有其
+  传感器对象，不会出现 this/inner 悬空。
+
+### nvidia-smi 与 WMI
+
+- nvidia-smi `run_capture` 在等待子进程期间使用 `PeekNamedPipe` + `ReadFile` 持续排空 stdout/stderr，
+  修复输出填满 64 KiB 管道后父子互等直到5秒超时的问题；输出上限1 MiB，超限/超时终止进程，之后有界
+  等待回收并关闭 handle。进程正常退出后再 drain 剩余可读数据，不阻塞等待 EOF。
+- `WmiEc` 增加每风扇 `auto_mode_[]`：`set_auto` 仅在成功后把该风扇标 auto/duty=-1，`set_speed` 在任一
+  风扇 auto 时拒绝混用 0x68，写入前验证两个 duty 均有效，写入成功后才更新 `duty_`。这修复单风扇 auto
+  后状态不一致、失败写入污染状态的问题。
+- `WmiEc` watchdog：回读查询连续失败2次时记录错误、请求全风扇 EC auto，并永久锁存后端失败；只有成功
+  读回后才继续做数值校验。`note_failure`/看门狗失败通过 `failed_latched_` 暴露为 unresponsive，控制层
+  会进入硬件状态不确定故障路径，而不是对注定失败的 WMI 后端无限重试。
+
+### 性能
+
+- UI 定时器条件重绘：仅在 `Engine::snapshot_sequence()` 或 `DisplaySensors::revision()` 变化、窗口重新
+  可见时 `InvalidateRect`；仍每5秒更新托盘提示。风扇正在斜坡调整时的中间速度显示随采样快照更新。
+- `DisplaySensors::configure` 仅在 `show_pch/show_disk/pch_refresh_ms/disk_refresh_ms` 实际变化时更新；
+  单纯切换联动/强制冷却策略不再重置调度或立即触发 PCH/磁盘/PCIe 读取。每次发布增加 display generation。
+
+### 验证
+
+MinGW-w64 GCC 16.2 `-O2 -DNDEBUG` 编译通过；单元与控制测试合计 **141 + 91 项断言全部通过**，
+控制测试额外重复运行一次仍为 91 项全通过。
 
 ## v2.17.3（2026-12-23）
 

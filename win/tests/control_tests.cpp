@@ -4,6 +4,7 @@
 #include "display_sensors.hpp"
 #include "ec_timeout.hpp"
 #include "log.hpp"
+#include "sensors_timeout.hpp"
 
 #include <algorithm>
 #include <array>
@@ -43,6 +44,7 @@ bool read_all(std::vector<DiskTemp>* out, std::string* why, unsigned) {
         why->clear();
     return true;
 }
+bool unresponsive() { return false; }
 } // namespace cfc::disk
 
 namespace cfc::power {
@@ -160,6 +162,7 @@ public:
     struct Shared {
         std::atomic<bool> entered{false};
         std::atomic<bool> release{false};
+        std::atomic<bool> block_enabled{true};
         std::atomic<int> auto_calls{0};
         std::mutex mu;
         std::condition_variable cv;
@@ -193,6 +196,35 @@ public:
 
 private:
     std::shared_ptr<Shared> shared_;
+};
+
+class BlockingSensors final : public cfc::ISensors {
+public:
+    explicit BlockingSensors(std::shared_ptr<BlockingEc::Shared> shared)
+        : shared_(std::move(shared)) {}
+    bool open(std::string*) override { return true; }
+    std::optional<int> cpu_temp_c() override {
+        if (!shared_->block_enabled.load())
+            return 50;
+        shared_->entered.store(true);
+        std::unique_lock lock(shared_->mu);
+        shared_->cv.wait(lock, [&] { return shared_->release.load(); });
+        return 50;
+    }
+    std::optional<std::uint64_t> cpu_energy_uj() override { return std::nullopt; }
+    bool gpu_present() const override { return false; }
+    cfc::QueryStatus gpu_meter(cfc::GpuMeter* out) override {
+        *out = {};
+        return cfc::QueryStatus::Failed;
+    }
+    cfc::QueryStatus gpu_clients(const std::vector<std::string>&,
+                                 cfc::GpuProcList*) override {
+        return cfc::QueryStatus::Failed;
+    }
+    std::string temp_source_name() const override { return "blocking-sensor"; }
+
+private:
+    std::shared_ptr<BlockingEc::Shared> shared_;
 };
 
 class FakeSensors final : public cfc::ISensors {
@@ -981,6 +1013,70 @@ void test_control_latches_ec_timeout_without_hanging() {
     shared->cv.notify_all();
 }
 
+void test_timed_sensors_bounds_hung_msr_or_nvml_call() {
+    auto shared = std::make_shared<BlockingEc::Shared>();
+    auto timed = cfc::make_timed_sensors(
+        std::make_unique<BlockingSensors>(shared), std::chrono::milliseconds(80));
+    std::string err;
+    check(timed->open(&err) && !timed->gpu_present() &&
+              timed->temp_source_name() == "blocking-sensor",
+          "timed sensors forward open metadata through the bounded worker");
+    const auto started = Clock::now();
+    const auto temperature = timed->cpu_temp_c();
+    const auto elapsed =
+        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started);
+    check(!temperature && timed->unresponsive() && elapsed >= std::chrono::milliseconds(60) &&
+              elapsed < std::chrono::milliseconds(900),
+          "a blocked MSR/NVML sensor call returns no reading at its deadline and marks sensors unresponsive");
+    const auto next_started = Clock::now();
+    cfc::GpuMeter meter;
+    const auto status = timed->gpu_meter(&meter);
+    check(status == cfc::QueryStatus::Timeout &&
+              std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - next_started) <
+                  std::chrono::milliseconds(200),
+          "later sensor calls fail fast after the backend is unresponsive");
+    std::weak_ptr<BlockingEc::Shared> observed = shared;
+    const auto destroy_started = Clock::now();
+    timed.reset();
+    check(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - destroy_started) <
+              std::chrono::milliseconds(500),
+          "destroying timed sensors does not join a blocked native sensor call");
+    shared->release = true;
+    shared->cv.notify_all();
+    shared.reset();
+    check(wait_until([&] { return observed.expired(); }, 1800ms),
+          "the detached sensor worker releases its backend after the blocked call returns");
+}
+
+void test_control_latches_hung_sensor_without_hanging() {
+    const auto cfg = make_config(200);
+    auto curves = cfc::default_curves();
+    curves.interval_sec = 1;
+    curves.show_rpm = false;
+    curves.show_power = false;
+    auto shared = std::make_shared<BlockingEc::Shared>();
+    shared->block_enabled = false;
+    auto timed = cfc::make_timed_sensors(
+        std::make_unique<BlockingSensors>(shared), std::chrono::milliseconds(100));
+    FakeEc ec;
+    cfc::Control control(cfg, ec, *timed, &curves);
+    std::string err;
+    check(control.probe(&err), "probe for blocked sensor integration case");
+    shared->block_enabled = true;
+    control.start(true);
+    const bool latched = wait_until(
+        [&] { return control.snapshot().sensor_unresponsive; }, 1300ms);
+    check(latched && timed->unresponsive() && !control.snapshot().ec_unresponsive,
+          "sampler latches sensor unresponsiveness separately from EC faults");
+    const auto stop_started = Clock::now();
+    control.stop();
+    check(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - stop_started) <
+              std::chrono::milliseconds(1200),
+          "Control::stop returns promptly while an MSR/NVML sensor call is blocked");
+    shared->release = true;
+    shared->cv.notify_all();
+}
+
 void test_fan_assist_raises_auxiliary_fan_only() {
     const auto cfg = make_config(200);
     auto curves = cfc::default_curves();
@@ -1083,6 +1179,32 @@ void test_display_worker_is_visible_only() {
     display.stop();
 }
 
+void test_display_configure_ignores_non_display_changes() {
+    namespace pch = cfc::pch;
+    namespace disk = cfc::disk;
+    namespace power = cfc::power;
+    pch::g_fake_pch_reads = 0;
+    disk::g_fake_disk_reads = 0;
+    power::g_fake_pcie_reads = 0;
+    auto curves = cfc::default_curves();
+    curves.pch_refresh_ms = 5000;
+    curves.disk_refresh_ms = 5000;
+    cfc::DisplaySensors display;
+    display.configure(curves);
+    display.set_visible(true);
+    const bool initial = wait_until(
+        [&] { return pch::g_fake_pch_reads.load() == 1 && disk::g_fake_disk_reads.load() == 1; },
+        1000ms);
+    curves.fan_assist.enabled = true;
+    curves.force_cooling.target_temp = 72;
+    display.configure(curves);
+    std::this_thread::sleep_for(200ms);
+    check(initial && pch::g_fake_pch_reads.load() == 1 && disk::g_fake_disk_reads.load() == 1 &&
+              power::g_fake_pcie_reads.load() == 1,
+          "configure ignores non-display policy changes and does not force sensor polling");
+    display.stop();
+}
+
 } // namespace
 
 int main() {
@@ -1111,8 +1233,11 @@ int main() {
     test_gpu_idle_pause_does_not_count_as_failure();
     test_timed_ec_bounds_blocked_calls();
     test_control_latches_ec_timeout_without_hanging();
+    test_timed_sensors_bounds_hung_msr_or_nvml_call();
+    test_control_latches_hung_sensor_without_hanging();
     test_fan_assist_raises_auxiliary_fan_only();
     test_display_worker_is_visible_only();
+    test_display_configure_ignores_non_display_changes();
 
     std::printf("\n%s (%d failure%s)\n", g_failures == 0 ? "PASS" : "FAIL", g_failures,
                 g_failures == 1 ? "" : "s");

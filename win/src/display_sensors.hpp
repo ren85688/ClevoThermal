@@ -20,6 +20,7 @@ struct DisplaySnapshot {
     bool pch_ok = false;
     std::vector<disk::DiskTemp> disks;
     bool pcie_on = false;
+    std::uint64_t generation = 0; // increments whenever the background worker publishes
 };
 
 class DisplaySensors {
@@ -34,6 +35,7 @@ public:
     void configure(const Curves& curves);
     void set_visible(bool visible);
     DisplaySnapshot snapshot() const;
+    std::uint64_t revision() const;
     void stop();
 
 private:

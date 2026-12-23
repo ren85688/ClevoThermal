@@ -2,6 +2,7 @@
 
 #include "log.hpp"
 #include "platform.hpp"
+#include "timed_executor.hpp"
 
 #include <windows.h>
 
@@ -9,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -182,7 +184,17 @@ bool decode(unsigned long long raw, unsigned long long route, int* celsius, std:
 
 } // namespace
 
-bool read(int* celsius, std::string* why, unsigned cache_ms) {
+namespace {
+TimedExecutor& executor() {
+    // Deliberately process-lifetime: a timed-out native call holds its own
+    // reference to the executor state and must outlive any UI object.
+    static TimedExecutor* const instance =
+        new TimedExecutor(std::chrono::milliseconds(3500), "PCH temperature read");
+    return *instance;
+}
+} // namespace
+
+bool read_native(int* celsius, std::string* why, unsigned cache_ms) {
     std::lock_guard lock(g_mu);
     const ULONGLONG now = ::GetTickCount64();
     const unsigned cache = cache_ms < 500 ? 500 : cache_ms;
@@ -228,7 +240,7 @@ bool read(int* celsius, std::string* why, unsigned cache_ms) {
     return true;
 }
 
-void shutdown() {
+void shutdown_native() {
     std::lock_guard lock(g_mu);
     State& s = state();
     release(s);
@@ -237,6 +249,40 @@ void shutdown() {
     g_cache_at = 0;
     g_cache_ok = false;
     g_cache_why.clear();
+}
+
+bool read(int* celsius, std::string* why, unsigned cache_ms) {
+    struct Result {
+        bool ok = false;
+        int celsius = 0;
+        std::string why;
+    };
+    auto result = std::make_shared<Result>();
+    if (!executor().run([result, cache_ms] {
+            result->ok = read_native(&result->celsius, &result->why, cache_ms);
+        })) {
+        if (why)
+            *why = "PCH 温度读取超时；PawnIO 调用可能卡死";
+        return false;
+    }
+    if (!result->ok) {
+        if (why)
+            *why = result->why;
+        return false;
+    }
+    if (celsius)
+        *celsius = result->celsius;
+    return true;
+}
+
+void shutdown() {
+    auto done = std::make_shared<bool>(false);
+    if (executor().run([done] {
+            shutdown_native();
+            *done = true;
+        })) {
+        (void)*done;
+    }
 }
 
 } // namespace cfc::pch

@@ -17,6 +17,12 @@ DisplaySensors::~DisplaySensors() { stop(); }
 void DisplaySensors::configure(const Curves& curves) {
     {
         std::lock_guard lock(mu_);
+        const bool changed =
+            show_pch_ != curves.show_pch || show_disk_ != curves.show_disk ||
+            pch_interval_ != std::chrono::milliseconds(curves.pch_refresh_ms) ||
+            disk_interval_ != std::chrono::milliseconds(curves.disk_refresh_ms);
+        if (!changed)
+            return;
         show_pch_ = curves.show_pch;
         show_disk_ = curves.show_disk;
         pch_interval_ = std::chrono::milliseconds(curves.pch_refresh_ms);
@@ -54,6 +60,11 @@ void DisplaySensors::set_visible(bool visible) {
 DisplaySnapshot DisplaySensors::snapshot() const {
     std::lock_guard lock(mu_);
     return snapshot_;
+}
+
+std::uint64_t DisplaySensors::revision() const {
+    std::lock_guard lock(mu_);
+    return snapshot_.generation;
 }
 
 void DisplaySensors::stop() {
@@ -131,11 +142,12 @@ void DisplaySensors::worker(std::stop_token stop) {
         int pch_c = 0;
         bool pch_ok = false;
         std::vector<disk::DiskTemp> disks;
+        bool disk_timed_out = false;
         bool pcie_on = false;
         if (task.pch)
             pch_ok = pch::read(&pch_c, nullptr, task.pch_cache_ms);
-        if (task.disk)
-            disk::read_all(&disks, nullptr, task.disk_cache_ms);
+        if (task.disk && !disk::read_all(&disks, nullptr, task.disk_cache_ms))
+            disk_timed_out = disk::unresponsive();
         if (task.pcie)
             pcie_on = power::pcie_saving_active();
 
@@ -146,10 +158,11 @@ void DisplaySensors::worker(std::stop_token stop) {
                 if (pch_ok)
                     snapshot_.pch_c = pch_c;
             }
-            if (task.disk)
+            if (task.disk && !disk_timed_out)
                 snapshot_.disks = std::move(disks);
             if (task.pcie)
                 snapshot_.pcie_on = pcie_on;
+            ++snapshot_.generation;
         }
     }
 }

@@ -46,7 +46,7 @@ namespace {
 constexpr wchar_t kClassName[] = L"CfcMainWnd";
 constexpr wchar_t kSimClassName[] = L"CfcMainWndSim";
 constexpr wchar_t kAppName[] = L"Clevo 风扇控制";
-constexpr wchar_t kAppVersion[] = L"2.17.3";
+constexpr wchar_t kAppVersion[] = L"2.17.4";
 constexpr wchar_t kTaskName[] = L"ClevoFanControl";
 constexpr wchar_t kMutexName[] = L"ClevoFanControl.Win.3";
 constexpr wchar_t kSimMutexName[] = L"ClevoFanControl.Win.3.Sim";
@@ -982,14 +982,17 @@ void poll_control_fault(HWND hwnd) {
     const bool cpu_fault = snap.cpu_temp_fault;
     const bool gpu_fault = snap.gpu_temp_fault;
     const bool ec_fault = snap.ec_unresponsive;
-    if (!cpu_fault && !gpu_fault && !ec_fault)
+    const bool sensor_fault = snap.sensor_unresponsive;
+    if (!cpu_fault && !gpu_fault && !ec_fault && !sensor_fault)
         return;
     finish_curve_updates(hwnd);
     g_engine.stop();
     g_error = true;
     const std::wstring source =
         ec_fault ? L"EC 底层操作超时，硬件状态不确定"
-                 : (cpu_fault ? L"CPU 温度连续读取失败" : L"GPU 温度连续读取失败");
+                 : (sensor_fault ? L"传感器底层调用超时（MSR/PawnIO/NVML），硬件状态可能不确定"
+                                 : (cpu_fault ? L"CPU 温度连续读取失败"
+                                              : L"GPU 温度连续读取失败"));
     if (g_engine.auto_restore_failed()) {
         g_error_text = source +
             std::wstring(L"；软件调速已停止，但交还 EC 自动控制失败。请立即检查风扇状态，"
@@ -1251,8 +1254,22 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const bool visible = ::IsWindowVisible(hwnd) != FALSE;
             if (g_display)
                 g_display->set_visible(visible);
-            if (visible)
-                ::InvalidateRect(hwnd, nullptr, FALSE);
+            static bool was_visible = false;
+            static std::uint64_t painted_snapshot = ~std::uint64_t{0};
+            static std::uint64_t painted_display = ~std::uint64_t{0};
+            if (visible) {
+                const auto snapshot_now = g_engine.snapshot_sequence();
+                const auto display_now = g_display ? g_display->revision() : 0;
+                if (!was_visible || snapshot_now != painted_snapshot ||
+                    display_now != painted_display) {
+                    painted_snapshot = snapshot_now;
+                    painted_display = display_now;
+                    ::InvalidateRect(hwnd, nullptr, FALSE);
+                }
+                was_visible = true;
+            } else {
+                was_visible = false;
+            }
             if (++ticks % 5 == 0)
                 tray_update(hwnd);
         }

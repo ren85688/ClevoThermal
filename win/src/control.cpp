@@ -142,6 +142,11 @@ Snapshot Control::snapshot() const {
     return snap_;
 }
 
+std::uint64_t Control::snapshot_sequence() const {
+    std::lock_guard lock(mu_);
+    return snapshot_seq_;
+}
+
 void Control::halt_for_sensor_fault(bool cpu, const char* sensor, int failures) {
     if (cpu)
         cpu_fault_.store(true, std::memory_order_release);
@@ -224,6 +229,20 @@ void Control::latch_ec_unresponsive() {
                "hardware state is uncertain");
 }
 
+void Control::latch_sensor_unresponsive() {
+    const bool first = !sensor_fault_.exchange(true, std::memory_order_acq_rel);
+    {
+        std::lock_guard lock(mu_);
+        snap_.sensor_unresponsive = true;
+        snap_.policy = {};
+        ++snapshot_seq_;
+    }
+    data_cv_.notify_all();
+    if (first)
+        errorf("sensor backend became unresponsive after an operation timeout; software control "
+               "halted");
+}
+
 void Control::sampler_loop(std::stop_token stop, bool sample_now) {
     // There is one control law now: curve.toml supplies both the period and the
     // targets. RPM and package power are optional display readouts with
@@ -258,6 +277,10 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
                 latch_ec_unresponsive();
                 break;
             }
+            if (sensors_.unresponsive()) {
+                latch_sensor_unresponsive();
+                break;
+            }
         }
         skip_wait = false;
 
@@ -280,6 +303,10 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
                 last_tp = now_tp;
             }
         }
+        if (sensors_.unresponsive()) {
+            latch_sensor_unresponsive();
+            break;
+        }
 
         int cpu_temp_now = last_cpu_temp_;
         bool cpu_temp_fresh = false;
@@ -290,6 +317,10 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
             consecutive_cpu_temp_failures_ = 0;
         } else {
             ++consecutive_cpu_temp_failures_;
+        }
+        if (sensors_.unresponsive()) {
+            latch_sensor_unresponsive();
+            break;
         }
         if (consecutive_cpu_temp_failures_ >= kCpuTempFailureLimit) {
             // A frozen last reading is fine for a brief glitch, never for an
@@ -393,6 +424,10 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
         } else {
             consecutive_gpu_temp_failures_ = 0;
         }
+        if (sensors_.unresponsive()) {
+            latch_sensor_unresponsive();
+            break;
+        }
 
         if (used_real_gpu && fresh_reading)
             gpu_hist_.push(last_gpu_power_);
@@ -479,6 +514,9 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
                 // ordinary snapshot.
                 snap_.ec_unresponsive = true;
                 snap_.policy = {};
+            } else if (sensor_fault_.load(std::memory_order_acquire)) {
+                snap_.sensor_unresponsive = true;
+                snap_.policy = {};
             } else {
                 // The fan threads own speed; keep what they last wrote.
                 next.fans[0].speed = snap_.fans[0].speed;
@@ -492,7 +530,8 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
             ++snapshot_seq_;
         }
         data_cv_.notify_all();
-        if (ec_fault_.load(std::memory_order_acquire))
+        if (ec_fault_.load(std::memory_order_acquire) ||
+            sensor_fault_.load(std::memory_order_acquire))
             break;
     }
 }

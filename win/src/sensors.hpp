@@ -53,6 +53,10 @@ public:
     // Which backend actually supplies the CPU temperature ("MSR" / "EC"), for
     // the status line. Empty when unknown.
     virtual std::string temp_source_name() const { return {}; }
+
+    // True after a sensor backend call exceeded its deadline. Calls after that
+    // fail fast instead of waiting on another hung driver invocation.
+    virtual bool unresponsive() const { return false; }
 };
 
 std::unique_ptr<ISensors> make_real_sensors(const std::string& cpu_temp_source = "auto",

@@ -152,4 +152,8 @@ Snapshot Engine::snapshot() const {
     return last_snap_;
 }
 
+std::uint64_t Engine::snapshot_sequence() const {
+    return control_ ? control_->snapshot_sequence() : 0;
+}
+
 } // namespace cfc
