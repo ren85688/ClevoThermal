@@ -41,6 +41,27 @@ private:
     mutable std::vector<Segment> cached_segments_;
 };
 
+// Hard point limit enforced by validate_curves()/save_curves().
+inline constexpr int kMaxCurvePoints = 32;
+// Fixed temperature rows shown in the curve editor's table. The editor treats
+// these temperatures as persistent curve nodes: missing rows are interpolated
+// for display and are inserted on save by applying the table cells. Capacity
+// accounting below reserves room for them so graph editing cannot consume the
+// last slots and make save fail validation afterwards.
+inline constexpr int kCurveTableRows = 10;
+inline constexpr int kCurveTableTemps[kCurveTableRows] = {90, 85, 80, 75, 70,
+                                                          65, 60, 55, 50, 45};
+
+// Number of fixed table temperatures not currently present as curve points.
+int missing_curve_table_points(const FanCurve& curve);
+// Point count the curve will have after the editor inserts every missing fixed
+// table temperature (points.size() + missing_curve_table_points(curve)).
+int synced_curve_point_count(const FanCurve& curve);
+// Inserts or updates a point. Returns false without modifying the curve when a
+// new point would make synced_curve_point_count() exceed kMaxCurvePoints.
+// Updating an existing temperature always succeeds.
+bool set_curve_point_checked(FanCurve& curve, int temp, int speed);
+
 struct Curves {
     FanCurve cpu;
     FanCurve gpu;

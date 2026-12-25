@@ -16,15 +16,14 @@ namespace cfc {
 namespace {
 
 constexpr int kMinPoints = 2;
-constexpr int kMaxPoints = 32;
 
 bool validate(const FanCurve& c, std::string_view name) {
     if (static_cast<int>(c.points.size()) < kMinPoints) {
         logf("[{}] a curve needs at least {} points", name, kMinPoints);
         return false;
     }
-    if (static_cast<int>(c.points.size()) > kMaxPoints) {
-        logf("[{}] a curve can have at most {} points, got {}", name, kMaxPoints,
+    if (static_cast<int>(c.points.size()) > kMaxCurvePoints) {
+        logf("[{}] a curve can have at most {} points, got {}", name, kMaxCurvePoints,
              c.points.size());
         return false;
     }
@@ -267,6 +266,62 @@ double FanCurve::speed_at_f(double temp_c) const {
 
 int FanCurve::speed_at(int temp_c) const {
     return static_cast<int>(std::lround(speed_at_f(static_cast<double>(temp_c))));
+}
+
+namespace {
+
+bool is_curve_table_temp(int temp) {
+    for (const int table_temp : kCurveTableTemps) {
+        if (table_temp == temp)
+            return true;
+    }
+    return false;
+}
+
+bool curve_has_point(const FanCurve& curve, int temp) {
+    for (const auto& [point_temp, speed] : curve.points) {
+        (void)speed;
+        if (point_temp == temp)
+            return true;
+    }
+    return false;
+}
+
+} // namespace
+
+int missing_curve_table_points(const FanCurve& curve) {
+    int missing = 0;
+    for (const int table_temp : kCurveTableTemps) {
+        if (!curve_has_point(curve, table_temp))
+            ++missing;
+    }
+    return missing;
+}
+
+int synced_curve_point_count(const FanCurve& curve) {
+    return static_cast<int>(curve.points.size()) + missing_curve_table_points(curve);
+}
+
+bool set_curve_point_checked(FanCurve& curve, int temp, int speed) {
+    speed = std::clamp(speed, 0, 100);
+    for (auto& [point_temp, point_speed] : curve.points) {
+        if (point_temp == temp) {
+            point_speed = speed;
+            return true;
+        }
+    }
+    // Adding a fixed table temperature consumes one reserved slot, so the
+    // synced count is unchanged; adding any other temperature needs one spare
+    // slot beyond the still-missing table rows.
+    const int missing = missing_curve_table_points(curve);
+    const int after_add = static_cast<int>(curve.points.size()) + 1 + missing -
+                          (is_curve_table_temp(temp) ? 1 : 0);
+    if (after_add > kMaxCurvePoints)
+        return false;
+    curve.points.emplace_back(temp, speed);
+    std::sort(curve.points.begin(), curve.points.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    return true;
 }
 
 Curves default_curves() {

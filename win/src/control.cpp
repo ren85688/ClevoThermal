@@ -89,6 +89,7 @@ void Control::seed_snapshot(const Snapshot& previous) {
         fan.write_error = false;
         fan.curve = nullptr;
         fan.curve_target = -1;
+        fan.conservative_full = false;
     }
     last_cpu_temp_ = snap_.fans[0].temp;
     last_gpu_temp_ = snap_.fans[1].temp;
@@ -399,10 +400,14 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
         bool used_real_gpu = false;
         bool fresh_reading = false;
         bool timeout_now = false;
+        bool gpu_conservative_full = false;
         int util = 0;
         TempReadState gpu_read_state = TempReadState::Absent;
+        const GpuPresence gpu_presence = sensors_.gpu_presence();
 
-        if (sensors_.gpu_present()) {
+        // Unknown is treated as "a dGPU may be present": keep metering and keep
+        // fan 2 under a safety guard. Only an explicit Absent skips GPU control.
+        if (gpu_presence != GpuPresence::Absent) {
             const bool force_monitoring = curves_ && curves_->force_cooling.enabled;
             if (force_monitoring && pause_until_ns_) {
                 // Idle pausing freezes the last low GPU reading. That is unsafe
@@ -454,6 +459,12 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
                     gpu_read_state = TempReadState::Stale;
                 }
                 used_real_gpu = have_gpu_;
+                // Unknown presence with no successful GPU reading yet: a dGPU may
+                // exist but we cannot measure it. Never fall back to the CPU-only
+                // curve; force fan 2 to 100% while the existing GPU failure limit
+                // counts down toward EC auto hand-back (or until a reading works).
+                gpu_conservative_full =
+                    gpu_presence == GpuPresence::Unknown && !have_gpu_ && !used_real_gpu;
 
                 // A hot or busy GPU cannot be about to idle, so the process query
                 // is skipped in those cases.
@@ -491,10 +502,21 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
             gpu_hist_.clear();
 
         if (!logged_gpu_mode_ || used_real_gpu != prev_gpu_active_) {
-            log(used_real_gpu ? "GPU fan mode: GPU+CPU (dGPU active)"
-                              : "GPU fan mode: CPU-only (dGPU idle)");
+            log(used_real_gpu
+                    ? "GPU fan mode: GPU+CPU (dGPU active)"
+                    : gpu_conservative_full
+                          ? "GPU fan mode: GPU state unknown, no reading yet (fan 2 forced to 100%)"
+                          : "GPU fan mode: CPU-only (dGPU idle/absent)");
             logged_gpu_mode_ = true;
             prev_gpu_active_ = used_real_gpu;
+        }
+        if (gpu_conservative_full != prev_gpu_guard_) {
+            if (gpu_conservative_full)
+                errorf("GPU presence is unknown and no GPU reading succeeded; forcing fan 2 to "
+                       "100% (conservative unknown-GPU guard) until GPU state is confirmed");
+            else if (prev_gpu_guard_)
+                log("GPU unknown-state guard released");
+            prev_gpu_guard_ = gpu_conservative_full;
         }
 
         if (timeout_now != prev_timeout_) {
@@ -533,7 +555,7 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
 
         Snapshot next;
         next.gpu_mode = used_real_gpu;
-        next.gpu_present = sensors_.gpu_present();
+        next.gpu_presence = gpu_presence;
         next.policy = policy_out;
 
         next.fans[0].temp = cpu_temp_now;
@@ -545,6 +567,14 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
             next.fans[1].temp = last_gpu_temp_;
             next.fans[1].avg_power = gpu_hist_.average_tail(kPowerDisplaySamples);
             next.fans[1].params = &cfg_.gpu;
+        } else if (gpu_conservative_full) {
+            // Conservative unknown-GPU guard: the actual temperature is unknown
+            // (UI shows "--"); the fan thread ignores temp/curve/max_speed and
+            // targets 100% whenever conservative_full is set.
+            next.fans[1].temp = 0;
+            next.fans[1].avg_power = 0.0;
+            next.fans[1].params = &cfg_.gpu;
+            next.fans[1].conservative_full = true;
         } else {
             // CPU-only mode: fan 2 borrows CPU temperature/power and the CPU
             // curve, with [gpu_cpu_only] supplying only its speed ceiling.
@@ -555,12 +585,15 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
         next.fans[1].rpm = rpm2;
 
         // Hand each fan the table that applies to it. Fan 2 follows
-        // the GPU curve while the dGPU drives it and the CPU curve when it is in
-        // CPU-only mode, so a machine without a dGPU still has a sensible curve.
+        // the GPU curve while the dGPU drives it, the GPU curve at the forced
+        // 100% guard target while GPU state is unknown, and the CPU curve when
+        // it is in CPU-only mode.
         next.fans[0].curve = &curves_->cpu;
         next.fans[0].curve_target = curves_->cpu.speed_at(cpu_temp_now);
-        next.fans[1].curve = used_real_gpu ? &curves_->gpu : &curves_->cpu;
-        next.fans[1].curve_target = next.fans[1].curve->speed_at(next.fans[1].temp);
+        next.fans[1].curve =
+            (used_real_gpu || gpu_conservative_full) ? &curves_->gpu : &curves_->cpu;
+        next.fans[1].curve_target =
+            gpu_conservative_full ? 100 : next.fans[1].curve->speed_at(next.fans[1].temp);
 
         {
             std::lock_guard lock(mu_);
@@ -647,6 +680,7 @@ void Control::fan_loop(std::stop_token stop, int fan) {
     // Fractional-percent remainder for slew limiting, kept across ticks so low
     // rates are exact; refunded when a step is computed but not written.
     SlewState slew;
+    bool conservative_active = false;
     // Set only when the next control step needs a timer (a curve ramp or a
     // pending retry). A fan that has reached its target
     // is idle here and waits exclusively for the next temperature snapshot.
@@ -688,7 +722,17 @@ void Control::fan_loop(std::stop_token stop, int fan) {
         const int max_speed = in.params->max_speed;
         int base_target = cur_speed;
         bool curve_safety = false;
-        if (in.curve == nullptr) {
+        if (in.conservative_full != conservative_active) {
+            // Entering/leaving the unknown-GPU guard starts fresh hysteresis so
+            // a target computed before the guard cannot linger after it ends.
+            conservative_active = in.conservative_full;
+            curve_safety_active_[index] = false;
+            have_curve_temp_[index] = false;
+            have_curve_target_[index] = false;
+        }
+        if (in.conservative_full) {
+            base_target = 100;
+        } else if (in.curve == nullptr) {
             // The sampler always publishes a curve. Keep the last duty if an
             // incomplete snapshot ever arrives during shutdown.
             base_target = cur_speed;
@@ -736,10 +780,10 @@ void Control::fan_loop(std::stop_token stop, int fan) {
         int final_desired = base_target;
         int target = base_target;
         bool slew_limited = false;
-        if (policy.force_cooling || curve_safety) {
-            // Both emergency paths target legal 100%: they bypass max_speed,
-            // Fan Assist and slew limiting so a low ceiling can never prevent
-            // safety_temp from cooling the machine.
+        if (policy.force_cooling || curve_safety || in.conservative_full) {
+            // Both emergency paths and the unknown-GPU guard target legal 100%:
+            // they bypass max_speed, Fan Assist and slew limiting so a low
+            // ceiling can never prevent safety cooling of an unverified GPU.
             final_desired = 100;
             target = 100;
             slew.reset();

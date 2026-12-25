@@ -33,7 +33,8 @@ public:
     }
     std::optional<int> cpu_temp_c() override { return std::nullopt; }
     std::optional<std::uint64_t> cpu_energy_uj() override { return std::nullopt; }
-    bool gpu_present() const override { return false; }
+    // Detection never ran, so presence is unknown rather than "no GPU".
+    GpuPresence gpu_presence() const override { return GpuPresence::Unknown; }
     QueryStatus gpu_meter(GpuMeter*) override { return QueryStatus::Timeout; }
     QueryStatus gpu_clients(const std::vector<std::string>&, GpuProcList*) override {
         return QueryStatus::Timeout;
@@ -52,7 +53,7 @@ public:
 // fast afterwards) while CPU temperature control keeps running.
 class TimedSensors final : public ISensors {
 public:
-    TimedSensors(std::unique_ptr<ISensors> inner, std::chrono::milliseconds timeout,
+    TimedSensors(std::shared_ptr<ISensors> inner, std::chrono::milliseconds timeout,
                  bool process_lifetime_latch)
         : inner_(std::move(inner)),
           timeout_(timeout),
@@ -81,8 +82,12 @@ public:
             std::string error;
         };
         auto result = std::make_shared<OpenResult>();
+        // Every task owns a shared_ptr copy of the backend. A task that outlives
+        // a timed-out executor (and even this wrapper) therefore keeps the
+        // backend, including GpuSensors/NVML, alive until the call returns.
+        const std::shared_ptr<ISensors> inner = inner_;
         const auto open_status =
-            core_->run_result([this, result] { result->ok = inner_->open(&result->error); });
+            core_->run_result([inner, result] { result->ok = inner->open(&result->error); });
         if (open_status != RunResult::Ok) {
             if (err) {
                 if (open_status == RunResult::Timeout)
@@ -112,9 +117,10 @@ public:
             std::string debug;
         };
         auto meta = std::make_shared<MetaResult>();
-        if (energy_->run_result([this, meta] {
-                meta->source = inner_->temp_source_name();
-                meta->debug = inner_->cpu_temp_debug();
+        const std::shared_ptr<ISensors> meta_inner = inner_;
+        if (energy_->run_result([meta_inner, meta] {
+                meta->source = meta_inner->temp_source_name();
+                meta->debug = meta_inner->cpu_temp_debug();
             }) == RunResult::Ok) {
             source_ = std::move(meta->source);
             debug_ = std::move(meta->debug);
@@ -124,17 +130,26 @@ public:
         // runs on the GPU executor with its own budget so a slow/hung GPU
         // driver can never fail or poison the CPU sensor open.
         struct GpuResult {
-            bool present = false;
+            GpuPresence presence = GpuPresence::Unknown;
         };
         auto gpu = std::make_shared<GpuResult>();
-        const auto gpu_status = gpu_->run_result([this, gpu] {
-            inner_->detect_gpu();
-            gpu->present = inner_->gpu_present();
+        const std::shared_ptr<ISensors> gpu_inner = inner_;
+        const auto gpu_status = gpu_->run_result([gpu_inner, gpu] {
+            gpu_inner->detect_gpu();
+            gpu->presence = gpu_inner->gpu_presence();
         });
-        if (gpu_status == RunResult::Ok)
-            gpu_present_.store(gpu->present, std::memory_order_release);
+        // A timeout/exception/failed worker leaves the state Unknown: never
+        // assume "no dGPU" just because detection did not finish.
+        if (gpu_status == RunResult::Ok) {
+            gpu_presence_.store(gpu->presence, std::memory_order_release);
+            if (gpu->presence == GpuPresence::Unknown)
+                log("GPU detection was inconclusive; GPU state is unknown");
+        } else {
+            gpu_presence_.store(GpuPresence::Unknown, std::memory_order_release);
+            if (gpu_status == RunResult::Timeout)
+                log("GPU detection timed out; GPU state is unknown");
+        }
 
-        open_ = true;
         return true;
     }
 
@@ -145,7 +160,9 @@ public:
             std::optional<int> value;
         };
         auto result = std::make_shared<Result>();
-        const auto status = core_->run_result([this, result] { result->value = inner_->cpu_temp_c(); });
+        const std::shared_ptr<ISensors> inner = inner_;
+        const auto status =
+            core_->run_result([inner, result] { result->value = inner->cpu_temp_c(); });
         if (status == RunResult::Timeout) {
             latch_process();
             return std::nullopt;
@@ -162,8 +179,9 @@ public:
             std::optional<std::uint64_t> value;
         };
         auto result = std::make_shared<Result>();
+        const std::shared_ptr<ISensors> inner = inner_;
         const auto status = energy_->run_result(
-            [this, result] { result->value = inner_->cpu_energy_uj(); });
+            [inner, result] { result->value = inner->cpu_energy_uj(); });
         if (status == RunResult::Timeout) {
             // Display-only power: never latch the process or mark the core
             // temperature channel unresponsive. Future calls fail fast.
@@ -176,7 +194,9 @@ public:
         return result->value;
     }
 
-    bool gpu_present() const override { return gpu_present_.load(std::memory_order_acquire); }
+    GpuPresence gpu_presence() const override {
+        return gpu_presence_.load(std::memory_order_acquire);
+    }
 
     QueryStatus gpu_meter(GpuMeter* out) override {
         if (!out)
@@ -192,7 +212,9 @@ public:
             GpuMeter meter;
         };
         auto result = std::make_shared<Result>();
-        const auto run = gpu_->run_result([this, result] { result->status = inner_->gpu_meter(&result->meter); });
+        const std::shared_ptr<ISensors> inner = inner_;
+        const auto run = gpu_->run_result(
+            [inner, result] { result->status = inner->gpu_meter(&result->meter); });
         if (run == RunResult::Timeout)
             return QueryStatus::Timeout; // worker may still write result; do not read it
         if (run != RunResult::Ok)
@@ -214,8 +236,9 @@ public:
             GpuProcList procs;
         };
         auto result = std::make_shared<Result>();
+        const std::shared_ptr<ISensors> inner = inner_;
         const auto run = clients_->run_result(
-            [this, result, exclude] { result->status = inner_->gpu_clients(exclude, &result->procs); });
+            [inner, result, exclude] { result->status = inner->gpu_clients(exclude, &result->procs); });
         if (run == RunResult::Timeout)
             return QueryStatus::Timeout;
         if (run != RunResult::Ok)
@@ -246,7 +269,9 @@ private:
             errorf("core CPU temperature channel timed out; process-lifetime sensor latch set");
     }
 
-    std::unique_ptr<ISensors> inner_;
+    // Shared with in-flight tasks: an executor worker that timed out may still
+    // be blocked inside the backend, so the backend must outlive the wrapper.
+    std::shared_ptr<ISensors> inner_;
     std::chrono::milliseconds timeout_;
     bool process_lifetime_latch_ = true;
     bool process_latch_ = false;
@@ -256,8 +281,7 @@ private:
     std::unique_ptr<TimedExecutor> clients_;
     std::string source_;
     std::string debug_;
-    std::atomic<bool> gpu_present_{false};
-    bool open_ = false;
+    std::atomic<GpuPresence> gpu_presence_{GpuPresence::Unknown};
 };
 
 } // namespace
@@ -268,7 +292,8 @@ std::unique_ptr<ISensors> make_timed_sensors(std::unique_ptr<ISensors> inner,
     if (process_lifetime_latch &&
         g_sensor_backend_poisoned.load(std::memory_order_acquire))
         return std::make_unique<UnavailableSensors>();
-    return std::make_unique<TimedSensors>(std::move(inner), timeout, process_lifetime_latch);
+    std::shared_ptr<ISensors> shared_inner(std::move(inner));
+    return std::make_unique<TimedSensors>(std::move(shared_inner), timeout, process_lifetime_latch);
 }
 
 void reset_sensor_timeout_latch_for_testing() {

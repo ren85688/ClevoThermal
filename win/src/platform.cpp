@@ -3,6 +3,7 @@
 #include <shlobj.h>
 #include <shellapi.h>
 
+#include <algorithm>
 #include <vector>
 
 namespace cfc {
@@ -91,6 +92,140 @@ bool relaunch_elevated() {
     if (sei.hProcess)
         ::CloseHandle(sei.hProcess);
     return true;
+}
+
+ProcessStatus run_process_capture(const std::wstring& cmdline,
+                                  std::chrono::milliseconds timeout,
+                                  std::string* output) {
+    if (output)
+        output->clear();
+    using clock = std::chrono::steady_clock;
+    const auto start = clock::now();
+    const auto budget = timeout.count() > 0 ? timeout : std::chrono::milliseconds(0);
+    // Reserve a small exit grace inside the timeout budget: kill at
+    // kill_deadline, then reap the child before hard_deadline.
+    const long long grace_ms =
+        std::min<long long>(200, static_cast<long long>(budget.count() / 4));
+    const auto hard_deadline = start + budget;
+    const auto kill_deadline = hard_deadline - std::chrono::milliseconds(grace_ms);
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE rd = nullptr;
+    HANDLE wr = nullptr;
+    if (!::CreatePipe(&rd, &wr, &sa, 64 * 1024))
+        return ProcessStatus::Failed;
+    ::SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+
+    // A child with STARTF_USESTDHANDLES needs a real stdin handle; NUL keeps
+    // GUI-targeted helpers from touching the parent's console handles.
+    HANDLE nul = ::CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                               OPEN_EXISTING, 0, nullptr);
+    if (nul == INVALID_HANDLE_VALUE) {
+        ::CloseHandle(wr);
+        ::CloseHandle(rd);
+        return ProcessStatus::Failed;
+    }
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdInput = nul;
+    si.hStdOutput = wr;
+    si.hStdError = wr; // merged: diagnostics are captured with stdout
+
+    PROCESS_INFORMATION pi{};
+    std::wstring cmd = cmdline; // CreateProcessW may modify the buffer
+    const BOOL created =
+        ::CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
+                         nullptr, &si, &pi);
+    ::CloseHandle(wr);
+    ::CloseHandle(nul);
+    if (!created) {
+        ::CloseHandle(rd);
+        return ProcessStatus::Failed;
+    }
+
+    std::string raw;
+    raw.reserve(4096);
+    char buf[4096];
+    constexpr std::size_t kMaxCaptureBytes = 1024 * 1024;
+    bool capture_ok = true;
+    const auto drain_available = [&]() -> bool {
+        for (;;) {
+            DWORD available = 0;
+            if (!::PeekNamedPipe(rd, nullptr, 0, nullptr, &available, nullptr) || available == 0)
+                return true;
+            const DWORD want =
+                available < sizeof(buf) ? available : static_cast<DWORD>(sizeof(buf));
+            DWORD got = 0;
+            if (!::ReadFile(rd, buf, want, &got, nullptr) || got == 0)
+                return true;
+            if (raw.size() + got > kMaxCaptureBytes)
+                return false;
+            raw.append(buf, got);
+        }
+    };
+
+    // Drain stdout/stderr while the child runs. Waiting for exit first can
+    // deadlock when the child fills the pipe and blocks on its next write.
+    bool timed_out = false;
+    bool process_exited = false;
+    for (;;) {
+        if (!drain_available()) {
+            capture_ok = false;
+            ::TerminateProcess(pi.hProcess, 1);
+            break;
+        }
+        const DWORD wait = ::WaitForSingleObject(pi.hProcess, 0);
+        if (wait == WAIT_OBJECT_0) {
+            process_exited = true;
+            break;
+        }
+        if (wait == WAIT_FAILED) {
+            capture_ok = false;
+            ::TerminateProcess(pi.hProcess, 1);
+            break;
+        }
+        const auto now = clock::now();
+        if (now >= kill_deadline) {
+            timed_out = true;
+            ::TerminateProcess(pi.hProcess, 1);
+            break;
+        }
+        const auto remaining =
+            std::chrono::duration_cast<std::chrono::milliseconds>(kill_deadline - now).count();
+        ::WaitForSingleObject(pi.hProcess,
+                              static_cast<DWORD>(std::clamp<long long>(remaining, 1, 10)));
+    }
+    if (process_exited && capture_ok)
+        capture_ok = drain_available();
+    ::CloseHandle(rd);
+
+    if (!process_exited) {
+        // TerminateProcess is asynchronous; give the child its reserved exit
+        // grace, never waiting past the hard deadline.
+        const auto now = clock::now();
+        const auto left =
+            std::chrono::duration_cast<std::chrono::milliseconds>(hard_deadline - now).count();
+        const long long wait_ms = std::min<long long>(left, grace_ms);
+        if (wait_ms > 0)
+            ::WaitForSingleObject(pi.hProcess, static_cast<DWORD>(wait_ms));
+    }
+    DWORD code = 0;
+    ::GetExitCodeProcess(pi.hProcess, &code);
+    ::CloseHandle(pi.hThread);
+    ::CloseHandle(pi.hProcess);
+    if (output)
+        *output = std::move(raw);
+    if (timed_out)
+        return ProcessStatus::Timeout;
+    if (!capture_ok || code != 0)
+        return ProcessStatus::Failed;
+    return ProcessStatus::Ok;
 }
 
 bool dir_writable(const std::filesystem::path& dir) {

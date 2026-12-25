@@ -18,6 +18,11 @@ constexpr int kNvidiaSmiTimeoutMs = 4000;
 // How a query ended. A timeout means the reading is merely late, not broken.
 enum class QueryStatus { Ok, Timeout, Failed };
 
+// Result of GPU presence detection. Unknown means detection did not complete
+// conclusively (timeout, driver/NVML initialization failure, broken fallback);
+// it must NOT be treated like Absent (no NVIDIA GPU).
+enum class GpuPresence { Absent, Present, Unknown };
+
 struct GpuMeter {
     int temp_c = 0;
     double power_w = 0.0;
@@ -45,10 +50,10 @@ public:
 
     // Optional GPU detection (may load NVML / spawn nvidia-smi). Kept separate
     // from open() so a slow or hung GPU driver cannot fail the CPU sensor open;
-    // after this call gpu_present() reports whether a dGPU was found.
+    // after this call gpu_presence() reports Absent, Present or Unknown.
     virtual void detect_gpu() {}
 
-    virtual bool gpu_present() const = 0;
+    virtual GpuPresence gpu_presence() const = 0;
     virtual QueryStatus gpu_meter(GpuMeter* out) = 0;
 
     // gpu_clients reports which processes hold the GPU. This is the driver's own

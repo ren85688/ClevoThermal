@@ -10,6 +10,7 @@
 
 #include <windows.h>
 
+#include <chrono>
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -33,6 +34,24 @@ std::wstring to_utf16(const std::string& s);
 // Relaunches this executable elevated (UAC) with the same arguments.
 // Returns false when the user declined or the launch failed.
 bool relaunch_elevated();
+
+// Outcome of run_process_capture(). Ok means the child exited before the
+// timeout with exit code 0. Timeout means it was terminated at the deadline
+// (after draining output continuously up to that point). Failed covers launch
+// errors, non-zero exits and output-limit overruns.
+enum class ProcessStatus { Ok, Timeout, Failed };
+
+// Runs cmdline hidden with stdin redirected from NUL and stdout+stderr merged
+// into one pipe. Output is drained while the child runs, so a child that writes
+// more than the pipe buffer cannot deadlock the parent. timeout is a hard
+// wall-clock budget covering creation, draining, termination and exit wait; a
+// small exit grace (at most 200 ms, and at most timeout/4) is reserved before
+// the deadline so TerminateProcess can be awaited without exceeding timeout.
+// Captured bytes (up to 1 MiB; at most the prefix before an overrun) are
+// stored in *output (cleared first) even on failure or timeout.
+ProcessStatus run_process_capture(const std::wstring& cmdline,
+                                  std::chrono::milliseconds timeout,
+                                  std::string* output = nullptr);
 
 // Directory to keep writable state in: next to the exe when that directory is
 // writable, otherwise %LOCALAPPDATA%\ClevoFanControl.

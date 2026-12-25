@@ -34,12 +34,18 @@ struct FanInput {
     // is disabled, in which case the config.toml control law runs instead.
     const FanCurve* curve = nullptr;
     int curve_target = -1;
+
+    // True only while GPU presence is Unknown and no GPU reading has succeeded
+    // yet. The fan thread must then force 100% (bypassing curve, max_speed,
+    // Fan Assist and slew) because its GPU temperature source is unverified.
+    // UI displays "--" instead of a temperature for this fan.
+    bool conservative_full = false;
 };
 
 struct Snapshot {
     FanInput fans[2];        // index 0 = fan 1 (CPU), 1 = fan 2 (GPU)
     bool gpu_mode = false;   // fan 2 is following the dGPU
-    bool gpu_present = false;
+    GpuPresence gpu_presence = GpuPresence::Unknown;
     bool cpu_temp_fault = false; // sustained CPU sensor failure: software control halted
     bool gpu_temp_fault = false; // sustained GPU meter failure: software control halted
     bool ec_unresponsive = false; // an EC operation exceeded its deadline; state uncertain
@@ -119,6 +125,7 @@ private:
     bool logged_gpu_mode_ = false;
     bool prev_gpu_active_ = false;
     bool prev_timeout_ = false;
+    bool prev_gpu_guard_ = false;
     std::atomic<bool> cpu_fault_{false};
     std::atomic<bool> gpu_fault_{false};
     std::atomic<bool> ec_fault_{false};

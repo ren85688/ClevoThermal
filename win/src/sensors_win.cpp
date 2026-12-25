@@ -2,6 +2,8 @@
 #include "sensors_timeout.hpp"
 
 #include "dts.hpp"
+#include "cpu_topology.hpp"
+#include "gpu_detect.hpp"
 #include "gpu_text.hpp"
 #include "log.hpp"
 #include "platform.hpp"
@@ -13,6 +15,7 @@
 #include <shlobj.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cerrno>
 #include <cmath>
@@ -20,10 +23,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <format>
+#include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace cfc {
 namespace {
@@ -67,121 +73,19 @@ std::wstring find_nvidia_smi() {
     return {};
 }
 
-// Runs a command with a hard timeout and captures its stdout+stderr. A stuck
-// driver process is terminated rather than left to block the sampler forever.
+// Runs a command with a hard timeout and captures its stdout+stderr. The
+// shared platform helper drains the pipe while the child runs, terminates on
+// timeout and reaps the child inside the timeout budget.
 QueryStatus run_capture(const std::wstring& cmdline, int timeout_ms, std::string& out) {
-    // The budget starts before CreatePipe/CreateProcessW: everything this helper
-    // does - creation, draining, termination grace - is charged to timeout_ms so
-    // the worst-case cost is strictly below the outer sensor executor deadline.
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    SECURITY_ATTRIBUTES sa{};
-    sa.nLength = sizeof(sa);
-    sa.bInheritHandle = TRUE;
-
-    HANDLE rd = nullptr, wr = nullptr;
-    if (!::CreatePipe(&rd, &wr, &sa, 64 * 1024))
-        return QueryStatus::Failed;
-    ::SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
-
-    // A child with STARTF_USESTDHANDLES needs a real stdin handle; NUL keeps
-    // nvidia-smi from inheriting the GUI's (nonexistent) console handles.
-    HANDLE nul = ::CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
-                               OPEN_EXISTING, 0, nullptr);
-
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    si.hStdOutput = wr;
-    si.hStdError = wr; // merged: diagnostics are only appended to the log
-    si.hStdInput = nul;
-
-    PROCESS_INFORMATION pi{};
-    std::wstring cmd = cmdline; // CreateProcessW may modify the buffer
-    const BOOL ok = ::CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
-                                     nullptr, nullptr, &si, &pi);
-    ::CloseHandle(wr);
-    if (nul != INVALID_HANDLE_VALUE)
-        ::CloseHandle(nul);
-    if (!ok) {
-        ::CloseHandle(rd);
-        return QueryStatus::Failed;
-    }
-
-    out.clear();
-    char buf[4096];
-    constexpr std::size_t kMaxCaptureBytes = 1024 * 1024;
-    bool capture_ok = true;
-    const auto drain_available = [&] {
-        for (;;) {
-            DWORD available = 0;
-            if (!::PeekNamedPipe(rd, nullptr, 0, nullptr, &available, nullptr) || available == 0)
-                return true;
-            const DWORD want = available < sizeof(buf) ? available : sizeof(buf);
-            DWORD got = 0;
-            if (!::ReadFile(rd, buf, want, &got, nullptr) || got == 0)
-                return true;
-            if (out.size() + got > kMaxCaptureBytes)
-                return false;
-            out.append(buf, got);
-        }
-    };
-
-    // Drain stdout/stderr while the child runs. Waiting for exit first can
-    // deadlock when the child fills the pipe and blocks on its next write.
-    bool timed_out = false;
-    bool process_exited = false;
-    for (;;) {
-        capture_ok = drain_available();
-        if (!capture_ok) {
-            ::TerminateProcess(pi.hProcess, 1);
-            break;
-        }
-        if (::WaitForSingleObject(pi.hProcess, 0) != WAIT_TIMEOUT) {
-            process_exited = true;
-            break;
-        }
-        const auto now = std::chrono::steady_clock::now();
-        if (now >= deadline) {
-            timed_out = true;
-            ::TerminateProcess(pi.hProcess, 1);
-            break;
-        }
-        const auto remaining =
-            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
-        ::WaitForSingleObject(pi.hProcess,
-                              static_cast<DWORD>(std::clamp<long long>(remaining, 1, 10)));
-    }
-    if (process_exited && capture_ok)
-        capture_ok = drain_available();
-    ::CloseHandle(rd);
-
-    if (!process_exited) {
-        // TerminateProcess is asynchronous: give the child a short exit grace
-        // carved out of the SAME deadline (at most 200 ms), never an extra
-        // open-ended wait that would push the call past timeout_ms.
-        const auto now = std::chrono::steady_clock::now();
-        const auto remaining_ms =
-            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
-        const DWORD grace = static_cast<DWORD>(std::clamp<long long>(remaining_ms, 0, 200));
-        if (grace > 0)
-            ::WaitForSingleObject(pi.hProcess, grace);
-    }
-    DWORD code = 0;
-    ::GetExitCodeProcess(pi.hProcess, &code);
-    ::CloseHandle(pi.hThread);
-    ::CloseHandle(pi.hProcess);
-
-    if (timed_out)
+    switch (run_process_capture(cmdline, std::chrono::milliseconds(timeout_ms), &out)) {
+    case ProcessStatus::Ok:
+        return QueryStatus::Ok;
+    case ProcessStatus::Timeout:
         return QueryStatus::Timeout;
-    if (!capture_ok)
+    case ProcessStatus::Failed:
+    default:
         return QueryStatus::Failed;
-    // Empty output is a valid answer for --query-compute-apps (no clients), so
-    // only a non-zero exit code marks the call as failed.
-    if (code != 0)
-        return QueryStatus::Failed;
-    return QueryStatus::Ok;
+    }
 }
 
 struct NvmlUtilization {
@@ -223,11 +127,13 @@ public:
     bool open_msr(std::string* err, const std::string& source) {
         if (!msr::init(err))
             return false;
-        // Processor count is fixed for this sensor instance. GetSystemInfo used
-        // to run on every core scan (up to 24 times per temperature refresh).
-        SYSTEM_INFO si{};
-        ::GetSystemInfo(&si);
-        logical_processors_ = std::max<DWORD>(1, std::min<DWORD>(si.dwNumberOfProcessors, 64));
+        // Processor topology is fixed for this sensor instance. Cache each
+        // active processor group's logical CPU count once (capped at 64 per
+        // group, the affinity mask width) so every core-temperature scan does
+        // not query the OS topology again. This keeps sampling every core.
+        group_cpu_counts_ = query_cpu_group_counts(
+            [] { return ::GetActiveProcessorGroupCount(); },
+            [](WORD g) { return ::GetActiveProcessorCount(g); });
         std::uint64_t unit = 0;
         if (!msr::read(kMsrRaplPowerUnit, &unit)) {
             if (err)
@@ -373,6 +279,10 @@ public:
     }
 
     std::optional<std::uint64_t> energy_uj() {
+        // Guards the RAPL wrap state. temp_c()/debug() never touch these fields
+        // and must not wait on this lock, so a slow energy read cannot block the
+        // core temperature channel.
+        std::lock_guard lock(energy_mu_);
         if (use_ec_)
             return std::nullopt; // no MSR, so no RAPL counter
         std::uint64_t v = 0;
@@ -453,12 +363,21 @@ private:
         const bool affinity_saved = ::GetThreadGroupAffinity(thread, &saved) != 0;
 
         int best = -1;
-        const WORD group_count = ::GetActiveProcessorGroupCount();
-        for (WORD g = 0; g < group_count; ++g) {
-            const DWORD count = ::GetActiveProcessorCount(g);
-            for (DWORD i = 0; i < count && i < 64; ++i) {
+        // group_cpu_counts_ is filled by open_msr() before any worker starts and
+        // is read-only afterwards, so concurrent temp/debug calls only read it.
+        std::vector<DWORD> local_counts;
+        const std::vector<DWORD>* counts = &group_cpu_counts_;
+        if (counts->empty()) {
+            local_counts = query_cpu_group_counts(
+                [] { return ::GetActiveProcessorGroupCount(); },
+                [](WORD g) { return ::GetActiveProcessorCount(g); });
+            counts = &local_counts;
+        }
+        for (std::size_t g = 0; g < counts->size(); ++g) {
+            const DWORD count = (*counts)[g];
+            for (DWORD i = 0; i < count; ++i) {
                 GROUP_AFFINITY ga{};
-                ga.Group = g;
+                ga.Group = static_cast<WORD>(g);
                 ga.Mask = static_cast<KAFFINITY>(1) << i;
                 if (!::SetThreadGroupAffinity(thread, &ga, nullptr))
                     continue;
@@ -476,10 +395,9 @@ private:
     }
 
     bool use_ec_ = false;
-    // GetSystemInfo covers the current processor group, hence the 64 cap. The
-    // original scan used the same group; caching does not change which cores are
-    // sampled, only removes repeated topology queries.
-    DWORD logical_processors_ = 1;
+    // Active logical processors per processor group, captured in open_msr().
+    std::vector<DWORD> group_cpu_counts_;
+    mutable std::mutex energy_mu_;
     unsigned esu_ = 0;
     double uj_per_tick_ = 0.0;
     Source source_ = Source::Auto;
@@ -494,30 +412,59 @@ private:
 class GpuSensors {
 public:
     ~GpuSensors() {
-        if (nvml_) {
-            if (nvml_shutdown_)
-                nvml_shutdown_();
-            ::FreeLibrary(nvml_);
-        }
+        // Unique lock: never unload nvml.dll while a concurrent query still
+        // runs. The TimedSensors tasks also hold a shared_ptr to this object, so
+        // in normal operation the destructor only runs after every in-flight
+        // NVML/nvidia-smi call has returned.
+        std::unique_lock lock(lifecycle_mu_);
+        close_nvml_locked();
     }
 
-    bool detect() {
+    GpuPresence detect() {
+        std::unique_lock lock(lifecycle_mu_);
         smi_ = find_nvidia_smi();
-        if (try_nvml())
-            return true;
-        if (smi_.empty())
-            return false;
-        std::string out;
-        const std::wstring cmd = L"\"" + smi_ + L"\" --query-gpu=name --format=csv,noheader";
-        if (run_capture(cmd, kNvidiaSmiTimeoutMs, out) != QueryStatus::Ok)
-            return false;
-        name_ = trim(out);
-        smi_ok_ = true;
-        logf("NVIDIA GPU detected through nvidia-smi: {}", name_);
-        return true;
+        const NvmlProbe nvml = try_nvml();
+        if (nvml == NvmlProbe::Present)
+            return GpuPresence::Present;
+
+        bool smi_found = !smi_.empty();
+        bool smi_query_ok = false;
+        bool smi_has_name = false;
+        if (smi_found) {
+            std::string out;
+            const std::wstring cmd = L"\"" + smi_ + L"\" --query-gpu=name --format=csv,noheader";
+            const QueryStatus status = run_capture(cmd, kNvidiaSmiTimeoutMs, out);
+            smi_query_ok = status == QueryStatus::Ok;
+            if (smi_query_ok) {
+                name_ = trim(out);
+                smi_has_name = !name_.empty();
+            }
+            if (smi_query_ok && smi_has_name)
+                logf("NVIDIA GPU detected through nvidia-smi: {}", name_);
+            else
+                logf("nvidia-smi GPU probe was inconclusive (status={}, empty={})",
+                     status == QueryStatus::Ok ? "ok"
+                                               : status == QueryStatus::Timeout ? "timeout" : "failed",
+                     smi_query_ok && !smi_has_name);
+        }
+
+        const GpuPresence presence =
+            classify_gpu_detection(nvml, smi_found, smi_query_ok, smi_has_name);
+        if (presence == GpuPresence::Absent)
+            log("no NVIDIA GPU confirmed; fan 2 uses the CPU-only curve");
+        else if (presence == GpuPresence::Unknown)
+            log("NVIDIA GPU detection inconclusive (driver/NVML unavailable or probe failed); "
+                "GPU state is unknown");
+        return presence;
     }
 
     QueryStatus meter(GpuMeter* out) {
+        // Shared lifecycle lock allows gpu_meter and gpu_clients (separate
+        // executors, disjoint mutable state) to run concurrently while still
+        // serializing against detect/destruction. meter_mu_ guards NVML state,
+        // the nvidia-smi meter cache and the NVML backoff schedule.
+        std::shared_lock life(lifecycle_mu_);
+        std::lock_guard lock(meter_mu_);
         if (nvml_) {
             const auto now = std::chrono::steady_clock::now();
             if (nvml_ok_) {
@@ -604,13 +551,52 @@ public:
     // sample costs a process creation each time and dominated this program's
     // background CPU use, so NVML is preferred and nvidia-smi stays only as a
     // fallback and for the process list.
-    bool try_nvml() {
+    // Caller holds lifecycle_mu_ exclusively (try_nvml/detect/destructor).
+    void close_nvml_locked() {
+        if (nvml_) {
+            // nvmlShutdown is only valid after a successful nvmlInit_v2.
+            if (nvml_initialized_ && nvml_shutdown_)
+                nvml_shutdown_();
+            ::FreeLibrary(nvml_);
+        }
+        nvml_ = nullptr;
+        nvml_initialized_ = false;
+        dev_ = nullptr;
+        nvml_init_ = nullptr;
+        nvml_shutdown_ = nullptr;
+        nvml_handle_ = nullptr;
+        nvml_temp_ = nullptr;
+        nvml_power_ = nullptr;
+        nvml_util_ = nullptr;
+        nvml_name_ = nullptr;
+        nvml_ok_ = false;
+        nvml_backoff_ms_ = 0;
+        nvml_retry_at_ = {};
+    }
+
+    void clear_nvml_symbols_locked() {
+        nvml_init_ = nullptr;
+        nvml_shutdown_ = nullptr;
+        nvml_handle_ = nullptr;
+        nvml_temp_ = nullptr;
+        nvml_power_ = nullptr;
+        nvml_util_ = nullptr;
+        nvml_name_ = nullptr;
+    }
+
+    NvmlProbe try_nvml() {
         // Load only from System32. A bare-name LoadLibraryW would search the
         // application directory first, letting a fake nvml.dll next to cfc.exe
         // run with administrator rights on portable installs.
         HMODULE mod = ::LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (!mod)
-            return false;
+        if (!mod) {
+            const DWORD load_error = ::GetLastError();
+            if (load_error == ERROR_MOD_NOT_FOUND)
+                return NvmlProbe::NoLibrary;
+            logf("nvml.dll load failed (winerr {}); GPU state will be treated as unknown",
+                 load_error);
+            return NvmlProbe::Failed;
+        }
 
         nvml_init_ = nvml_symbol<FnInit>(mod, "nvmlInit_v2");
         nvml_shutdown_ = nvml_symbol<FnShutdown>(mod, "nvmlShutdown");
@@ -620,21 +606,28 @@ public:
         nvml_util_ = nvml_symbol<FnUtil>(mod, "nvmlDeviceGetUtilizationRates");
         nvml_name_ = nvml_symbol<FnName>(mod, "nvmlDeviceGetName");
 
-        if (!nvml_init_ || !nvml_handle_ || !nvml_temp_ || !nvml_power_ || !nvml_util_ ||
-            nvml_init_() != 0) {
-            if (nvml_shutdown_)
-                nvml_shutdown_();
+        if (!nvml_init_ || !nvml_handle_ || !nvml_temp_ || !nvml_power_ || !nvml_util_) {
+            log("nvml.dll is missing required exports; GPU state will be treated as unknown");
+            clear_nvml_symbols_locked();
             ::FreeLibrary(mod);
-            return false;
+            return NvmlProbe::Failed;
         }
+        if (nvml_init_() != 0) {
+            // Initialization failed: nvmlShutdown must not be called and no
+            // stale function pointers may survive the DLL unload.
+            log("nvmlInit_v2 failed; GPU state will be treated as unknown");
+            clear_nvml_symbols_locked();
+            ::FreeLibrary(mod);
+            return NvmlProbe::Failed;
+        }
+        nvml_initialized_ = true;
         nvml_ = mod;
 
-        if (nvml_handle_(0, &dev_) != 0 || dev_ == nullptr) {
-            if (nvml_shutdown_)
-                nvml_shutdown_();
-            ::FreeLibrary(mod);
-            nvml_ = nullptr;
-            return false;
+        const int handle_rc = nvml_handle_(0, &dev_);
+        if (handle_rc != 0 || dev_ == nullptr) {
+            const bool no_device = handle_rc == 5; // NVML_ERROR_NOT_FOUND
+            close_nvml_locked();
+            return no_device ? NvmlProbe::NoDevice : NvmlProbe::Failed;
         }
 
         if (nvml_name_) {
@@ -644,7 +637,7 @@ public:
         }
         nvml_ok_ = true;
         logf("NVIDIA GPU detected through NVML: {}", name_);
-        return true;
+        return NvmlProbe::Present;
     }
 
     QueryStatus nvml_meter(GpuMeter* out) {
@@ -673,6 +666,8 @@ public:
     }
 
     QueryStatus clients(const std::vector<std::string>& exclude, GpuProcList* out) {
+        std::shared_lock life(lifecycle_mu_);
+        std::lock_guard lock(clients_mu_);
         const auto now = std::chrono::steady_clock::now();
         if (clients_cache_valid_ && now - clients_cache_at_ < kClientsCacheTtl) {
             if (clients_cache_status_ != QueryStatus::Ok)
@@ -717,6 +712,7 @@ private:
     using FnName = int (*)(void*, char*, unsigned);
 
     HMODULE nvml_ = nullptr;
+    bool nvml_initialized_ = false;
     FnInit nvml_init_ = nullptr;
     FnShutdown nvml_shutdown_ = nullptr;
     FnHandle nvml_handle_ = nullptr;
@@ -732,7 +728,12 @@ private:
     std::chrono::steady_clock::time_point nvml_retry_at_{};
     static constexpr auto kSmiCacheTtl = std::chrono::milliseconds(1500);
     static constexpr auto kClientsCacheTtl = std::chrono::milliseconds(2000);
-    bool smi_ok_ = false;
+    // Lock order: lifecycle_mu_ (shared) -> meter_mu_ / clients_mu_. detect()
+    // and the destructor take lifecycle_mu_ exclusively and never take the inner
+    // locks, so there is no cycle.
+    mutable std::shared_mutex lifecycle_mu_;
+    mutable std::mutex meter_mu_;
+    mutable std::mutex clients_mu_;
     bool smi_cache_valid_ = false;
     std::chrono::steady_clock::time_point smi_cache_at_{};
     QueryStatus smi_cache_status_ = QueryStatus::Failed;
@@ -759,14 +760,15 @@ public:
     }
 
     void detect_gpu() override {
-        have_gpu_ = gpu_.detect();
-        if (!have_gpu_)
-            log("no NVIDIA GPU found; fan 2 uses the CPU-only table");
+        const GpuPresence presence = gpu_.detect();
+        gpu_presence_.store(presence, std::memory_order_release);
     }
 
     std::optional<int> cpu_temp_c() override { return cpu_.temp_c(); }
     std::optional<std::uint64_t> cpu_energy_uj() override { return cpu_.energy_uj(); }
-    bool gpu_present() const override { return have_gpu_; }
+    GpuPresence gpu_presence() const override {
+        return gpu_presence_.load(std::memory_order_acquire);
+    }
     QueryStatus gpu_meter(GpuMeter* out) override { return gpu_.meter(out); }
     QueryStatus gpu_clients(const std::vector<std::string>& exclude, GpuProcList* out) override {
         return gpu_.clients(exclude, out);
@@ -779,7 +781,7 @@ private:
     std::string temp_backend_;
     CpuSensors cpu_;
     GpuSensors gpu_;
-    bool have_gpu_ = false;
+    std::atomic<GpuPresence> gpu_presence_{GpuPresence::Unknown};
 };
 
 // ---- simulation -----------------------------------------------------------
@@ -809,7 +811,7 @@ public:
         return energy_;
     }
 
-    bool gpu_present() const override { return true; }
+    GpuPresence gpu_presence() const override { return GpuPresence::Present; }
 
     QueryStatus gpu_meter(GpuMeter* out) override {
         const double t = seconds();

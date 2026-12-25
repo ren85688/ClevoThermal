@@ -330,9 +330,11 @@ std::uint64_t Engine::snapshot_sequence() const {
     return control ? control->snapshot_sequence() : 0;
 }
 
-const Config* Engine::config() const {
+std::optional<Config> Engine::config() const {
     std::lock_guard lock(state_mu_);
-    return (running_.load(std::memory_order_acquire) || cfg_loaded_) ? &cfg_ : nullptr;
+    if (running_.load(std::memory_order_acquire) || cfg_loaded_)
+        return cfg_;
+    return std::nullopt;
 }
 
 std::string Engine::backend() const {

@@ -573,6 +573,78 @@ void test_curves(const std::filesystem::path& dir) {
     check(cfc::save_curves(over_limit.string(), dense),
           "a curve with exactly 32 points is accepted");
 
+    // Curve editor capacity: the table's 10 fixed temperatures become curve
+    // nodes on save, so adding graph points must reserve slots for missing rows.
+    {
+        cfc::FanCurve reserve;
+        // 22 non-table points + 8 table temps (missing 45 and 90) => synced 32.
+        for (int t = 0; t < 22; ++t)
+            reserve.points.emplace_back(t, 20);
+        for (int t : {85, 80, 75, 70, 65, 60, 55, 50}) {
+            check(cfc::set_curve_point_checked(reserve, t, 40), "table sync: adding table temp fits");
+        }
+        check(cfc::synced_curve_point_count(reserve) == 32 &&
+                  cfc::missing_curve_table_points(reserve) == 2,
+              "table sync: synced count reserves the two missing table temperatures");
+        check(!cfc::set_curve_point_checked(reserve, 100, 60) &&
+                  reserve.points.size() == 30,
+              "table sync: new graph point is rejected because the table reserve fills 32");
+        check(cfc::set_curve_point_checked(reserve, 45, 70) &&
+                  cfc::missing_curve_table_points(reserve) == 1 &&
+                  cfc::synced_curve_point_count(reserve) == 32,
+              "table sync: editing a missing table temperature inserts it at exactly 32");
+        check(!cfc::set_curve_point_checked(reserve, 102, 60) &&
+                  reserve.points.size() == 31,
+              "table sync: after a table point is inserted, new graph points stay blocked at 32");
+        check(cfc::set_curve_point_checked(reserve, 0, 55) && reserve.points.size() == 31 &&
+                  reserve.points.front().second == 55,
+              "table sync: updating an existing point is always allowed at the limit");
+        check(cfc::synced_curve_point_count(reserve) == 32,
+              "table sync: existing-point updates do not change synced size");
+
+        // Exactly at the limit with every table temperature already present.
+        cfc::FanCurve full = cfc::default_curves().cpu; // 12 points incl. all 10 table temps
+        int next_temp = 0;
+        while (full.points.size() < 32) {
+            bool used = false;
+            for (const auto& [t, s] : full.points) {
+                (void)s;
+                if (t == next_temp) {
+                    used = true;
+                    break;
+                }
+            }
+            if (!used && cfc::set_curve_point_checked(full, next_temp, 30))
+                check(full.points.size() <= 32, "table sync: point count never exceeds 32");
+            ++next_temp;
+        }
+        check(full.points.size() == 32 && cfc::missing_curve_table_points(full) == 0 &&
+                  cfc::synced_curve_point_count(full) == 32,
+              "table sync: 32-point curve containing all table temps is at capacity");
+        check(!cfc::set_curve_point_checked(full, 119, 50) && full.points.size() == 32,
+              "table sync: 33rd point is rejected on a full curve");
+        check(cfc::set_curve_point_checked(full, 119, 100) == false &&
+                  cfc::set_curve_point_checked(full, 0, 33) && full.points.size() == 32,
+              "table sync: 32-point curve still accepts updates to existing points");
+
+        // A legacy/hand-written 32-point curve missing table temps: save needs
+        // 42 points after syncing, so the editor must report the real reason and
+        // both table insertion and graph insertion are refused.
+        cfc::FanCurve dense_missing;
+        for (int t = 0; t < 32; ++t)
+            dense_missing.points.emplace_back(t, 10);
+        check(cfc::missing_curve_table_points(dense_missing) == 10 &&
+                  cfc::synced_curve_point_count(dense_missing) == 42,
+              "table sync: 32 points missing all table temps sync to 42 points");
+        check(!cfc::set_curve_point_checked(dense_missing, 45, 50) &&
+                  dense_missing.points.size() == 32,
+              "table sync: inserting a table temperature into an over-capacity curve is refused");
+        check(!cfc::set_curve_point_checked(dense_missing, 100, 50),
+              "table sync: graph insertion into an over-capacity curve is refused");
+        check(cfc::set_curve_point_checked(dense_missing, 0, 42) && dense_missing.points.size() == 32,
+              "table sync: existing point updates still work on an over-capacity curve");
+    }
+
     // speed_at_f() is called hundreds of times while painting. The cache must be
     // reused for repeated queries and invalidated when a control point changes.
     const double before = defaults.cpu.speed_at_f(57.5);
@@ -955,6 +1027,143 @@ void test_curve_validation() {
     check(!cfc::validate_curves(bad), "a safety temperature above 120 C is rejected");
 }
 
+void test_log_rotation(const std::filesystem::path& dir) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const auto sub = dir / "log_rotation";
+    fs::remove_all(sub, ec);
+    fs::create_directories(sub, ec);
+    const auto active = sub / "active.log";
+    const auto backup = sub / "active.log.1";
+    const auto exists = [&](const fs::path& p) { return fs::exists(p, ec); };
+    const auto size = [&](const fs::path& p) {
+        std::error_code e;
+        const auto n = fs::file_size(p, e);
+        return e ? std::uintmax_t{0} : n;
+    };
+    const auto write_fill = [&](const fs::path& p, std::size_t bytes, char fill) {
+        std::ofstream f(p, std::ios::binary | std::ios::trunc);
+        const std::string chunk(64 * 1024, fill);
+        std::size_t left = bytes;
+        while (left > 0) {
+            const std::size_t n = left < chunk.size() ? left : chunk.size();
+            f.write(chunk.data(), static_cast<std::streamsize>(n));
+            left -= n;
+        }
+    };
+    const std::string line(1000, 'L');
+
+    // Existing file below the threshold: init must append without truncating,
+    // and rotation must count the pre-existing bytes (900 KiB + ~160 KiB > 1 MiB).
+    write_fill(active, 900 * 1024, 'A');
+    cfc::init_log(active.string());
+    check(exists(active) && !exists(backup) && size(active) == 900 * 1024,
+          "log init keeps and appends to an existing under-threshold file");
+    for (int i = 0; i < 160; ++i)
+        cfc::log_line("INF", line);
+    cfc::shutdown_log();
+    check(exists(backup) && size(backup) > 1024 * 1024 && size(active) > 0 &&
+              size(active) < 200 * 1024,
+          "log rotation includes existing bytes: backup holds old log, new log restarts small");
+    std::string content;
+    cfc::read_file_utf8(backup.string(), &content);
+    check(content.size() > 900 * 1024 && content.front() == 'A' &&
+              content.find("INF") != std::string::npos,
+          "rotated backup preserves the pre-existing and newly appended log text");
+
+    // Existing file above the threshold rotates during init and starts empty.
+    std::filesystem::remove(active, ec);
+    std::filesystem::remove(backup, ec);
+    write_fill(active, 1100 * 1024, 'C');
+    cfc::init_log(active.string());
+    check(exists(backup) && exists(active) && size(active) == 0,
+          "log init rotates an existing over-threshold file and creates an empty active log");
+    cfc::log_line("INF", "small append after init rotation");
+    cfc::shutdown_log();
+    cfc::read_file_utf8(active.string(), &content);
+    check(content.find("small append after init rotation") != std::string::npos,
+          "normal append writes to the active log without rotating again");
+
+    // Normal append under the threshold preserves the existing log content.
+    std::filesystem::remove(active, ec);
+    std::filesystem::remove(backup, ec);
+    write_fill(active, 32 * 1024, 'D');
+    cfc::init_log(active.string());
+    cfc::log_line("INF", "append marker under threshold");
+    cfc::shutdown_log();
+    cfc::read_file_utf8(active.string(), &content);
+    check(!exists(backup) && content.size() > 32 * 1024 && content.front() == 'D' &&
+              content.find("append marker under threshold") != std::string::npos,
+          "log appends to an under-threshold file without truncating");
+
+    // Rotation failure recovery: another handle denies delete/rename. Logging
+    // must keep appending, back off instead of retrying per line, and rotate
+    // successfully once the lock is released and the backoff is exceeded.
+    std::filesystem::remove(active, ec);
+    std::filesystem::remove(backup, ec);
+    write_fill(active, 1000 * 1024, 'E');
+    cfc::init_log(active.string());
+    HANDLE blocker = ::CreateFileW(
+        cfc::win_path_utf8(active.string()).c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    check(blocker != INVALID_HANDLE_VALUE,
+          "log rotation failure test opens the log without delete sharing");
+    for (int i = 0; i < 30; ++i)
+        cfc::log_line("INF", line);
+    for (int i = 0; i < 300; ++i)
+        cfc::log_line("INF", line);
+    if (blocker != INVALID_HANDLE_VALUE) {
+        ::CloseHandle(blocker);
+        blocker = INVALID_HANDLE_VALUE;
+    }
+    const bool stuck_without_backup = !exists(backup);
+    for (int i = 0; i < 300; ++i)
+        cfc::log_line("INF", line);
+    cfc::shutdown_log();
+    check(stuck_without_backup && exists(backup) && size(backup) > 1024 * 1024 &&
+              size(active) > 0 && size(active) < 200 * 1024,
+          "log rotation recovers after a locked-file failure once the lock is released");
+
+    // External deletion while the log is open: rotation sees the missing file,
+    // starts a fresh active log and does not create a backup from nothing.
+    std::filesystem::remove(active, ec);
+    std::filesystem::remove(backup, ec);
+    write_fill(active, 900 * 1024, 'G');
+    cfc::init_log(active.string());
+    std::filesystem::remove(active, ec);
+    const bool deleted_externally = !exists(active);
+    for (int i = 0; i < 160; ++i)
+        cfc::log_line("INF", line);
+    cfc::shutdown_log();
+    check(deleted_externally && exists(active) && !exists(backup) && size(active) > 0 &&
+              size(active) < 200 * 1024,
+          "log rotation recovers when the active log was deleted externally");
+
+    // External replacement while the log is open: rotation moves the file that
+    // now occupies the path to .1 and resumes logging in a fresh active file.
+    std::filesystem::remove(active, ec);
+    std::filesystem::remove(backup, ec);
+    write_fill(active, 900 * 1024, 'H');
+    cfc::init_log(active.string());
+    std::filesystem::remove(active, ec);
+    write_fill(active, 1024, 'R');
+    const bool replaced_externally = exists(active) && size(active) == 1024;
+    for (int i = 0; i < 160; ++i)
+        cfc::log_line("INF", line);
+    cfc::shutdown_log();
+    check(replaced_externally && exists(backup) && size(backup) == 1024 &&
+              size(active) > 0 && size(active) < 200 * 1024,
+          "log rotation moves an externally replaced file aside and starts a fresh log");
+    std::string replaced;
+    cfc::read_file_utf8(backup.string(), &replaced);
+    check(replaced.size() == 1024 && replaced.front() == 'R' && replaced.back() == 'R',
+          "rotated backup contains the externally replaced content");
+
+    cfc::init_log((dir / "cfc_test.log").string());
+    fs::remove_all(sub, ec);
+}
+
 void test_utf8_paths(const std::filesystem::path& dir) {
     const std::filesystem::path sub = dir / L"中文 目录";
     std::error_code ec;
@@ -1013,6 +1222,7 @@ int main() {
     test_gpu_text();
     test_power_backup();
     test_curve_validation();
+    test_log_rotation(dir);
     test_utf8_paths(dir);
 
     std::printf("\n%s (%d failure%s)\n", g_failures == 0 ? "PASS" : "FAIL", g_failures,

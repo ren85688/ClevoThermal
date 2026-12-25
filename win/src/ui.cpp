@@ -28,6 +28,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -49,7 +50,7 @@ namespace {
 constexpr wchar_t kClassName[] = L"CfcMainWnd";
 constexpr wchar_t kSimClassName[] = L"CfcMainWndSim";
 constexpr wchar_t kAppName[] = L"Clevo 风扇控制";
-constexpr wchar_t kAppVersion[] = L"2.90";
+constexpr wchar_t kAppVersion[] = L"2.9.1";
 constexpr wchar_t kTaskName[] = L"ClevoFanControl";
 // Global\ makes the lock span logon sessions (RDP / fast user switching), so two
 // sessions cannot both drive the same physical EC. If a standard-user token
@@ -368,62 +369,16 @@ std::wstring oem_to_wide(const std::string& raw) {
 
 // Runs a helper process hidden with a hard timeout. The command line's first
 // token must already be an absolute path (system_tool_path) so CreateProcess
-// never searches the application directory first. On timeout the process is
-// terminated and awaited, so callers never race a half-finished task-store
-// update.
+// never searches the application directory first. The shared helper drains
+// output while the child runs, and on timeout terminates and reaps it within
+// timeout_ms, so callers never race a half-finished task-store update.
 bool run_hidden(const std::wstring& cmd, DWORD timeout_ms, std::wstring* output = nullptr) {
-    SECURITY_ATTRIBUTES sa{};
-    sa.nLength = sizeof(sa);
-    sa.bInheritHandle = TRUE;
-    HANDLE read_pipe = nullptr;
-    HANDLE write_pipe = nullptr;
-    const bool have_pipe = ::CreatePipe(&read_pipe, &write_pipe, &sa, 0) != FALSE;
-    if (have_pipe)
-        ::SetHandleInformation(read_pipe, HANDLE_FLAG_INHERIT, 0);
-
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW | (have_pipe ? STARTF_USESTDHANDLES : 0);
-    si.wShowWindow = SW_HIDE;
-    if (have_pipe) {
-        si.hStdOutput = write_pipe;
-        si.hStdError = write_pipe;
-    }
-    PROCESS_INFORMATION pi{};
-    std::wstring line = cmd;
-    const BOOL created = ::CreateProcessW(nullptr, line.data(), nullptr, nullptr,
-                                          have_pipe ? TRUE : FALSE, CREATE_NO_WINDOW, nullptr,
-                                          nullptr, &si, &pi);
-    if (write_pipe)
-        ::CloseHandle(write_pipe);
-    if (!created) {
-        if (read_pipe)
-            ::CloseHandle(read_pipe);
-        return false;
-    }
-    const DWORD wait = ::WaitForSingleObject(pi.hProcess, timeout_ms);
-    const bool timed_out = wait == WAIT_TIMEOUT;
-    if (timed_out) {
-        ::TerminateProcess(pi.hProcess, 1);
-        // TerminateProcess is asynchronous; wait for teardown before reading the
-        // exit code and reporting the outcome.
-        ::WaitForSingleObject(pi.hProcess, 2000);
-    }
-    if (read_pipe) {
-        std::string raw;
-        char buf[512];
-        DWORD got = 0;
-        while (::ReadFile(read_pipe, buf, sizeof(buf), &got, nullptr) && got > 0)
-            raw.append(buf, got);
-        ::CloseHandle(read_pipe);
-        if (output)
-            *output = oem_to_wide(raw);
-    }
-    DWORD code = 1;
-    ::GetExitCodeProcess(pi.hProcess, &code);
-    ::CloseHandle(pi.hThread);
-    ::CloseHandle(pi.hProcess);
-    return !timed_out && code == 0;
+    std::string raw;
+    const cfc::ProcessStatus status =
+        cfc::run_process_capture(cmd, std::chrono::milliseconds(timeout_ms), output ? &raw : nullptr);
+    if (output)
+        *output = oem_to_wide(raw);
+    return status == cfc::ProcessStatus::Ok;
 }
 
 TaskState autostart_query_state(std::wstring* detail = nullptr) {
@@ -675,17 +630,31 @@ void paint_card(HDC dc, RECT r, const wchar_t* title, const cfc::FanInput& f, bo
     draw_text(dc, title, name, g_font_card, kText);
 
     if (gpu_card) {
-        const std::wstring mode = !snap.gpu_present ? L"无独显"
-                                  : snap.gpu_mode   ? L"独显模式"
-                                                    : L"仅 CPU 模式";
-        RECT badge{r.right - pad - s(84), r.top + s(10), r.right - pad, r.top + s(28)};
-        draw_text(dc, mode, badge, g_font_small, snap.gpu_mode ? kAccent : kMuted,
+        std::wstring mode;
+        COLORREF mode_color = kMuted;
+        if (snap.gpu_presence == cfc::GpuPresence::Absent) {
+            mode = L"无独显";
+        } else if (snap.gpu_presence == cfc::GpuPresence::Unknown && !snap.gpu_mode) {
+            // Detection timed out / driver unavailable: make the abnormal state
+            // explicit instead of claiming "无独显".
+            mode = L"GPU 状态未知";
+            mode_color = kOrange;
+        } else if (snap.gpu_mode) {
+            mode = L"独显模式";
+            mode_color = kAccent;
+        } else {
+            mode = L"仅 CPU 模式";
+        }
+        RECT badge{r.right - pad - s(116), r.top + s(10), r.right - pad, r.top + s(28)};
+        draw_text(dc, mode, badge, g_font_small, mode_color,
                   DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
     }
 
-    const std::wstring temp = running ? wfmt(L"%d°C", f.temp) : L"--";
+    const std::wstring temp =
+        running ? (f.conservative_full ? L"--" : wfmt(L"%d°C", f.temp)) : L"--";
     RECT big{r.left + pad, r.top + s(32), r.right - pad, r.top + s(80)};
-    draw_text(dc, temp, big, g_font_temp, running ? temp_color(f.temp) : kMuted);
+    draw_text(dc, temp, big, g_font_temp,
+              running ? (f.conservative_full ? kOrange : temp_color(f.temp)) : kMuted);
 
     if (f.curve) {
         // The curve's target duty is what the fan is moving toward.
@@ -1142,7 +1111,8 @@ void on_engine_op_done(HWND hwnd) {
             // 30 s after the program starts so a power plan written by BIOS or
             // Control Center at logon cannot overwrite it afterwards; the switch
             // only touches the plan that is active at that moment.
-            if (const cfc::Config* cfg = g_engine.config(); cfg && cfg->pcie_saving)
+            const auto cfg = g_engine.config();
+            if (cfg && cfg->pcie_saving)
                 g_pcie_wanted = true;
             if (!g_pcie_restore_scheduled && g_pcie_wanted) {
                 g_pcie_restore_scheduled = true;
@@ -2194,16 +2164,25 @@ int run_probe() {
         line(L"CPU 功耗：不可用");
 
     cfc::GpuMeter meter{};
-    if (!sensors->gpu_present()) {
+    const auto gpu_presence = sensors->gpu_presence();
+    if (gpu_presence == cfc::GpuPresence::Absent) {
         line(L"GPU：未检测到（风扇 2 将使用 [gpu_cpu_only] 曲线）");
     } else {
+        if (gpu_presence == cfc::GpuPresence::Unknown) {
+            line(L"[警告] GPU：检测超时、驱动不可用或 NVML 初始化失败，状态未知"
+                 L"（风扇 2 将采用保守策略：读数成功前强制 100%，连续失败后交还 EC 自动控制）");
+        }
         const auto gpu_status = sensors->gpu_meter(&meter);
-        if (gpu_status == cfc::QueryStatus::Ok)
-            line(wfmt(L"GPU：%d °C / %.1f W / %d%%", meter.temp_c, meter.power_w, meter.util_pct));
-        else if (gpu_status == cfc::QueryStatus::Timeout)
+        if (gpu_status == cfc::QueryStatus::Ok) {
+            const std::wstring prefix = gpu_presence == cfc::GpuPresence::Unknown
+                                            ? L"GPU（检测异常但仍可读取）："
+                                            : L"GPU：";
+            line(prefix + wfmt(L"%d °C / %.1f W / %d%%", meter.temp_c, meter.power_w, meter.util_pct));
+        } else if (gpu_status == cfc::QueryStatus::Timeout) {
             line(L"[失败] GPU：读数超时（底层驱动调用可能卡死）");
-        else
+        } else {
             line(L"[失败] GPU：读数失败");
+        }
     }
 
     int rpm1 = -1;

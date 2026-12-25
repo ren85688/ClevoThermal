@@ -12,6 +12,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 
 namespace cfc {
@@ -63,7 +64,10 @@ public:
     }
     Snapshot snapshot() const;
     std::uint64_t snapshot_sequence() const;
-    const Config* config() const;
+    // Copy of the active configuration, taken under state_mu_ so callers can
+    // use it after another thread reloads config.toml. Empty before the first
+    // successful config load.
+    std::optional<Config> config() const;
     std::string backend() const;
     // "MSR" or "EC": which backend actually supplies the CPU temperature.
     std::string temp_source() const;

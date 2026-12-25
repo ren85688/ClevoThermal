@@ -84,10 +84,8 @@ constexpr int kTempMin = 0;
 constexpr int kTempMax = 120;
 constexpr int kSafetyMin = 30;
 constexpr int kSafetyMax = 120;
-constexpr int kTableRows = 10;
-
-// Same rows as the reference tool: 90 C down to 45 C in 5 degree steps.
-constexpr int kTableTemps[kTableRows] = {90, 85, 80, 75, 70, 65, 60, 55, 50, 45};
+// Fixed table rows (kCurveTableRows / kCurveTableTemps) live in curve.hpp so
+// point-capacity accounting in curve.cpp and the editor use the same table.
 
 constexpr COLORREF kBg = RGB(246, 247, 249);
 constexpr COLORREF kCard = RGB(255, 255, 255);
@@ -139,8 +137,8 @@ struct Editor {
     HWND static_pch_unit = nullptr;
     HWND static_disk_unit = nullptr;
     HWND policy_edits[static_cast<int>(PolicyField::Count)]{};
-    HWND table_cpu[kTableRows]{};
-    HWND table_gpu[kTableRows]{};
+    HWND table_cpu[kCurveTableRows]{};
+    HWND table_gpu[kCurveTableRows]{};
 
     HFONT font_title = nullptr;
     HFONT font_body = nullptr;
@@ -349,53 +347,58 @@ void commit_safety_draft(Editor& ed) {
         current_curve(ed).safety_temp = safety;
 }
 
-// Sets (or creates) one point of a curve at the given temperature.
-void set_point(FanCurve& curve, int temp, int speed) {
-    speed = std::clamp(speed, 0, 100);
-    for (auto& p : curve.points) {
-        if (p.first == temp) {
-            p.second = speed;
-            return;
-        }
-    }
-    curve.points.emplace_back(temp, speed);
-    std::sort(curve.points.begin(), curve.points.end(),
-              [](const auto& a, const auto& b) { return a.first < b.first; });
-}
-
 void refresh_table(Editor& ed) {
     ed.curves.cpu.rebuild_cache();
     ed.curves.gpu.rebuild_cache();
     // The programmatic text update would otherwise fire EN_CHANGE for every cell
     // and re-apply values while the table is being rebuilt.
     ed.updating_table = true;
-    for (int row = 0; row < kTableRows; row++) {
-        const int temp = kTableTemps[row];
+    for (int row = 0; row < kCurveTableRows; row++) {
+        const int temp = kCurveTableTemps[row];
         set_edit_int(ed.table_cpu[row], ed.curves.cpu.speed_at(temp));
         set_edit_int(ed.table_gpu[row], ed.curves.gpu.speed_at(temp));
     }
     ed.updating_table = false;
 }
 
-void apply_cell(Editor& ed, int row, bool gpu) {
-    if (row < 0 || row >= kTableRows)
-        return;
+// Applies one table cell to its curve. Editing an existing temperature updates
+// the point; editing a row whose temperature is not a node yet inserts it only
+// if capacity (including the remaining fixed table rows that save will insert)
+// stays within kMaxCurvePoints. Returns false when the insertion was refused.
+bool apply_cell(Editor& ed, int row, bool gpu, bool notify) {
+    if (row < 0 || row >= kCurveTableRows)
+        return true;
     // Resolve the control by ID instead of trusting the cached handle: the value
     // that matters is what the visible edit box holds right now.
     HWND edit = ::GetDlgItem(ed.hwnd, ID_TABLE_BASE + row * 2 + (gpu ? 1 : 0));
     if (!edit)
-        return;
+        return true;
     const int value = std::clamp(get_edit_int(edit), 0, 100);
     FanCurve& curve = gpu ? ed.curves.gpu : ed.curves.cpu;
-    set_point(curve, kTableTemps[row], value);
+    if (!set_curve_point_checked(curve, kCurveTableTemps[row], value)) {
+        if (notify) {
+            ::MessageBoxW(ed.hwnd,
+                          L"曲线最多 32 个点，且 45–90 °C 的 10 个表格固定温度必须作为节点保留在曲线中。\n"
+                          L"当前已没有空余节点，请先在图上右键删除一个节点，再修改此表格。",
+                          kTitle, MB_ICONWARNING | MB_OK);
+            refresh_table(ed); // revert the rejected cell to the curve's real value
+            ::InvalidateRect(ed.hwnd, nullptr, FALSE);
+        }
+        return false;
+    }
     ::InvalidateRect(ed.hwnd, nullptr, FALSE);
+    return true;
 }
 
-void apply_all_cells(Editor& ed) {
-    for (int row = 0; row < kTableRows; row++) {
-        apply_cell(ed, row, false);
-        apply_cell(ed, row, true);
+bool apply_all_cells(Editor& ed) {
+    bool all_applied = true;
+    for (int row = 0; row < kCurveTableRows; row++) {
+        if (!apply_cell(ed, row, false, false))
+            all_applied = false;
+        if (!apply_cell(ed, row, true, false))
+            all_applied = false;
     }
+    return all_applied;
 }
 
 // Hover and drag preview. Drawn last so the table panel cannot cover it, and
@@ -536,10 +539,10 @@ void draw_table(HDC dc, Editor& ed) {
 
     HPEN sep = CreatePen(PS_SOLID, 1, kGrid);
     HGDIOBJ old = SelectObject(dc, sep);
-    for (int row = 0; row < kTableRows; row++) {
+    for (int row = 0; row < kCurveTableRows; row++) {
         const int y = s(140 + row * 30);
         RECT label{s(744), y, s(796), y + s(24)};
-        text(dc, std::to_wstring(kTableTemps[row]) + L"°C", label, ed.font_small, kText,
+        text(dc, std::to_wstring(kCurveTableTemps[row]) + L"°C", label, ed.font_small, kText,
              DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
         ::MoveToEx(dc, s(740), y + s(27), nullptr);
         ::LineTo(dc, s(952), y + s(27));
@@ -725,14 +728,21 @@ void end_drag(Editor& ed) {
 void add_point(Editor& ed, int x, int y) {
     const int temp = std::clamp(x_to_temp(ed.graph, x), kTempMin, kTempMax);
     const int speed = std::clamp(y_to_speed(ed.graph, y), 0, 100);
-    auto& pts = current_curve(ed).points;
-    for (const auto& p : pts) {
+    FanCurve& curve = current_curve(ed);
+    for (const auto& p : curve.points) {
         if (p.first == temp)
             return; // one point per temperature keeps the table strictly ascending
     }
-    pts.emplace_back(temp, speed);
-    std::sort(pts.begin(), pts.end(),
-              [](const auto& a, const auto& b) { return a.first < b.first; });
+    // Reserve slots for fixed table temperatures that are still missing from
+    // the curve: save() will insert them, so graph editing must not fill the
+    // last 32-point slots and make the save fail validation.
+    if (!set_curve_point_checked(curve, temp, speed)) {
+        ::MessageBoxW(ed.hwnd,
+                      L"曲线节点已达上限（最多 32 个点，其中为 45–90 °C 的 10 个表格固定温度预留了位置）。\n"
+                      L"请先在图上右键删除一个节点，再添加新节点。",
+                      kTitle, MB_ICONWARNING | MB_OK);
+        return;
+    }
     refresh_table(ed);
     ::InvalidateRect(ed.hwnd, nullptr, FALSE);
 }
@@ -749,7 +759,29 @@ void remove_point(Editor& ed, int x, int y) {
 }
 
 bool save(Editor& ed) {
-    apply_all_cells(ed);
+    // The table's fixed temperatures are persistent curve nodes: save applies
+    // every cell, inserting missing table temperatures. Check the final synced
+    // size first and explain the real cause instead of letting save_curves fail
+    // validation and reporting it as a file-write error.
+    const int cpu_needed = synced_curve_point_count(ed.curves.cpu);
+    const int gpu_needed = synced_curve_point_count(ed.curves.gpu);
+    if (cpu_needed > kMaxCurvePoints || gpu_needed > kMaxCurvePoints) {
+        wchar_t msg[512]{};
+        std::swprintf(msg, sizeof(msg) / sizeof(msg[0]),
+                      L"曲线点数超过上限：保存时需要把 45–90 °C 的 10 个表格固定温度补充为曲线节点，"
+                      L"补充后 CPU 需要 %d 个点、GPU 需要 %d 个点，最多 %d 个点。\n"
+                      L"请先在图上右键删除至少 %d 个多余的节点，再保存。",
+                      cpu_needed, gpu_needed, kMaxCurvePoints,
+                      std::max(cpu_needed, gpu_needed) - kMaxCurvePoints);
+        ::MessageBoxW(ed.hwnd, msg, kTitle, MB_ICONWARNING | MB_OK);
+        return false;
+    }
+    if (!apply_all_cells(ed)) {
+        ::MessageBoxW(ed.hwnd,
+                      L"补充表格固定温度点时超过 32 点上限。\n请先在图上右键删除多余的节点，再保存。",
+                      kTitle, MB_ICONWARNING | MB_OK);
+        return false;
+    }
 
     const int safety = get_edit_int(ed.edit_safety);
     if (safety < kSafetyMin || safety > kSafetyMax) {
@@ -821,6 +853,14 @@ bool save(Editor& ed) {
     ed.curves.pch_refresh_ms = pch_s * 1000;
     ed.curves.disk_refresh_ms = disk_s * 1000;
 
+    if (!validate_curves(ed.curves)) {
+        ::MessageBoxW(ed.hwnd,
+                      L"曲线设置未通过校验，未写入文件。\n"
+                      L"请检查：每条曲线 2–32 个节点、温度 0–120 °C、转速 0–100%、"
+                      L"安全温度 30–120 °C 及其他参数范围。",
+                      kTitle, MB_ICONWARNING | MB_OK);
+        return false;
+    }
     if (!save_curves(to_utf8(ed.path), ed.curves)) {
         ::MessageBoxW(ed.hwnd, L"无法写入曲线文件，请检查目录是否可写。", kTitle,
                       MB_ICONERROR | MB_OK);
@@ -871,7 +911,7 @@ void apply_page(Editor& ed) {
                       ed.chk_pch, ed.chk_disk, ed.edit_pch, ed.edit_disk, ed.static_pch_unit,
                       ed.static_disk_unit, ed.chk_force})
         show(hwnd, curves);
-    for (int row = 0; row < kTableRows; ++row) {
+    for (int row = 0; row < kCurveTableRows; ++row) {
         show(ed.table_cpu[row], curves);
         show(ed.table_gpu[row], curves);
     }
@@ -959,7 +999,7 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 s(spec.edit_x), s(spec.y), s(spec.edit_w), s(20), policy_id(spec.field));
         }
 
-        for (int row = 0; row < kTableRows; row++) {
+        for (int row = 0; row < kCurveTableRows; row++) {
             const int y = s(143 + row * 30);
             ed->table_cpu[row] =
                 mk_child(L"EDIT", L"0", WS_BORDER | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL, s(800),
@@ -1126,19 +1166,19 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const int id = LOWORD(wp);
         const int code = HIWORD(wp);
 
-        if (id >= ID_TABLE_BASE && id < ID_TABLE_BASE + kTableRows * 2 && code == EN_CHANGE) {
+        if (id >= ID_TABLE_BASE && id < ID_TABLE_BASE + kCurveTableRows * 2 && code == EN_CHANGE) {
             // Typing in a cell updates the curve immediately, so the graph follows
             // the table without pressing save. Only a focused cell counts: EN_CHANGE
             // is also raised by the programmatic text updates in refresh_table and
             // by control creation, and applying those would zero the curve.
             HWND cell = ::GetDlgItem(ed->hwnd, id);
             if (!ed->updating_table && cell != nullptr && ::GetFocus() == cell)
-                apply_cell(*ed, (id - ID_TABLE_BASE) / 2, (id - ID_TABLE_BASE) % 2 == 1);
+                apply_cell(*ed, (id - ID_TABLE_BASE) / 2, (id - ID_TABLE_BASE) % 2 == 1, false);
             return 0;
         }
-        if (id >= ID_TABLE_BASE && id < ID_TABLE_BASE + kTableRows * 2 && code == EN_KILLFOCUS) {
+        if (id >= ID_TABLE_BASE && id < ID_TABLE_BASE + kCurveTableRows * 2 && code == EN_KILLFOCUS) {
             if (!ed->updating_table)
-                apply_cell(*ed, (id - ID_TABLE_BASE) / 2, (id - ID_TABLE_BASE) % 2 == 1);
+                apply_cell(*ed, (id - ID_TABLE_BASE) / 2, (id - ID_TABLE_BASE) % 2 == 1, true);
             return 0;
         }
 

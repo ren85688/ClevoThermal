@@ -1,10 +1,14 @@
 // Integration tests for Control's scheduling, RPM gating and GPU process-query
 // throttle. No hardware or driver is touched: the backends are small fakes.
 #include "control.hpp"
+#include "cpu_topology.hpp"
 #include "display_sensors.hpp"
 #include "ec_timeout.hpp"
 #include "engine.hpp"
+#include "gpu_detect.hpp"
 #include "log.hpp"
+#include "platform.hpp"
+#include "screenshot.hpp"
 #include "sensors_timeout.hpp"
 
 #include <algorithm>
@@ -13,6 +17,14 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #include <filesystem>
 #include <mutex>
 #include <stdexcept>
@@ -214,7 +226,7 @@ public:
         return 50;
     }
     std::optional<std::uint64_t> cpu_energy_uj() override { return std::nullopt; }
-    bool gpu_present() const override { return false; }
+    cfc::GpuPresence gpu_presence() const override { return cfc::GpuPresence::Absent; }
     cfc::QueryStatus gpu_meter(cfc::GpuMeter* out) override {
         *out = {};
         return cfc::QueryStatus::Failed;
@@ -231,6 +243,78 @@ private:
 
 // Non-blocking sensors whose GPU answers are configurable, used to check that
 // the bounded wrapper forwards successful readings instead of timing them out.
+enum class BlockedChannel { None, Open, CpuTemp, Energy, Metadata, GpuDetect, GpuMeter, GpuClients };
+
+struct TrackedBlockState {
+    std::mutex mu;
+    std::condition_variable cv;
+    BlockedChannel channel = BlockedChannel::None;
+    bool entered = false;
+    bool release = false;
+    std::atomic<bool> alive{true};
+    std::atomic<bool> saw_alive_after_release{false};
+};
+
+// Backend whose destructor clears `alive`. Each blocking method records whether
+// the object was still alive when the blocked call actually returned, which
+// deterministically catches a wrapper destroying the backend while a timed-out
+// worker is still inside it.
+class TrackedBlockingSensors final : public cfc::ISensors {
+public:
+    explicit TrackedBlockingSensors(std::shared_ptr<TrackedBlockState> state)
+        : state_(std::move(state)) {}
+    ~TrackedBlockingSensors() override { state_->alive.store(false); }
+
+    bool open(std::string*) override {
+        block(BlockedChannel::Open);
+        return true;
+    }
+    std::optional<int> cpu_temp_c() override {
+        block(BlockedChannel::CpuTemp);
+        return 55;
+    }
+    std::optional<std::uint64_t> cpu_energy_uj() override {
+        block(BlockedChannel::Energy);
+        return 1234;
+    }
+    void detect_gpu() override { block(BlockedChannel::GpuDetect); }
+    cfc::GpuPresence gpu_presence() const override { return cfc::GpuPresence::Present; }
+    cfc::QueryStatus gpu_meter(cfc::GpuMeter* out) override {
+        block(BlockedChannel::GpuMeter);
+        if (out)
+            *out = {60, 30.0, 20, true};
+        return cfc::QueryStatus::Ok;
+    }
+    cfc::QueryStatus gpu_clients(const std::vector<std::string>&,
+                                 cfc::GpuProcList* out) override {
+        block(BlockedChannel::GpuClients);
+        if (out)
+            out->in_use = true;
+        return cfc::QueryStatus::Ok;
+    }
+    std::string cpu_temp_debug() const override {
+        const_cast<TrackedBlockingSensors*>(this)->block(BlockedChannel::Metadata);
+        return "tracked-debug";
+    }
+    std::string temp_source_name() const override { return "tracked-sensor"; }
+
+private:
+    void block(BlockedChannel channel) {
+        if (state_->channel != channel)
+            return;
+        {
+            std::unique_lock lock(state_->mu);
+            state_->entered = true;
+            state_->cv.notify_all();
+            state_->cv.wait(lock, [&] { return state_->release; });
+        }
+        state_->saw_alive_after_release.store(state_->alive.load(std::memory_order_acquire),
+                                               std::memory_order_release);
+    }
+
+    std::shared_ptr<TrackedBlockState> state_;
+};
+
 class OkSensors final : public cfc::ISensors {
 public:
     bool open(std::string* err) override {
@@ -243,7 +327,7 @@ public:
     }
     std::optional<int> cpu_temp_c() override { return 52; }
     std::optional<std::uint64_t> cpu_energy_uj() override { return 123456; }
-    bool gpu_present() const override { return true; }
+    cfc::GpuPresence gpu_presence() const override { return presence; }
     cfc::QueryStatus gpu_meter(cfc::GpuMeter* out) override {
         if (fail_gpu)
             return cfc::QueryStatus::Failed;
@@ -267,6 +351,7 @@ public:
     bool fail_open = false;
     bool fail_gpu = false;
     bool util_valid = true;
+    cfc::GpuPresence presence = cfc::GpuPresence::Present;
 };
 
 class FakeSensors final : public cfc::ISensors {
@@ -287,12 +372,18 @@ public:
         return energy.fetch_add(step) + step;
     }
 
-    bool gpu_present() const override { return gpu_is_present.load(); }
+    cfc::GpuPresence gpu_presence() const override {
+        if (gpu_unknown.load())
+            return cfc::GpuPresence::Unknown;
+        return gpu_is_present.load() ? cfc::GpuPresence::Present : cfc::GpuPresence::Absent;
+    }
 
     cfc::QueryStatus gpu_meter(cfc::GpuMeter* out) override {
         ++gpu_meter_calls;
         if (gpu_meter_timeout.load())
             return cfc::QueryStatus::Timeout;
+        if (gpu_meter_fail.load())
+            return cfc::QueryStatus::Failed;
         out->temp_c = gpu_temp.load();
         out->power_w = gpu_power.load();
         out->util_pct = gpu_util.load();
@@ -314,6 +405,7 @@ public:
     std::atomic<int> cpu_temp{50};
     std::atomic<bool> cpu_temp_fail{false};
     std::atomic<bool> gpu_is_present{false};
+    std::atomic<bool> gpu_unknown{false};
     std::atomic<int> gpu_temp{50};
     std::atomic<int> gpu_util{0};
     std::atomic<bool> gpu_util_valid{true};
@@ -322,6 +414,7 @@ public:
     std::atomic<int> gpu_client_reads{0};
     std::atomic<int> gpu_meter_calls{0};
     std::atomic<bool> gpu_meter_timeout{false};
+    std::atomic<bool> gpu_meter_fail{false};
     std::atomic<double> gpu_power{20.0};
     std::atomic<bool> energy_available{true};
     std::atomic<bool> energy_fail{false};
@@ -1101,7 +1194,7 @@ void test_timed_sensors_bounds_hung_msr_or_nvml_call() {
     auto timed = cfc::make_timed_sensors(
         std::make_unique<BlockingSensors>(shared), std::chrono::milliseconds(80), false);
     std::string err;
-    check(timed->open(&err) && !timed->gpu_present() &&
+    check(timed->open(&err) && timed->gpu_presence() == cfc::GpuPresence::Absent &&
               timed->temp_source_name() == "blocking-sensor",
           "timed sensors forward open metadata through the bounded worker");
     const auto started = Clock::now();
@@ -1290,11 +1383,260 @@ void test_display_configure_ignores_non_display_changes() {
 
 // Regression for v2.17.5: an unbraced `if` made TimedSensors::gpu_meter and
 // gpu_clients always return Timeout, even when the inner sensors answered Ok.
+// P1 regression: every TimedSensors task (open, metadata/debug, CPU temp,
+// energy, GPU detect, GPU meter, GPU clients) must hold a shared reference to
+// the backend. Destroying the wrapper after a timeout must not destroy the
+// backend until the blocked native call actually returns.
+void test_timed_sensors_keep_backend_alive_after_timeout() {
+    struct Case {
+        BlockedChannel channel;
+        const char* name;
+        bool open_times_out;
+    };
+    const Case cases[] = {
+        {BlockedChannel::Open, "open", true},
+        {BlockedChannel::CpuTemp, "cpu_temp_c", false},
+        {BlockedChannel::Energy, "cpu_energy_uj", false},
+        {BlockedChannel::Metadata, "open metadata/debug", false},
+        {BlockedChannel::GpuDetect, "detect_gpu", false},
+        {BlockedChannel::GpuMeter, "gpu_meter", false},
+        {BlockedChannel::GpuClients, "gpu_clients", false},
+    };
+    for (const auto& c : cases) {
+        auto state = std::make_shared<TrackedBlockState>();
+        state->channel = c.channel;
+        auto timed = cfc::make_timed_sensors(
+            std::make_unique<TrackedBlockingSensors>(state), std::chrono::milliseconds(70), false);
+        std::string err;
+        const auto started = Clock::now();
+        const bool opened = timed->open(&err);
+        if (c.open_times_out) {
+            const auto elapsed =
+                std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started);
+            check(!opened && elapsed >= std::chrono::milliseconds(50) &&
+                      elapsed < std::chrono::milliseconds(700),
+                  "timed sensors: blocked open times out at its deadline");
+        } else {
+            check(opened, "timed sensors: open succeeds around the blocked auxiliary channel");
+            if (c.channel == BlockedChannel::GpuDetect)
+                check(timed->gpu_presence() == cfc::GpuPresence::Unknown,
+                      "timed sensors: GPU detection timeout reports Unknown, not Absent");
+            else
+                check(timed->gpu_presence() == cfc::GpuPresence::Present,
+                      "timed sensors: quick GPU detection forwards Present");
+            if (c.channel == BlockedChannel::CpuTemp)
+                check(!timed->cpu_temp_c().has_value(), "timed sensors: blocked CPU temp returns nullopt");
+            else if (c.channel == BlockedChannel::Energy)
+                check(!timed->cpu_energy_uj().has_value(), "timed sensors: blocked energy returns nullopt");
+            else if (c.channel == BlockedChannel::GpuMeter) {
+                cfc::GpuMeter m{};
+                check(timed->gpu_meter(&m) == cfc::QueryStatus::Timeout,
+                      "timed sensors: blocked GPU meter returns Timeout");
+            } else if (c.channel == BlockedChannel::GpuClients) {
+                cfc::GpuProcList p{};
+                check(timed->gpu_clients({}, &p) == cfc::QueryStatus::Timeout,
+                      "timed sensors: blocked GPU clients returns Timeout");
+            }
+        }
+        bool entered = false;
+        {
+            std::unique_lock lock(state->mu);
+            entered = state->cv.wait_for(lock, 500ms, [&] { return state->entered; });
+        }
+        check(entered, "timed sensors: backend actually entered the blocked channel");
+        const auto destroy_started = Clock::now();
+        timed.reset();
+        const auto destroy_elapsed =
+            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - destroy_started);
+        check(destroy_elapsed < std::chrono::milliseconds(500),
+              "timed sensors: destroying the wrapper does not join the blocked worker");
+        check(state->alive.load(std::memory_order_acquire),
+              "timed sensors: backend object stays alive after wrapper destruction while call is blocked");
+        {
+            std::lock_guard lock(state->mu);
+            state->release = true;
+        }
+        state->cv.notify_all();
+        const bool released = wait_until([&] { return !state->alive.load(std::memory_order_acquire); },
+                                         1500ms);
+        check(released && state->saw_alive_after_release.load(std::memory_order_acquire),
+              "timed sensors: blocked call returns before the backend is destroyed, then it is released");
+        (void)c.name;
+    }
+}
+
+// P2 regression: GPU detection decision table and Unknown fan policy.
+// P2 regression: screenshot uses a valid screen DC for GetDIBits, checks every
+// GDI return value and releases objects on all error paths.
+void test_screenshot_capture_and_failure_paths() {
+    const int w = ::GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    const int h = ::GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (w > 0 && h > 0) {
+        std::vector<std::uint8_t> dib;
+        const bool captured = cfc::capture_screen_dib(&dib);
+        BITMAPINFOHEADER hdr{};
+        bool header_ok = false;
+        if (captured && dib.size() >= sizeof(BITMAPINFOHEADER)) {
+            std::memcpy(&hdr, dib.data(), sizeof(BITMAPINFOHEADER));
+            header_ok = hdr.biSize == sizeof(BITMAPINFOHEADER) && hdr.biWidth == w &&
+                        hdr.biHeight == h && hdr.biPlanes == 1 && hdr.biBitCount == 32 &&
+                        hdr.biCompression == BI_RGB &&
+                        dib.size() == sizeof(BITMAPINFOHEADER) +
+                                           static_cast<std::size_t>(w) *
+                                               static_cast<std::size_t>(h) * 4u;
+        }
+        check(captured && header_ok,
+              "screenshot capture succeeds and returns a correctly sized 32-bpp CF_DIB");
+    }
+    for (int step = 0; step <= 5; ++step) {
+        std::vector<std::uint8_t> out(16, 0xAA);
+        cfc::set_screenshot_failure_step_for_testing(step);
+        const bool captured = cfc::capture_screen_dib(&out);
+        cfc::set_screenshot_failure_step_for_testing(-1);
+        check(!captured && out.empty(),
+              "screenshot GDI creation failure returns false, clears output and cleans up");
+    }
+    cfc::set_screenshot_failure_step_for_testing(6);
+    const bool alloc_failed = cfc::capture_screen_to_clipboard();
+    cfc::set_screenshot_failure_step_for_testing(-1);
+    check(!alloc_failed, "screenshot GlobalAlloc failure returns false without writing clipboard");
+    cfc::set_screenshot_failure_step_for_testing(7);
+    const bool clipboard_failed = cfc::capture_screen_to_clipboard();
+    cfc::set_screenshot_failure_step_for_testing(-1);
+    check(!clipboard_failed, "screenshot OpenClipboard failure returns false and frees the DIB block");
+}
+
+void test_gpu_detection_classification() {
+    using cfc::GpuPresence;
+    using cfc::NvmlProbe;
+    check(cfc::classify_gpu_detection(NvmlProbe::Present, false, false, false) ==
+              GpuPresence::Present,
+          "GPU classification: NVML success is Present");
+    check(cfc::classify_gpu_detection(NvmlProbe::Failed, true, true, true) ==
+              GpuPresence::Present,
+          "GPU classification: nvidia-smi fallback with a name is Present");
+    check(cfc::classify_gpu_detection(NvmlProbe::NoLibrary, false, false, false) ==
+              GpuPresence::Absent,
+          "GPU classification: no nvml.dll and no nvidia-smi is Absent");
+    check(cfc::classify_gpu_detection(NvmlProbe::NoDevice, false, false, false) ==
+              GpuPresence::Absent,
+          "GPU classification: NVML initialized with no device is Absent");
+    check(cfc::classify_gpu_detection(NvmlProbe::NoDevice, true, false, false) ==
+              GpuPresence::Absent,
+          "GPU classification: NVML-confirmed absence is not overturned by a failed nvidia-smi probe");
+    check(cfc::classify_gpu_detection(NvmlProbe::Failed, false, false, false) ==
+              GpuPresence::Unknown,
+          "GPU classification: nvmlInit failure without nvidia-smi is Unknown");
+    check(cfc::classify_gpu_detection(NvmlProbe::Failed, true, false, false) ==
+              GpuPresence::Unknown,
+          "GPU classification: nvmlInit failure plus nvidia-smi timeout is Unknown");
+    check(cfc::classify_gpu_detection(NvmlProbe::NoLibrary, true, false, false) ==
+              GpuPresence::Unknown,
+          "GPU classification: nvml.dll missing while nvidia-smi exists but fails is Unknown");
+    check(cfc::classify_gpu_detection(NvmlProbe::Failed, true, true, false) ==
+              GpuPresence::Unknown,
+          "GPU classification: empty nvidia-smi GPU name is Unknown");
+}
+
+void test_timed_sensors_forward_unknown_gpu_presence() {
+    auto sensors = std::make_unique<OkSensors>();
+    sensors->presence = cfc::GpuPresence::Unknown;
+    auto timed = cfc::make_timed_sensors(std::move(sensors), std::chrono::milliseconds(300), false);
+    std::string err;
+    check(timed->open(&err) && timed->gpu_presence() == cfc::GpuPresence::Unknown,
+          "timed sensors forward an Unknown GPU presence instead of collapsing it to false");
+}
+
+void test_gpu_unknown_uses_conservative_guard_then_halts() {
+    const auto cfg = make_config(200);
+    cfc::Config limited = cfg;
+    limited.gpu.max_speed = 50;
+    limited.gpu_cpu_only.max_speed = 50;
+    auto curves = cfc::default_curves();
+    curves.interval_sec = 1;
+    curves.rate_limit = true; // guard must bypass slew limiting too
+    curves.show_rpm = false;
+    curves.show_power = false;
+    curves.cpu.points = {{0, 20}, {100, 20}};
+    curves.gpu.points = {{0, 30}, {100, 30}};
+
+    FakeEc ec;
+    FakeSensors sensors;
+    sensors.gpu_unknown = true;
+    sensors.gpu_meter_fail = true;
+    sensors.cpu_temp = 45;
+    cfc::Control control(limited, ec, sensors, &curves);
+    std::string err;
+    check(control.probe(&err), "probe for unknown-GPU conservative guard case");
+    control.start(true);
+
+    const bool guarded = wait_until(
+        [&] {
+            const auto s = control.snapshot();
+            return s.gpu_presence == cfc::GpuPresence::Unknown && !s.gpu_mode &&
+                   s.fans[1].conservative_full;
+        },
+        1500ms);
+    const auto guarded_snap = control.snapshot();
+    check(guarded && guarded_snap.fans[1].curve_target == 100 &&
+              guarded_snap.fans[0].curve_target == 20,
+          "unknown GPU without readings marks the conservative guard on fan 2 only");
+    check(ec.wait_for_speed(2, 100, 1500ms),
+          "unknown-GPU guard forces fan 2 to 100% despite 30% curve and 50% max_speed");
+    check(ec.speed(1) == 20, "unknown-GPU guard leaves fan 1 on its normal CPU curve");
+
+    // Sustained failure still hands both fans back to EC auto via the existing
+    // 3-strike fault latch (safe hardware fallback), instead of the CPU-only curve.
+    const bool halted = wait_until(
+        [&] {
+            return control.snapshot().gpu_temp_fault && ec.auto_calls(1) >= 1 &&
+                   ec.auto_calls(2) >= 1;
+        },
+        4500ms);
+    check(halted, "sustained unreadable unknown GPU halts software control and restores both fans to EC auto");
+    control.stop();
+}
+
+void test_gpu_unknown_but_readable_uses_gpu_curve() {
+    const auto cfg = make_config(200);
+    auto curves = cfc::default_curves();
+    curves.interval_sec = 1;
+    curves.rate_limit = false;
+    curves.show_rpm = false;
+    curves.show_power = false;
+    curves.cpu.points = {{0, 25}, {100, 25}};
+    curves.gpu.points = {{0, 45}, {100, 45}};
+
+    FakeEc ec;
+    FakeSensors sensors;
+    sensors.gpu_unknown = true;
+    sensors.cpu_temp = 45;
+    sensors.gpu_temp = 70;
+    sensors.gpu_util = 30;
+    cfc::Control control(cfg, ec, sensors, &curves);
+    std::string err;
+    check(control.probe(&err), "probe for unknown-GPU but readable case");
+    control.start(true);
+    const bool gpu_mode = wait_until(
+        [&] {
+            const auto s = control.snapshot();
+            return s.gpu_mode && s.fans[1].temp == 70 && !s.fans[1].conservative_full;
+        },
+        1500ms);
+    check(gpu_mode && ec.wait_for_speed(2, 45, 1500ms),
+          "unknown detection that still yields readings switches fan 2 to the real GPU curve");
+    const auto snap = control.snapshot();
+    check(snap.gpu_presence == cfc::GpuPresence::Unknown && !snap.gpu_temp_fault,
+          "snapshot keeps the detection result Unknown and reports no GPU fault while readings work");
+    control.stop();
+}
+
 void test_timed_sensors_forward_gpu_readings() {
     auto timed = cfc::make_timed_sensors(std::make_unique<OkSensors>(),
                                          std::chrono::milliseconds(500), false);
     std::string err;
-    check(timed->open(&err) && timed->gpu_present() && timed->cpu_temp_c() == 52,
+    check(timed->open(&err) && timed->gpu_presence() == cfc::GpuPresence::Present &&
+              timed->cpu_temp_c() == 52,
           "timed sensors answer open and plain readings successfully");
     cfc::GpuMeter meter{};
     const auto meter_status = timed->gpu_meter(&meter);
@@ -1424,7 +1766,7 @@ public:
         return temp.load();
     }
     std::optional<std::uint64_t> cpu_energy_uj() override { return std::nullopt; }
-    bool gpu_present() const override { return false; }
+    cfc::GpuPresence gpu_presence() const override { return cfc::GpuPresence::Absent; }
     cfc::QueryStatus gpu_meter(cfc::GpuMeter*) override { return cfc::QueryStatus::Failed; }
     cfc::QueryStatus gpu_clients(const std::vector<std::string>&,
                                  cfc::GpuProcList*) override {
@@ -1559,6 +1901,182 @@ void test_safety_temperature_bypasses_max_speed() {
     control.stop();
 }
 
+void test_cpu_topology_cache_helper() {
+    const auto fake = cfc::query_cpu_group_counts(
+        [] { return static_cast<WORD>(3); },
+        [](WORD g) -> DWORD { return g == 0 ? 64u : g == 1 ? 300u : 5u; });
+    check(fake.size() == 3 && fake[0] == 64 && fake[1] == 64 && fake[2] == 5,
+          "CPU topology helper records every group and caps each group at 64 CPUs");
+    const auto none = cfc::query_cpu_group_counts([] { return static_cast<WORD>(0); },
+                                                  [](WORD) -> DWORD { return 64u; });
+    check(none.empty(), "CPU topology helper handles zero active processor groups");
+    const WORD real_groups = ::GetActiveProcessorGroupCount();
+    const auto real = cfc::query_cpu_group_counts(
+        [] { return ::GetActiveProcessorGroupCount(); },
+        [](WORD g) { return ::GetActiveProcessorCount(g); });
+    bool real_ok = real.size() == real_groups && !real.empty();
+    for (DWORD count : real) {
+        if (count == 0 || count > 64)
+            real_ok = false;
+    }
+    check(real_ok, "CPU topology helper matches the host's active processor groups");
+}
+
+void test_process_capture_helper() {
+    wchar_t sys[MAX_PATH]{};
+    const UINT n = ::GetSystemDirectoryW(sys, MAX_PATH);
+    const std::wstring sysdir = n ? std::wstring(sys, n) : std::wstring();
+    const std::wstring cmd_exe = sysdir + L"\\cmd.exe";
+    const std::wstring ping_exe = sysdir + L"\\ping.exe";
+    check(::GetFileAttributesW(cmd_exe.c_str()) != INVALID_FILE_ATTRIBUTES &&
+              ::GetFileAttributesW(ping_exe.c_str()) != INVALID_FILE_ATTRIBUTES,
+          "process capture test helpers cmd.exe and ping.exe exist");
+
+    std::string out;
+    const std::wstring big_cmd =
+        L"\"" + cmd_exe +
+        L"\" /d /s /c \"for /l %i in (1,1,4000) do @echo 0123456789abcdef0123456789abcdef0123456789\"";
+    auto t0 = std::chrono::steady_clock::now();
+    auto st = cfc::run_process_capture(big_cmd, 5000ms, &out);
+    const auto big_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+            .count();
+    const auto newlines = std::count(out.begin(), out.end(), '\n');
+    check(st == cfc::ProcessStatus::Ok && out.size() > 150 * 1024 &&
+              out.size() < 1024 * 1024 && newlines >= 3900 && big_ms < 4000,
+          "process capture drains a large output stream while the child runs (no pipe deadlock)");
+
+    const std::wstring overflow_cmd =
+        L"\"" + cmd_exe +
+        L"\" /d /s /c \"for /l %i in (1,1,30000) do @echo 0123456789abcdef0123456789abcdef0123456789\"";
+    out.assign("stale");
+    t0 = std::chrono::steady_clock::now();
+    st = cfc::run_process_capture(overflow_cmd, 6000ms, &out);
+    const auto overflow_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+            .count();
+    check(st == cfc::ProcessStatus::Failed && out.size() <= 1024 * 1024 &&
+              out.find("stale") == std::string::npos && overflow_ms < 3000,
+          "process capture stops a child whose output exceeds the 1 MiB cap");
+
+    const std::wstring timeout_cmd = L"\"" + ping_exe + L"\" -n 20 127.0.0.1";
+    out.assign("stale");
+    t0 = std::chrono::steady_clock::now();
+    st = cfc::run_process_capture(timeout_cmd, 400ms, &out);
+    const auto timeout_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+            .count();
+    check(st == cfc::ProcessStatus::Timeout && timeout_ms >= 250 && timeout_ms < 900 &&
+              out.find("stale") == std::string::npos,
+          "process capture timeout terminates and reaps the child inside the timeout budget");
+
+    out.assign("stale");
+    st = cfc::run_process_capture(L"\"" + cmd_exe + L"\" /d /s /c \"exit /b 7\"", 3000ms, &out);
+    check(st == cfc::ProcessStatus::Failed && out.empty(),
+          "process capture reports a non-zero exit as Failed and clears output");
+
+    out.assign("stale");
+    st = cfc::run_process_capture(L"\"" + cmd_exe + L"\" /d /s /c \"exit /b 0\"", 3000ms, &out);
+    check(st == cfc::ProcessStatus::Ok && out.empty(),
+          "process capture accepts a silent success with empty output");
+
+    st = cfc::run_process_capture(
+        L"\"" + cmd_exe + L"\" /d /s /c \"echo out-marker&&echo err-marker 1>&2\"", 3000ms, &out);
+    check(st == cfc::ProcessStatus::Ok && out.find("out-marker") != std::string::npos &&
+              out.find("err-marker") != std::string::npos,
+          "process capture merges stdout and stderr into one stream");
+}
+
+void test_engine_config_copy_and_concurrent_reload() {
+    const auto base = std::filesystem::temp_directory_path() / "cfc_control_tests" / "engine_config";
+    std::error_code ec;
+    std::filesystem::remove_all(base, ec);
+    std::filesystem::create_directories(base, ec);
+    const std::string config_path = (base / "config.toml").string();
+    auto curves = cfc::default_curves();
+    curves.interval_sec = 1;
+    curves.show_rpm = false;
+    curves.show_power = false;
+    check(cfc::save_curves((base / "curve.toml").string(), curves),
+          "engine config fixture writes curve.toml");
+
+    auto fake_ec = std::make_shared<EngineFakeEc>();
+    auto fake_sensors = std::make_shared<EngineFakeSensors>();
+    cfc::set_backend_factories(
+        [fake_ec](const std::string&) -> std::shared_ptr<cfc::IEc> { return fake_ec; },
+        [fake_sensors](const std::string&, const std::string&)
+            -> std::shared_ptr<cfc::ISensors> { return fake_sensors; });
+    cfc::Engine engine;
+    check(!engine.config().has_value(), "engine config is empty before the first configuration load");
+
+    std::string err;
+    bool started = engine.start(config_path, &err);
+    check(started && engine.config().has_value(),
+          "engine exposes a config copy after a successful start");
+    if (started) {
+        auto copy = engine.config();
+        const bool original_flag = copy->pcie_saving;
+        copy->pcie_saving = !original_flag;
+        copy->cpu.max_speed = 7;
+        const auto again = engine.config();
+        check(again && again->pcie_saving == original_flag && again->cpu.max_speed != 7,
+              "mutating the returned config copy does not affect the engine's configuration");
+        engine.stop();
+        check(engine.config().has_value(), "engine keeps the last config available after stop");
+
+        const bool wrote_flag = cfc::update_config_flag(config_path, "pcie_saving", true);
+        started = engine.start(config_path, &err);
+        check(wrote_flag && started && engine.config() && engine.config()->pcie_saving,
+              "engine config copy reflects a config.toml reload");
+    }
+
+    if (started) {
+        std::atomic<bool> stop_readers{false};
+        std::atomic<bool> readers_ok{true};
+        std::vector<std::jthread> readers;
+        for (int i = 0; i < 3; ++i) {
+            readers.emplace_back([&] {
+                while (!stop_readers.load(std::memory_order_acquire)) {
+                    const auto cfg = engine.config();
+                    if (!cfg)
+                        continue;
+                    // Touch every copy-owned member so a torn read while
+                    // start() reloads cfg_ would be visible here.
+                    const bool ranges_ok =
+                        cfg->cpu.max_speed >= 0 && cfg->cpu.max_speed <= 100 &&
+                        cfg->gpu.max_speed >= 0 && cfg->gpu.max_speed <= 100 &&
+                        cfg->gpu_cpu_only.max_speed >= 0 && cfg->gpu_cpu_only.max_speed <= 100 &&
+                        cfg->cpu_temp_source.size() <= 32 && cfg->ec_backend.size() <= 32 &&
+                        cfg->temp_source.size() <= 32 && cfg->gpu_detect.sleep_temp >= 0 &&
+                        cfg->gpu_detect.sleep_temp <= 150;
+                    if (!ranges_ok)
+                        readers_ok.store(false, std::memory_order_relaxed);
+                }
+            });
+        }
+        bool reloads_ok = true;
+        for (int i = 0; i < 4; ++i) {
+            const bool flag = (i % 2) == 0;
+            std::string reload_err;
+            if (!cfc::update_config_flag(config_path, "pcie_saving", flag) ||
+                !engine.start(config_path, &reload_err)) {
+                reloads_ok = false;
+                break;
+            }
+            const auto cfg = engine.config();
+            if (!cfg || cfg->pcie_saving != flag)
+                reloads_ok = false;
+        }
+        stop_readers.store(true, std::memory_order_release);
+        readers.clear(); // joins before engine.stop()
+        engine.stop();
+        check(reloads_ok && readers_ok.load(),
+              "concurrent config reads stay consistent while config.toml reloads");
+    }
+    cfc::set_backend_factories({}, {});
+    std::filesystem::remove_all(base, ec);
+}
+
 } // namespace
 
 int main() {
@@ -1589,6 +2107,12 @@ int main() {
     test_set_auto_bypasses_unresponsive_latch();
     test_control_latches_ec_timeout_without_hanging();
     test_timed_sensors_bounds_hung_msr_or_nvml_call();
+    test_timed_sensors_keep_backend_alive_after_timeout();
+    test_screenshot_capture_and_failure_paths();
+    test_gpu_detection_classification();
+    test_timed_sensors_forward_unknown_gpu_presence();
+    test_gpu_unknown_uses_conservative_guard_then_halts();
+    test_gpu_unknown_but_readable_uses_gpu_curve();
     test_timed_sensors_forward_gpu_readings();
     test_sensor_timeout_latch_blocks_later_reloads();
     test_unknown_gpu_utilization_is_not_treated_as_idle();
@@ -1597,6 +2121,9 @@ int main() {
     test_display_worker_is_visible_only();
     test_display_configure_ignores_non_display_changes();
     test_engine_rejects_hot_update_after_fault_latch();
+    test_engine_config_copy_and_concurrent_reload();
+    test_cpu_topology_cache_helper();
+    test_process_capture_helper();
     test_timed_ec_turns_exceptions_into_failed_replies();
     test_safety_temperature_bypasses_max_speed();
 

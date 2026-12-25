@@ -1,6 +1,26 @@
 # ClevoFanControl Windows 更新记录
 
-当前版本：**v2.90**。
+当前版本：**v2.9.1**。
+
+## v2.9.1（2026-12-25）
+
+按《ClevoThermal 代码审查汇总与 DeepSeek 修复指令》修复生命周期、线程安全与逻辑问题：
+
+- **P1 生命周期与线程安全**：`TimedSensors` 后端改为 `shared_ptr<ISensors>` 按值捕获，移除任务对
+  `this` 的裸捕获，超时后底层传感器对象保持存活直到阻塞调用返回；`GpuSensors` 用读写锁与互斥量
+  保护生命周期、NVML 状态及 `nvidia-smi` 缓存，失败路径清空函数指针，`nvmlInit_v2` 失败不再误调
+  `nvmlShutdown`；`CpuSensors` 为 RAPL 能耗状态加锁并缓存处理器组拓扑；删除只写不读的成员。
+- **P2 功能逻辑**：GPU 状态改为 `Present / Absent / Unknown` 三态；`Unknown` 且无 GPU 读数时风扇 2
+  采用 100% 保守保护并在连续失败后交还 EC auto，界面显示“GPU 状态未知”与 `--`，`/probe` 给出警告；
+  截图 `GetDIBits` 使用有效 screen DC，补全 GDI/剪贴板失败路径清理、尺寸溢出保护与返回值检查；
+  曲线编辑器统一 32 点容量核算，保存前为 45–90 °C 固定表格温度预留节点，并区分超限与文件写入失败提示。
+- **P3 接口与性能**：`Engine::config()` 改为返回 `std::optional<Config>` 副本；抽取统一
+  `run_process_capture()` 替换 `run_capture()` / `run_hidden()`，边运行边排空管道、超时前预留收尾宽限、
+  1 MiB 输出上限；日志轮转计入已有文件大小，并处理轮转失败退避、外部删除/替换及重新打开重试。
+- **版本与测试**：`cfc.rc`、`ui.cpp`、README、CHANGELOG 统一为 **v2.9.1**；新增生命周期阻塞、GPU
+  三态与保守策略、截图成功/失败注入、曲线点数边界、子进程大量输出/超时/异常退出、`Engine::config()`
+  并发重载、日志轮转恢复等回归测试；MinGW-w64 GCC 16.2 主程序构建通过，`cfc_tests` 与
+  `control_tests` 合计 459 条断言全部通过。真实 Clevo 硬件与真实 NVIDIA 驱动并发路径仍需真机验证。
 
 ## v2.90（2026-12-25）
 

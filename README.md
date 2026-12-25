@@ -228,6 +228,10 @@ pcie_saving=false    # 南桥（PCH）降温开关状态，启动时自动恢复
 
 完整改动、审查修复、未完成事项与验证范围见 [win/CHANGELOG-Windows.md](win/CHANGELOG-Windows.md)。近期版本摘要：
 
+- **v2.9.1**：修复 `TimedSensors` 超时后对象悬空与 `GpuSensors`/NVML 生命周期并发问题；GPU 状态改为
+  三态并在未知且无读数时对风扇 2 采取 100% 保守保护；修复截图 `GetDIBits` 空 HDC 与 GDI 清理；
+  统一曲线 32 点容量与表格补点校验；`Engine::config()` 返回副本；统一 `run_hidden`/`run_capture`
+  子进程工具并修复管道死锁与超时；日志轮转计入已有文件大小并处理失败/删除/替换恢复。
 - **v2.90**：按深度代码审查报告修复 32 项问题：安全温度/强制冷却绕过 `max_speed` 且立即 100%、
   温度冻结墙钟上限、EC `set_auto` 安全交还不被无响应锁存拒绝、WMI watchdog/读回确认与写失败重试、
   DCHU 未确认即拒绝启动、传感器辅助通道超时不毒化进程、`TimedExecutor` 异常隔离、日志轮转与
@@ -296,7 +300,7 @@ WMI 方法号与返回格式依 BIOS 版本而变，其他机型请先跑 `/prob
 
 ## 作者
 
-**浮生如梦三千** — Windows 移植与维护（WMI 后端、界面、PCH / 硬盘温度功能）。当前版本 **v2.90**。
+**浮生如梦三千** — Windows 移植与维护（WMI 后端、界面、PCH / 硬盘温度功能）。当前版本 **v2.9.1**。
 
 ## 致谢与协议来源
 

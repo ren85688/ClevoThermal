@@ -45,6 +45,7 @@ $controlSrc = @(
     (Join-Path $win 'src\ec_timeout.cpp'),
     (Join-Path $win 'src\timed_executor.cpp'),
     (Join-Path $win 'src\sensors_timeout.cpp'),
+    (Join-Path $win 'src\screenshot.cpp'),
     (Join-Path $win 'src\fan_policy.cpp'),
     (Join-Path $win 'src\log.cpp'),
     (Join-Path $win 'src\platform.cpp'),
@@ -63,7 +64,7 @@ $controlSrc = @(
     -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00 `
     -I (Join-Path $win 'src') -I $build -I (Join-Path $root 'third_party\tomlplusplus') `
     $controlSrc -o (Join-Path $build 'control_tests.exe') -static -static-libgcc -static-libstdc++ `
-    -luuid -lole32 -lshell32 -ladvapi32 -lsetupapi -lpowrprof -luser32
+    -luuid -lole32 -lshell32 -ladvapi32 -lsetupapi -lpowrprof -luser32 -lgdi32
 if ($LASTEXITCODE -ne 0) { throw "control test build failed" }
 
 & (Join-Path $build 'cfc_tests.exe')
