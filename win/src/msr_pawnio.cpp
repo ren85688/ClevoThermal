@@ -1,4 +1,5 @@
 #include "msr.hpp"
+#include "win_dll.hpp"
 
 #include <windows.h>
 
@@ -58,10 +59,10 @@ bool init(std::string* err) {
             *err = "PawnIOLib.dll 未安装（需要 PawnIO）";
         return false;
     }
-    g_open = reinterpret_cast<pfn_open>(::GetProcAddress(g_lib, "pawnio_open"));
-    g_load = reinterpret_cast<pfn_load>(::GetProcAddress(g_lib, "pawnio_load"));
-    g_exec = reinterpret_cast<pfn_exec>(::GetProcAddress(g_lib, "pawnio_execute"));
-    g_close = reinterpret_cast<pfn_close>(::GetProcAddress(g_lib, "pawnio_close"));
+    g_open = cfc::dll_symbol<pfn_open>(g_lib, "pawnio_open");
+    g_load = cfc::dll_symbol<pfn_load>(g_lib, "pawnio_load");
+    g_exec = cfc::dll_symbol<pfn_exec>(g_lib, "pawnio_execute");
+    g_close = cfc::dll_symbol<pfn_close>(g_lib, "pawnio_close");
     if (!g_open || !g_load || !g_exec || !g_close) {
         if (err)
             *err = "PawnIOLib 导出缺失";
@@ -79,10 +80,12 @@ bool init(std::string* err) {
     }
 
     const std::wstring dir = exe_dir();
+    // Prefer PawnIO's admin-only install directory; the portable copy next to
+    // the exe is the last resort.
     const std::wstring candidates[] = {
-        dir + L"\\IntelMSR.bin",
-        L"C:\\Program Files\\PawnIO\\IntelMSR.bin",
         L"C:\\Program Files\\PawnIO\\modules\\IntelMSR.bin",
+        L"C:\\Program Files\\PawnIO\\IntelMSR.bin",
+        dir + L"\\IntelMSR.bin",
     };
     std::vector<UCHAR> blob;
     for (const auto& p : candidates) {
@@ -90,11 +93,21 @@ bool init(std::string* err) {
                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (f == INVALID_HANDLE_VALUE)
             continue;
-        const DWORD sz = ::GetFileSize(f, nullptr);
-        blob.resize(sz);
+        LARGE_INTEGER size{};
+        const bool size_ok = ::GetFileSizeEx(f, &size) && size.QuadPart > 0 &&
+                             size.QuadPart <= 64LL * 1024 * 1024;
+        if (!size_ok) {
+            ::CloseHandle(f);
+            continue;
+        }
+        std::vector<UCHAR> candidate(static_cast<std::size_t>(size.QuadPart));
         DWORD got = 0;
-        ::ReadFile(f, blob.data(), sz, &got, nullptr);
+        const BOOL read_ok =
+            ::ReadFile(f, candidate.data(), static_cast<DWORD>(candidate.size()), &got, nullptr);
         ::CloseHandle(f);
+        if (!read_ok || got != candidate.size())
+            continue;
+        blob = std::move(candidate);
         break;
     }
     if (blob.empty()) {
@@ -122,7 +135,9 @@ bool read(std::uint32_t index, std::uint64_t* value) {
     ULONG64 out[1] = {0};
     SIZE_T ret = 0;
     const HRESULT hr = g_exec(g_handle, "ioctl_read_msr", in, 1, out, 1, &ret);
-    if (FAILED(hr))
+    // PawnIO reports how many output elements it wrote. A zero-length reply is
+    // not a valid MSR reading even when the call itself reports success.
+    if (FAILED(hr) || ret < 1)
         return false;
     if (value)
         *value = out[0];

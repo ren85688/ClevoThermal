@@ -1,6 +1,50 @@
 # ClevoFanControl Windows 更新记录
 
-当前版本：**v2.17.7**。
+当前版本：**v2.9**。
+
+## v2.9（2026-12-25）
+
+按《ClevoThermal 深度代码审查报告》修复 32 项问题，并补齐回归测试：
+
+- **控制律与安全覆盖**：`max_speed` 只约束普通曲线与 Fan Assist，`safety_temp` 与强制冷却可直达
+  100% 且绕过斜率限制；温度失败增加 8 s 冻结墙钟上限，避免长采样周期下旧读数无限期驱动风扇；
+  Fan Assist 的温度释放阈值钳制到 0 °C；曲线指针切换时清空滞回/斜率瞬态。
+- **引擎与配置**：`Engine::update_curves` 在 `Control` 故障锁存后返回明确错误，不再重启已退出的
+  线程并假报成功；`load_curves` 迁移未提交警告经 `Engine::curve_warning()` 交给界面托盘提示；
+  `update_general_entries` 支持带注释的 `[general]` 段头并保留行尾 `#` 注释；`Engine` 增加
+  `set_backend_factories` 注入接口供故障回归测试使用。
+- **EC / 超时**：`TimedEc` 为请求/回复加序号避免过期回复，后端异常转为失败回复；`set_auto` 安全交还
+  独立预算（≥25 s）且不被无响应锁存拦截；`WmiEc` 用带期限的 `timed_mutex`、写失败连续 2 次才锁存、
+  固定 1.5 s 写后验证节奏、读回失败 2 次锁存、`set_auto` 读回未确认返回 `kEcAutoUnconfirmed`；
+  WMI 会话支持空闲时恢复；DCHU 未确认进入 Custom 模式时 `init` 直接失败并释放资源；DCHU 驱动导出表
+  读取加 `ret` 检查；PawnIO 读取失败不再影响写健康状态。
+- **传感器与磁盘**：`TimedSensors` 拆分 core/energy/GPU/clients 四个独立有界执行器，辅助通道超时
+  只降级不毒化进程；`TimedExecutor` 区分任务异常/超时/停止，PCH 读取异常给出明确文案；`run_capture`
+  期限从函数入口计起、终止后等待收尾；CPU 能量计数器回绕仅在真实回绕时累加；MSR 读取覆盖所有
+  processor group，修正 affinity 恢复标志；nvidia-smi/NVML 短时缓存；GPU 检测与 open 解耦。
+  磁盘温度改用 SDK 的 `STORAGE_*` 结构与属性枚举，去掉偏移/开尔文启发式。
+- **数据安全与健壮性**：PawnIO `.bin` 读取检查大小上限与完整读入，优先加载 PawnIO 安装目录；
+  `LoadLibraryExW(nvml.dll, LOAD_LIBRARY_SEARCH_SYSTEM32)` 防止同目录 DLL 劫持，进程入口设置
+  `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`；`GetProcAddress` 转换统一到
+  `win_dll.hpp` 模板，编译零警告；`speed_at_f` 拒绝 NaN/Inf；`win_path_utf8` 仅按完整路径段识别
+  `.`/`..`，`.cache`、`foo..bar` 仍获得长路径前缀；曲线迁移备份改用 `CopyFileW(TRUE)`、序号上限后
+  时间戳命名、只读/失败给出可操作提示且不堆积；电源备份解析支持行尾注释；关闭 PCH/硬盘降温时
+  无备份不再写入 0 覆盖用户设置。
+- **界面与并发**：`/probe` 在单实例锁之后运行并使用独立 `cfc-probe.log`、`/sim` 独立锁；互斥量加
+  `Global\` 前缀（无权限回退会话内）；第二实例短暂重试等待主窗口出现；自启与电源计划操作移到
+  后台辅助工人线程并异步回报，失败时区分“任务不存在/查询失败”，`schtasks` 使用系统目录绝对路径
+  并带收尾等待；自启 XML 写入完整 exe 路径与工作目录；曲线编辑器按工作区等比缩放避免小屏/高 DPI
+  下保存按钮出屏；跨标签保留安全温度草稿，编辑器绘图范围与校验统一为 0–120 °C（安全温度 30–120 °C）；
+  强制冷却自动完成时立即翻转内存开关、编辑器打开期间延迟落盘并在关闭后合并，重试上限 5 次并一次性
+  提示；电源计划切换写配置失败给出警告；暂停时 `Unconfirmed` 以黄色非阻断提示保留暂停态。
+- **日志**：日志路径全程宽字符，1 MiB 启动/运行期轮转 `.1`，错误刷盘限流，启动窗口期日志不再丢。
+- **版本与测试**：`cfc.rc`、`ui.cpp`、README、CHANGELOG 统一为 **v2.9**。`build-tests.ps1` 把
+  `engine.cpp` 及真实后端工厂纳入控制测试（通过注入假后端运行）；新增引擎故障锁存热更新拒绝、
+  `set_auto` 绕过无响应锁存、EC 异常回复、安全温度绕过 `max_speed`、Fan Assist 释放钳制、配置注释
+  保留、电源备份注释解析、`foo..bar`/`.cache` 路径等回归用例。
+- **验证范围**：MinGW-w64 GCC 16.2 主程序零警告编译通过；控制测试全部通过，单元测试仅剩本机沙箱
+  拦截子进程造成的已知环境性失败（atomic save 清理临时文件）。真实硬件上的 DCHU/WMI/PawnIO 行为
+  未验证。
 
 ## v2.17.7（2026-12-25）
 

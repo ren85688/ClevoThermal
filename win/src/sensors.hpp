@@ -9,9 +9,11 @@
 
 namespace cfc {
 
-// Timeout for one nvidia-smi invocation: a hung driver must never stall the
-// sampler, or fan control stops following the temperature.
-constexpr int kNvidiaSmiTimeoutMs = 5000;
+// Timeout for one nvidia-smi invocation, including the exit grace after
+// TerminateProcess. Strictly inside kDefaultSensorTimeout (6000 ms) with room
+// to spare, so a slow child reports QueryStatus::Timeout from the backend
+// itself instead of tripping the outer executor deadline.
+constexpr int kNvidiaSmiTimeoutMs = 4000;
 
 // How a query ended. A timeout means the reading is merely late, not broken.
 enum class QueryStatus { Ok, Timeout, Failed };
@@ -40,6 +42,11 @@ public:
 
     // Monotonic CPU package energy in micro-joules, wraps folded in.
     virtual std::optional<std::uint64_t> cpu_energy_uj() = 0;
+
+    // Optional GPU detection (may load NVML / spawn nvidia-smi). Kept separate
+    // from open() so a slow or hung GPU driver cannot fail the CPU sensor open;
+    // after this call gpu_present() reports whether a dGPU was found.
+    virtual void detect_gpu() {}
 
     virtual bool gpu_present() const = 0;
     virtual QueryStatus gpu_meter(GpuMeter* out) = 0;

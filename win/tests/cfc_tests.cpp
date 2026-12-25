@@ -294,6 +294,26 @@ void test_config_updates(const std::filesystem::path& dir) {
     auto after = cfc::load_config(path.string());
     check(collapsed && after && after->temp_source == "pawnio",
           "update_config_keys leaves a single valid key when the file had duplicates");
+
+    // C-01: section headers and value lines with trailing comments. A comment
+    // after an unquoted # is user documentation and must survive in-place
+    // updates; the section header must still be recognised as [general].
+    const auto comments_path = dir / L"update_comments.toml";
+    write_file(comments_path,
+               "[general] # section note\n"
+               "ec_backend = \"wmi\" # user note\n"
+               "temp_source = \"auto\"\n");
+    check(cfc::update_config_keys(comments_path.string(), {{"ec_backend", "pawnio"}}),
+          "update_config_keys updates a key next to a commented section header");
+    std::string commented;
+    {
+        std::ifstream in(comments_path, std::ios::binary);
+        commented.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    check(commented.find("[general] # section note") != std::string::npos &&
+              commented.find("ec_backend=\"pawnio\"  # user note") != std::string::npos &&
+              commented.find("temp_source = \"auto\"") != std::string::npos,
+          "in-place config updates keep section and value-line trailing comments");
 }
 
 void test_curves(const std::filesystem::path& dir) {
@@ -785,6 +805,39 @@ void test_fan_policy() {
           "a fresh below-target GPU reading permits Force Cooling auto-finish");
 }
 
+void test_fan_policy_release_clamp() {
+    // S-03: temp_trigger - hysteresis must clamp at 0. With a low trigger and
+    // large hysteresis, a primary temperature of 0 C must no longer satisfy
+    // `temp > negative_threshold` forever.
+    constexpr std::uint64_t ms = 1'000'000;
+    cfc::FanAssistConfig assist;
+    assist.enabled = true;
+    assist.cpu_temp_trigger = 2;
+    assist.cpu_duty_trigger = 90;
+    assist.release_hysteresis = 5;
+    assist.trigger_delay_ms = 0;
+    assist.release_delay_ms = 1000;
+    assist.gpu_assist_max_temp = 70;
+    cfc::ForceCoolingConfig force;
+    cfc::FanPolicy policy;
+    auto in = healthy_policy_input();
+    in.cpu_state = cfc::TempReadState::Fresh;
+    in.gpu_state = cfc::TempReadState::Fresh;
+    in.cpu_temp = 2;
+    in.cpu_base_target = 90;
+    in.gpu_temp = 40;
+    auto out = policy.evaluate(assist, force, in, 0);
+    check(out.assist_active[1], "low-trigger Fan Assist activates immediately");
+    // Keep the primary duty high so only the clamped temperature leg decides;
+    // 0 C must count as below the release threshold and release after the delay.
+    in.cpu_temp = 0;
+    in.cpu_base_target = 95;
+    policy.evaluate(assist, force, in, ms);
+    out = policy.evaluate(assist, force, in, 2000 * ms);
+    check(!out.assist_active[1],
+          "temperature release threshold clamps at 0 C so 0 C cannot hold assist forever");
+}
+
 void test_dts() {
     // The classic "100 - 21 = 79" case from the field: a 21 C margin on a
     // 100 C TjMax must read 79 C, not 21 C.
@@ -865,6 +918,12 @@ void test_power_backup() {
     check(!cfc::parse_power_backup(text + "[[plan]]\nscheme = \"9999\"\nac = 1\n", &parsed) &&
               parsed.size() == 2,
           "complete entries before a truncated one are still returned");
+    check(cfc::parse_power_backup("[[plan]]\nscheme = \"1111\" # primary plan\nac = 2 # AC\n"
+                                  "dc = 3 # DC\n",
+                                  &parsed) &&
+              parsed.size() == 1 && parsed[0].scheme == "1111" && parsed[0].ac == 2 &&
+              parsed[0].dc == 3,
+          "power backup values ignore trailing # comments");
 }
 
 void test_curve_validation() {
@@ -921,6 +980,18 @@ void test_utf8_paths(const std::filesystem::path& dir) {
     check(cfc::move_file_replace_utf8(path, renamed) && cfc::file_exists_utf8(renamed) &&
               !cfc::file_exists_utf8(path),
           "move_file_replace_utf8 renames a non-ASCII file");
+
+    // C-02: only a whole path component "." / ".." disables the \\?\ prefix;
+    // ".cache" and "foo..bar" are ordinary names that still need long-path
+    // support.
+    check(cfc::win_path_utf8("C:/temp/foo..bar/curve.toml") ==
+              L"\\\\?\\C:\\temp\\foo..bar\\curve.toml",
+          "a foo..bar path component still receives the \\\\?\\ prefix");
+    check(cfc::win_path_utf8("C:/temp/.cache/curve.toml") ==
+              L"\\\\?\\C:\\temp\\.cache\\curve.toml",
+          "a .cache path component still receives the \\\\?\\ prefix");
+    check(cfc::win_path_utf8("C:/temp/a/../b.toml") == L"C:\\temp\\a\\..\\b.toml",
+          "a real .. component is left unprefixed for Win32 normalization");
 }
 
 } // namespace
@@ -937,6 +1008,7 @@ int main() {
     test_config_updates(dir);
     test_curves(dir);
     test_fan_policy();
+    test_fan_policy_release_clamp();
     test_dts();
     test_gpu_text();
     test_power_backup();

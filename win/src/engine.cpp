@@ -9,7 +9,21 @@
 
 namespace cfc {
 
+namespace {
+
+std::mutex g_factory_mu;
+EcFactory g_ec_factory;
+SensorsFactory g_sensors_factory;
+
+} // namespace
+
 Engine::~Engine() { stop(); }
+
+void set_backend_factories(EcFactory ec_factory, SensorsFactory sensors_factory) {
+    std::lock_guard lock(g_factory_mu);
+    g_ec_factory = std::move(ec_factory);
+    g_sensors_factory = std::move(sensors_factory);
+}
 
 bool Engine::start(const std::string& config_path, std::string* err) {
     std::lock_guard op_lock(op_mu_);
@@ -51,7 +65,8 @@ bool Engine::start(const std::string& config_path, std::string* err) {
     // defaults by load_curves(); a broken existing file refuses software fan
     // control so the EC remains in charge instead of running a partial curve.
     const std::string curve_path = path_sibling_utf8(config_path, "curve.toml");
-    auto loaded_curves = load_curves(curve_path);
+    std::string migration_warning;
+    auto loaded_curves = load_curves(curve_path, &migration_warning);
     if (!loaded_curves) {
         if (err)
             *err = "curve.toml 曲线配置无效；未启动软件风扇控制，风扇由 EC 自动控制。详见 cfc.log";
@@ -63,6 +78,7 @@ bool Engine::start(const std::string& config_path, std::string* err) {
         cfg_ = std::move(*loaded);
         cfg_loaded_ = true;
         curves_ = std::move(*loaded_curves);
+        curve_warning_ = std::move(migration_warning);
     }
     log("fan curve loaded (curve-only control)");
 
@@ -73,7 +89,23 @@ bool Engine::start(const std::string& config_path, std::string* err) {
         backend_.clear();
         temp_source_.clear();
     }
-    std::shared_ptr<IEc> ec(simulation_mode() ? make_sim_ec() : make_real_ec(ec_backend));
+    EcFactory ec_factory;
+    SensorsFactory sensors_factory;
+    {
+        std::lock_guard lock(g_factory_mu);
+        ec_factory = g_ec_factory;
+        sensors_factory = g_sensors_factory;
+    }
+    std::shared_ptr<IEc> ec;
+    if (ec_factory)
+        ec = ec_factory(ec_backend);
+    else
+        ec = simulation_mode() ? make_sim_ec() : make_real_ec(ec_backend);
+    if (!ec) {
+        if (err)
+            *err = "无法创建 EC 后端";
+        return false;
+    }
     std::string why;
     if (!ec->init(&why)) {
         if (err)
@@ -84,9 +116,20 @@ bool Engine::start(const std::string& config_path, std::string* err) {
         return false;
     }
 
-    std::shared_ptr<ISensors> sensors(
-        simulation_mode() ? make_sim_sensors()
-                          : make_real_sensors(cpu_temp_source, temp_source));
+    std::shared_ptr<ISensors> sensors;
+    if (sensors_factory)
+        sensors = sensors_factory(cpu_temp_source, temp_source);
+    else
+        sensors = simulation_mode() ? make_sim_sensors()
+                                    : make_real_sensors(cpu_temp_source, temp_source);
+    if (!sensors) {
+        if (err)
+            *err = "无法创建传感器后端";
+        const HandBack hb = hand_back_auto(*ec);
+        (void)hb;
+        ec.reset();
+        return false;
+    }
     auto control = std::make_shared<Control>(cfg_, *ec, *sensors, &curves_);
     if (!control->probe(&why)) {
         control.reset();
@@ -150,6 +193,16 @@ bool Engine::update_curves(const Curves& curves, std::string* err, bool rearm_fo
     Curves prepared = curves;
     prepared.cpu.rebuild_cache();
     prepared.gpu.rebuild_cache();
+    // A fault latch is permanent for this Control instance: its worker threads
+    // have already exited and handed the fans back to EC auto. Relaunching those
+    // threads after swapping curves would return success while nothing controls
+    // the fans. Reject the hot update and require a reload instead.
+    if (control->halted()) {
+        if (err)
+            *err = "控制已因传感器或 EC 故障停止；新曲线已保存但未应用到运行中的引擎，请修复后重新加载";
+        log("curve hot update rejected: control is latched in a fault state");
+        return false;
+    }
     FanAssistConfig previous_assist;
     {
         std::lock_guard lock(state_mu_);
@@ -160,6 +213,12 @@ bool Engine::update_curves(const Curves& curves, std::string* err, bool rearm_fo
     // replace the shared Curves object, reset only transient rule latches, then
     // sample immediately. Snapshot temperatures and duties remain visible.
     control->stop();
+    if (control->halted()) {
+        if (err)
+            *err = "控制已因传感器或 EC 故障停止；新曲线已保存但未应用到运行中的引擎，请修复后重新加载";
+        log("curve hot update rejected after stop: control is latched in a fault state");
+        return false;
+    }
     {
         std::lock_guard lock(state_mu_);
         curves_ = std::move(prepared);
@@ -289,6 +348,11 @@ std::string Engine::temp_source() const {
 Curves Engine::curves() const {
     std::lock_guard lock(state_mu_);
     return curves_;
+}
+
+std::string Engine::curve_warning() const {
+    std::lock_guard lock(state_mu_);
+    return curve_warning_;
 }
 
 bool Engine::show_rpm() const {

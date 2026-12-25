@@ -126,7 +126,10 @@ PolicyOutput FanPolicy::evaluate(const FanAssistConfig& assist, const ForceCooli
                            primary_temp >= temp_trigger && primary_duty >= duty_trigger &&
                            aux_temp <= aux_max;
         const int duty_release = std::max(0, duty_trigger - hyst);
-        const int temp_release = temp_trigger - hyst;
+        // Clamp to 0 too: a low temp_trigger with a large hysteresis would
+        // otherwise drive the release threshold negative, and a primary_temp
+        // that is always >= it could never release through the temperature leg.
+        const int temp_release = std::max(0, temp_trigger - hyst);
         const bool primary_holds =
             primary_state == TempReadState::Fresh &&
             (hyst == 0 ? primary_duty >= duty_release : primary_duty > duty_release) &&

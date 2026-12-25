@@ -128,6 +128,27 @@ std::filesystem::path data_dir() {
     return g_data_dir;
 }
 
+namespace {
+// True when any path segment is exactly "." or "..". The \\?\ prefix requires
+// a normalized path, so those must stay unprefixed (and "foo..bar" is a normal
+// name, not a parent reference).
+bool has_dot_component(const std::wstring& w) {
+    std::size_t i = 0;
+    while (i < w.size()) {
+        while (i < w.size() && w[i] == L'\\')
+            ++i;
+        const std::size_t start = i;
+        while (i < w.size() && w[i] != L'\\')
+            ++i;
+        const std::size_t len = i - start;
+        if ((len == 1 && w[start] == L'.') ||
+            (len == 2 && w[start] == L'.' && w[start + 1] == L'.'))
+            return true;
+    }
+    return false;
+}
+} // namespace
+
 std::wstring win_path_utf8(const std::string& utf8_path) {
     std::wstring w = to_utf16(utf8_path);
     for (auto& ch : w) {
@@ -136,10 +157,11 @@ std::wstring win_path_utf8(const std::string& utf8_path) {
     }
     if (w.empty())
         return w;
-    // Already prefixed, or relative (\\?\ requires an absolute normalized path).
+    // Already prefixed, or has real "." / ".." components
+    // (\\?\ requires an absolute normalized path without them).
     if (w.compare(0, 4, L"\\\\?\\") == 0)
         return w;
-    if (w.find(L"..") != std::wstring::npos || w.find(L"\\.") != std::wstring::npos)
+    if (has_dot_component(w))
         return w;
     if (w.size() >= 2 && w[0] == L'\\' && w[1] == L'\\')
         return L"\\\\?\\UNC\\" + w.substr(2);
@@ -222,6 +244,16 @@ bool move_file_replace_utf8(const std::string& from_utf8, const std::string& to_
 
 bool copy_file_utf8(const std::string& from_utf8, const std::string& to_utf8) {
     return ::CopyFileW(win_path_utf8(from_utf8).c_str(), win_path_utf8(to_utf8).c_str(), FALSE) !=
+           FALSE;
+}
+
+bool is_readonly_file_utf8(const std::string& utf8_path) {
+    const DWORD attr = ::GetFileAttributesW(win_path_utf8(utf8_path).c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_READONLY) != 0;
+}
+
+bool copy_file_new_utf8(const std::string& from_utf8, const std::string& to_utf8) {
+    return ::CopyFileW(win_path_utf8(from_utf8).c_str(), win_path_utf8(to_utf8).c_str(), TRUE) !=
            FALSE;
 }
 

@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <ctime>
 #include <sstream>
 
 namespace cfc {
@@ -42,8 +43,10 @@ bool validate(const FanCurve& c, std::string_view name) {
             return false;
         }
     }
-    if (c.safety_temp < 0 || c.safety_temp > 120) {
-        logf("[{}] safety_temp {} is outside 0-120 C", name, c.safety_temp);
+    // safety_temp is deliberately a positive range: 0 would read as "always at or
+// above safety", forcing 100% forever. The editor uses the same 30-120 limit.
+    if (c.safety_temp < 30 || c.safety_temp > 120) {
+        logf("[{}] safety_temp {} is outside 30-120 C", name, c.safety_temp);
         return false;
     }
     return true;
@@ -72,9 +75,9 @@ std::optional<FanCurve> parse_curve(const toml::table& t, std::string_view name)
     }
     if (t.contains("safety_temp")) {
         const auto raw = t["safety_temp"].value<int64_t>();
-        const auto checked = raw ? checked_int(*raw, 0, 120) : std::nullopt;
+        const auto checked = raw ? checked_int(*raw, 30, 120) : std::nullopt;
         if (!checked) {
-            logf("[{}] safety_temp must be an integer within 0-120 C", name);
+            logf("[{}] safety_temp must be an integer within 30-120 C", name);
             return std::nullopt;
         }
         c.safety_temp = *checked;
@@ -243,6 +246,9 @@ double FanCurve::speed_with_segments_(double temp_c,
 double FanCurve::speed_at_f(double temp_c) const {
     if (points.empty())
         return 0.0;
+    // Reject NaN/inf before any comparison or lround (domain error).
+    if (!std::isfinite(temp_c))
+        return points.front().second;
     if (points.size() == 1)
         return points.front().second;
     if (temp_c <= points.front().first)
@@ -286,7 +292,7 @@ Curves default_curves() {
     return c;
 }
 
-std::optional<Curves> load_curves(const std::string& path) {
+std::optional<Curves> load_curves(const std::string& path, std::string* migration_warning) {
     if (!file_exists_utf8(path)) {
         const Curves defaults = default_curves();
         if (!save_curves(path, defaults)) {
@@ -394,23 +400,56 @@ std::optional<Curves> load_curves(const std::string& path) {
     if (legacy_disabled) {
         // v2.17 removes the original control law. Preserve a byte-for-byte copy
         // before rewriting an explicitly disabled legacy curve to curve-only.
-        std::string backup = path + ".pre-v2.17.bak";
-        for (int n = 1; file_exists_utf8(backup) && n < 100; ++n)
-            backup = path + ".pre-v2.17.bak." + std::to_string(n);
-        const bool backed_up = copy_file_utf8(path, backup);
-        if (backed_up) {
-            logf("curve.toml used removed enabled=false mode; backup saved to {} and curve-only control enabled",
-                 backup);
-            if (save_curves(path, c))
-                logf("{} migrated to curve-only control", path);
-            else
-                errorf("{} could not be rewritten after curve-only migration; using migrated settings in memory",
-                       path);
+        // Never overwrite or silently replace an existing backup: numbered
+        // slots are scanned to a high bound, then a timestamp suffix is appended.
+        const std::string base = path + ".pre-v2.17.bak";
+        std::string backup;
+        if (!file_exists_utf8(base)) {
+            backup = base;
         } else {
-            errorf("curve.toml used removed enabled=false mode; could not write backup {}",
-                   backup);
-            errorf("{} was left untouched because its backup failed; using migrated curve-only settings in memory",
-                   path);
+            for (int n = 1; n < 1000; ++n) {
+                std::string candidate = base + "." + std::to_string(n);
+                if (!file_exists_utf8(candidate)) {
+                    backup = std::move(candidate);
+                    break;
+                }
+            }
+            if (backup.empty()) {
+                char stamp[32]{};
+                const std::time_t now = std::time(nullptr);
+                std::tm tm{};
+                localtime_s(&tm, &now);
+                std::strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &tm);
+                backup = base + "." + stamp;
+                for (int n = 1; file_exists_utf8(backup); ++n)
+                    backup = base + "." + stamp + "-" + std::to_string(n);
+            }
+        }
+        // Fail instead of overwriting if another process races us to the name.
+        const bool backed_up = copy_file_new_utf8(path, backup);
+        if (backed_up) {
+            if (save_curves(path, c)) {
+                logf("curve.toml used removed enabled=false mode; backup saved to {} and migrated to curve-only control",
+                     backup);
+            } else {
+                // Do not leave a fresh backup behind on every startup against a
+                // read-only/unwritable curve.toml: remove the copy we just made,
+                // keep the original, and tell the user what to fix.
+                remove_file_utf8(backup);
+                const bool readonly = is_readonly_file_utf8(path);
+                std::string msg =
+                    readonly ? "curve.toml 具有只读属性，无法完成 v2.17 曲线迁移；请取消文件只读后重新加载。本次运行临时按曲线配置控制"
+                             : "curve.toml 无法写回（磁盘只读或无权限），本次运行临时按曲线配置控制；请检查文件权限后重新加载";
+                errorf("{}", msg);
+                if (migration_warning)
+                    *migration_warning = std::move(msg);
+            }
+        } else {
+            std::string msg =
+                "curve.toml 旧版关闭模式迁移失败：无法写入备份文件；本次运行临时按曲线配置控制";
+            errorf("{}", msg);
+            if (migration_warning)
+                *migration_warning = std::move(msg);
         }
     }
     return c;

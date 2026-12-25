@@ -22,6 +22,13 @@ constexpr std::size_t kPowerDisplaySamples = kMaxPowerSamples;
 // fans on a frozen CPU temperature indefinitely.
 constexpr int kCpuTempFailureLimit = 3;
 constexpr int kGpuTempFailureLimit = 3;
+// Upper bound on how long a stale temperature may keep steering a fan. With a
+// 2 s interval the 3-failure rule trips first (~6 s); with a long sample period
+// this wall-clock cap stops the fan from running on a minutes-old reading.
+constexpr auto kTempFreezeLimit = std::chrono::seconds(8);
+// Display-only power readings outside this range are treated as a counter or
+// scheduling glitch and never enter the averaging window.
+constexpr double kMaxPlausibleCpuPowerW = 500.0;
 
 // Process-list queries spawn nvidia-smi even when NVML supplies the GPU meter.
 // While the GPU remains cool and idle, checking every 5 s is frequent enough to
@@ -56,6 +63,7 @@ bool Control::probe(std::string* err) {
         return false;
     }
     last_cpu_temp_ = *cpu_temp;
+    last_cpu_good_ = std::chrono::steady_clock::now();
     return true;
 }
 
@@ -91,9 +99,19 @@ void Control::seed_snapshot(const Snapshot& previous) {
 void Control::prepare_for_curves_update(const FanAssistConfig& previous_assist,
                                         bool rearm_force_cooling) {
     for (int i = 0; i < 2; ++i) {
+        curve_src_[i] = nullptr;
+        curve_safety_active_[i] = false;
         have_curve_temp_[i] = false;
         have_curve_target_[i] = false;
     }
+    // A hot settings update is not a sensor recovery, but the failure streak
+    // belongs to the old settings: start the new configuration with a fresh
+    // window instead of tripping on the first miss.
+    consecutive_cpu_temp_failures_ = 0;
+    consecutive_gpu_temp_failures_ = 0;
+    last_cpu_good_ = std::chrono::steady_clock::now();
+    if (have_gpu_)
+        last_gpu_good_ = std::chrono::steady_clock::now();
     std::lock_guard lock(mu_);
     const bool assist_enabled = curves_ && curves_->fan_assist.enabled;
     if (!assist_enabled || !(previous_assist == curves_->fan_assist)) {
@@ -263,11 +281,18 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
     const bool want_power = curves_->show_power;
 
     // First read establishes the baseline; the first sample inside the loop only
-    // refreshes it and must not enter the averaging window.
+    // refreshes it and must not enter the averaging window. Each sample is
+    // stamped at the midpoint of its two energy reads, matching the interval the
+    // energy delta actually covers even when an MSR read is delayed.
     std::optional<std::uint64_t> last_energy;
-    if (want_power)
+    std::chrono::steady_clock::time_point last_energy_mid{};
+    if (want_power) {
+        const auto t0 = std::chrono::steady_clock::now();
         last_energy = sensors_.cpu_energy_uj();
-    auto last_tp = std::chrono::steady_clock::now();
+        const auto t1 = std::chrono::steady_clock::now();
+        last_energy_mid = t0 + (t1 - t0) / 2;
+    }
+    bool power_baseline_primed = false;
     bool skip_wait = sample_now;
 
     while (!stop.stop_requested() &&
@@ -293,23 +318,35 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
         }
         skip_wait = false;
 
-        const auto now_tp = std::chrono::steady_clock::now();
         const std::uint64_t now_ns = monotonic_ns();
 
         bool have_cpu_power = false;
         double cpu_power = 0.0;
         if (want_power) {
-            if (auto energy = sensors_.cpu_energy_uj()) {
-                if (last_energy && *energy >= *last_energy) {
+            const auto t0 = std::chrono::steady_clock::now();
+            auto energy = sensors_.cpu_energy_uj();
+            const auto t1 = std::chrono::steady_clock::now();
+            if (energy) {
+                const auto mid = t0 + (t1 - t0) / 2;
+                if (!power_baseline_primed) {
+                    // Baseline refresh from the first loop sample; has no
+                    // predecessor to difference against.
+                    power_baseline_primed = true;
+                } else if (last_energy && *energy >= *last_energy) {
                     const double delta_uj = static_cast<double>(*energy - *last_energy);
                     const double delta_ms =
-                        std::chrono::duration<double, std::milli>(now_tp - last_tp).count();
-                    if (delta_ms > 0.0)
-                        cpu_power = delta_uj / delta_ms / 1000.0; // uJ/ms = mW, then W
-                    have_cpu_power = true;
+                        std::chrono::duration<double, std::milli>(mid - last_energy_mid).count();
+                    const double power = delta_ms > 0.0 ? delta_uj / delta_ms / 1000.0 : 0.0;
+                    const bool span_ok =
+                        delta_ms >= 0.2 * static_cast<double>(sample_ms) &&
+                        delta_ms <= 5.0 * static_cast<double>(sample_ms) + 2000.0;
+                    if (span_ok && power >= 0.0 && power <= kMaxPlausibleCpuPowerW) {
+                        cpu_power = power;
+                        have_cpu_power = true;
+                    }
                 }
                 last_energy = energy;
-                last_tp = now_tp;
+                last_energy_mid = mid;
             }
         }
         if (sensors_.unresponsive()) {
@@ -319,13 +356,18 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
 
         int cpu_temp_now = last_cpu_temp_;
         bool cpu_temp_fresh = false;
+        const auto temp_read_at = std::chrono::steady_clock::now();
         if (auto t = sensors_.cpu_temp_c()) {
             last_cpu_temp_ = *t;
             cpu_temp_now = *t;
             cpu_temp_fresh = true;
+            last_cpu_good_ = temp_read_at;
             consecutive_cpu_temp_failures_ = 0;
         } else {
             ++consecutive_cpu_temp_failures_;
+            if (last_cpu_good_.time_since_epoch().count() != 0 &&
+                temp_read_at - last_cpu_good_ >= kTempFreezeLimit)
+                consecutive_cpu_temp_failures_ = kCpuTempFailureLimit;
         }
         if (sensors_.unresponsive()) {
             latch_sensor_unresponsive();
@@ -386,6 +428,7 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
             } else {
                 GpuMeter m{};
                 const auto st = sensors_.gpu_meter(&m);
+                const auto gpu_read_at = std::chrono::steady_clock::now();
                 if (st == QueryStatus::Ok) {
                     last_gpu_temp_ = m.temp_c;
                     last_gpu_power_ = m.power_w;
@@ -393,17 +436,21 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
                     fresh_reading = true;
                     util = m.util_valid ? m.util_pct : 100;
                     gpu_read_state = TempReadState::Fresh;
+                    last_gpu_good_ = gpu_read_at;
                     consecutive_gpu_temp_failures_ = 0;
-                } else if (st == QueryStatus::Timeout) {
-                    // A timeout reuses the last good display values, but it is
-                    // NOT a fresh power sample. Never append the cached value to
-                    // the GPU power history on a timeout.
-                    timeout_now = true;
-                    ++consecutive_gpu_temp_failures_;
-                    gpu_read_state = TempReadState::Stale;
                 } else {
-                    debug("nvidia-smi query failed; keeping last reading");
+                    if (st == QueryStatus::Timeout) {
+                        // A timeout reuses the last good display values, but it is
+                        // NOT a fresh power sample. Never append the cached value to
+                        // the GPU power history on a timeout.
+                        timeout_now = true;
+                    } else {
+                        debug("nvidia-smi query failed; keeping last reading");
+                    }
                     ++consecutive_gpu_temp_failures_;
+                    if (have_gpu_ && last_gpu_good_.time_since_epoch().count() != 0 &&
+                        gpu_read_at - last_gpu_good_ >= kTempFreezeLimit)
+                        consecutive_gpu_temp_failures_ = kGpuTempFailureLimit;
                     gpu_read_state = TempReadState::Stale;
                 }
                 used_real_gpu = have_gpu_;
@@ -646,11 +693,25 @@ void Control::fan_loop(std::stop_token stop, int fan) {
             // incomplete snapshot ever arrives during shutdown.
             base_target = cur_speed;
         } else {
+            if (curve_src_[index] != in.curve) {
+                // Fan 2 switches between the GPU and CPU curves when the dGPU
+                // goes idle/active. A target computed from the other curve is
+                // meaningless here: start with a fresh hysteresis state so the
+                // new curve applies immediately.
+                curve_src_[index] = in.curve;
+                curve_safety_active_[index] = false;
+                have_curve_temp_[index] = false;
+                have_curve_target_[index] = false;
+            }
             // The temperature selects the duty directly. The slew rate is
-            // time-based (%/s); safety_temp jumps to 100% without any limiting.
+            // time-based (%/s); safety_temp jumps to 100% without any limiting
+            // and bypasses max_speed (max_speed only caps ordinary curve
+            // targets and Fan Assist, never emergency cooling).
             const int hysteresis = curves_->transition_c;
             curve_safety = in.temp >= in.curve->safety_temp;
-            const bool big_enough = !have_curve_temp_[index] || hysteresis == 0 ||
+            const bool safety_changed = curve_safety != curve_safety_active_[index];
+            curve_safety_active_[index] = curve_safety;
+            const bool big_enough = !have_curve_temp_[index] || hysteresis == 0 || safety_changed ||
                                     std::abs(in.temp - last_curve_temp_[index]) >= hysteresis;
 
             if (curve_safety || big_enough) {
@@ -664,7 +725,10 @@ void Control::fan_loop(std::stop_token stop, int fan) {
                 // instead of freezing for a whole transition band.
                 base_target = curve_target_[index];
             }
-            base_target = std::clamp(base_target, 0, max_speed);
+            if (curve_safety)
+                base_target = 100; // emergency cooling is not capped by max_speed
+            else
+                base_target = std::clamp(base_target, 0, max_speed);
         }
 
         // Unified policy layer: Fan Assist can only raise the curve target;
@@ -672,7 +736,10 @@ void Control::fan_loop(std::stop_token stop, int fan) {
         int final_desired = base_target;
         int target = base_target;
         bool slew_limited = false;
-        if (policy.force_cooling) {
+        if (policy.force_cooling || curve_safety) {
+            // Both emergency paths target legal 100%: they bypass max_speed,
+            // Fan Assist and slew limiting so a low ceiling can never prevent
+            // safety_temp from cooling the machine.
             final_desired = 100;
             target = 100;
             slew.reset();

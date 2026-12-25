@@ -188,7 +188,18 @@ bool set_pcie_saving(bool on, std::string* why) {
                 return false;
             }
             if (ac == kMaxPowerSavings && dc == kMaxPowerSavings) {
-                log("PCIe ASPM 已是最大节能，无需改写");
+                // Already at max savings. Record 2/2 as the plan's "original"
+                // value anyway so turning the switch back off restores 2/2
+                // through the normal backup path instead of falling into the
+                // legacy branch (which would force 0/0 and destroy the user's
+                // original setting).
+                entries.push_back(PowerBackupEntry{active_text, ac, dc});
+                if (!save_backup(entries)) {
+                    if (why)
+                        *why = "无法保存原 PCIe 电源设置备份";
+                    return false;
+                }
+                log("PCIe ASPM 已是最大节能，已记录原值 2/2");
                 return true;
             }
             entries.push_back(PowerBackupEntry{active_text, ac, dc});
@@ -209,12 +220,15 @@ bool set_pcie_saving(bool on, std::string* why) {
     // Turning saving off: restore every plan whose originals were recorded.
     std::vector<PowerBackupEntry> entries = load_backup();
     if (entries.empty()) {
-        // Legacy path (e.g. first run after upgrading from a build that kept
-        // the originals only in memory): fall back to the previous behaviour.
-        if (!apply_pair(active_guid, kOff, kOff, true, why))
-            return false;
-        logf("PCIe ASPM restored to {} (no backup of original value was available)", kOff);
-        return true;
+        // No backup is available (e.g. first run after upgrading from a build
+        // that kept originals only in memory). Without knowing the original
+        // value, writing 0/0 would aggressively disable power saving on a plan
+        // that may have been 2/2 originally. Keep the current setting and tell
+        // the user instead of guessing.
+        log("no PCIe ASPM backup is available; keeping the current power-plan settings unchanged");
+        if (why)
+            *why = "没有原始 PCIe 电源设置备份，已保持当前设置不变";
+        return false;
     }
 
     std::vector<PowerBackupEntry> remaining;

@@ -86,7 +86,11 @@ Curves default_curves();
 // Creates curve.toml with the defaults when it is missing. Returns nullopt when
 // the file exists but is invalid; the engine then refuses software fan control
 // and hands the fans back to EC auto rather than running a partial curve.
-std::optional<Curves> load_curves(const std::string& path);
+// When an old enabled=false curve could not be rewritten on disk, the migrated
+// settings are still returned (established policy) and *migration_warning is
+// filled with a user-facing explanation the UI can surface.
+std::optional<Curves> load_curves(const std::string& path,
+                                  std::string* migration_warning = nullptr);
 
 bool save_curves(const std::string& path, const Curves& curves);
 

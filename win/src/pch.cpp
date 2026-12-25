@@ -3,6 +3,7 @@
 #include "log.hpp"
 #include "platform.hpp"
 #include "timed_executor.hpp"
+#include "win_dll.hpp"
 
 #include <windows.h>
 
@@ -76,9 +77,9 @@ bool read_file(const std::wstring& path, std::vector<unsigned char>& out) {
 bool find_module(std::vector<unsigned char>& blob, std::string* why) {
     const std::wstring dir = exe_dir().wstring();
     const std::wstring candidates[] = {
-        dir + L"\\IntelPCHThermal.bin",
-        L"C:\\Program Files\\PawnIO\\IntelPCHThermal.bin",
         L"C:\\Program Files\\PawnIO\\modules\\IntelPCHThermal.bin",
+        L"C:\\Program Files\\PawnIO\\IntelPCHThermal.bin",
+        dir + L"\\IntelPCHThermal.bin",
     };
     for (const auto& path : candidates) {
         if (read_file(path, blob))
@@ -107,10 +108,10 @@ bool init(std::string* why) {
             *why = s.why;
         return false;
     }
-    auto open = reinterpret_cast<pfn_open>(::GetProcAddress(s.lib, "pawnio_open"));
-    auto load = reinterpret_cast<pfn_load>(::GetProcAddress(s.lib, "pawnio_load"));
-    s.exec = reinterpret_cast<pfn_exec>(::GetProcAddress(s.lib, "pawnio_execute"));
-    s.close = reinterpret_cast<pfn_close>(::GetProcAddress(s.lib, "pawnio_close"));
+    auto open = cfc::dll_symbol<pfn_open>(s.lib, "pawnio_open");
+    auto load = cfc::dll_symbol<pfn_load>(s.lib, "pawnio_load");
+    s.exec = cfc::dll_symbol<pfn_exec>(s.lib, "pawnio_execute");
+    s.close = cfc::dll_symbol<pfn_close>(s.lib, "pawnio_close");
     if (!open || !load || !s.exec || !s.close) {
         s.failed = true;
         s.why = "PawnIOLib 导出缺失";
@@ -258,11 +259,24 @@ bool read(int* celsius, std::string* why, unsigned cache_ms) {
         std::string why;
     };
     auto result = std::make_shared<Result>();
-    if (!executor().run([result, cache_ms] {
-            result->ok = read_native(&result->celsius, &result->why, cache_ms);
-        })) {
+    TimedExecutor& ex = executor();
+    if (ex.unresponsive() && !ex.try_recover()) {
         if (why)
             *why = "PCH 温度读取超时；PawnIO 调用可能卡死";
+        return false;
+    }
+    const auto status = ex.run_result([result, cache_ms] {
+        result->ok = read_native(&result->celsius, &result->why, cache_ms);
+    });
+    if (status != TimedExecutor::RunResult::Ok) {
+        if (why) {
+            if (status == TimedExecutor::RunResult::Timeout)
+                *why = "PCH 温度读取超时；PawnIO 调用可能卡死";
+            else if (status == TimedExecutor::RunResult::TaskException)
+                *why = "PCH 读取内部异常";
+            else
+                *why = "PCH 读取被中止";
+        }
         return false;
     }
     if (!result->ok) {

@@ -47,14 +47,23 @@ $controlSrc = @(
     (Join-Path $win 'src\sensors_timeout.cpp'),
     (Join-Path $win 'src\fan_policy.cpp'),
     (Join-Path $win 'src\log.cpp'),
-    (Join-Path $win 'src\platform.cpp')
+    (Join-Path $win 'src\platform.cpp'),
+    # Engine + its real backend factories (engine tests inject fakes through
+    # set_backend_factories, so no hardware is touched at run time).
+    (Join-Path $win 'src\engine.cpp'),
+    (Join-Path $win 'src\config.cpp'),
+    (Join-Path $win 'src\ec_win.cpp'),
+    (Join-Path $win 'src\ec_wmi.cpp'),
+    (Join-Path $win 'src\wmi_acpi.cpp'),
+    (Join-Path $win 'src\sensors_win.cpp'),
+    (Join-Path $win 'src\msr_pawnio.cpp')
 )
 
 & $gpp -std=c++23 -O1 -g -Wall -Wextra -Wno-deprecated-literal-operator -Werror=misleading-indentation -mconsole `
     -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00 `
     -I (Join-Path $win 'src') -I $build -I (Join-Path $root 'third_party\tomlplusplus') `
     $controlSrc -o (Join-Path $build 'control_tests.exe') -static -static-libgcc -static-libstdc++ `
-    -luuid -lole32 -lshell32
+    -luuid -lole32 -lshell32 -ladvapi32 -lsetupapi -lpowrprof -luser32
 if ($LASTEXITCODE -ne 0) { throw "control test build failed" }
 
 & (Join-Path $build 'cfc_tests.exe')

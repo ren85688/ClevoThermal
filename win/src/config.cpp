@@ -67,6 +67,48 @@ bool write_lines_utf8(const std::string& path, const std::vector<std::string>& l
     return true;
 }
 
+// Index of the first '#' that is outside quotes, or npos. Tracks both basic
+// ("...") and literal ('...') strings so a '#' inside a value is not mistaken
+// for a comment.
+std::size_t toml_comment_pos(std::string_view line) {
+    bool in_double = false;
+    bool in_single = false;
+    for (std::size_t i = 0; i < line.size(); ++i) {
+        const char ch = line[i];
+        if (in_double) {
+            if (ch == '\\' && i + 1 < line.size()) {
+                ++i;
+                continue;
+            }
+            if (ch == '"')
+                in_double = false;
+        } else if (in_single) {
+            if (ch == '\'')
+                in_single = false;
+        } else if (ch == '"') {
+            in_double = true;
+        } else if (ch == '\'') {
+            in_single = true;
+        } else if (ch == '#') {
+            return i;
+        }
+    }
+    return std::string_view::npos;
+}
+
+std::string_view strip_toml_comment(std::string_view line) {
+    const std::size_t pos = toml_comment_pos(line);
+    return pos == std::string_view::npos ? line : line.substr(0, pos);
+}
+
+std::string_view trim_ws(std::string_view s) {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r'))
+        s.remove_prefix(1);
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r'))
+        s.remove_suffix(1);
+    return s;
+}
+
 // Replaces `key=...` entries inside [general] with the given raw replacement,
 // appending when absent and collapsing duplicates (invalid TOML).
 bool update_general_entries(const std::string& path,
@@ -77,9 +119,10 @@ bool update_general_entries(const std::string& path,
 
     int general = -1;
     for (std::size_t i = 0; i < lines.size(); i++) {
-        std::string t = lines[i];
-        t.erase(0, t.find_first_not_of(" \t"));
-        if (t == "[general]") {
+        // Same normalization as keys: strip an unquoted trailing comment and
+        // trim whitespace on BOTH sides, so `[general] # note` and `[general]  `
+        // are recognized like toml++ recognizes them.
+        if (trim_ws(strip_toml_comment(lines[i])) == "[general]") {
             general = static_cast<int>(i);
             break;
         }
@@ -91,25 +134,26 @@ bool update_general_entries(const std::string& path,
         std::vector<std::size_t> matches;
         std::size_t insert_at = static_cast<std::size_t>(general) + 1;
         for (std::size_t i = static_cast<std::size_t>(general) + 1; i < lines.size(); i++) {
-            std::string t = lines[i];
-            t.erase(0, t.find_first_not_of(" \t"));
-            if (!t.empty() && t.front() == '[')
+            const std::string_view code = strip_toml_comment(lines[i]);
+            const std::string_view trimmed = trim_ws(code);
+            if (!trimmed.empty() && trimmed.front() == '[')
                 break;
-            std::string code = t.substr(0, t.find('#')); // comment stripped
             // Match on the key name so hand-edited forms such as `key = "x"` are
             // replaced instead of silently gaining a duplicate (invalid TOML) key.
             const auto eq = code.find('=');
-            std::string name = eq == std::string::npos ? code : code.substr(0, eq);
-            while (!name.empty() && (name.back() == ' ' || name.back() == '\t'))
-                name.pop_back();
-            if (name == key)
+            const std::string_view name = eq == std::string_view::npos ? code : code.substr(0, eq);
+            if (trim_ws(name) == key)
                 matches.push_back(i);
             insert_at = i + 1;
         }
         if (matches.empty()) {
             lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(insert_at), replacement);
         } else {
-            lines[matches.front()] = replacement;
+            // Keep the user's trailing comment on the replaced line.
+            const std::string& old = lines[matches.front()];
+            const std::size_t hash = toml_comment_pos(old);
+            lines[matches.front()] =
+                hash == std::string::npos ? replacement : replacement + "  " + old.substr(hash);
             // Duplicate keys are invalid TOML; drop any that an older build left.
             for (std::size_t k = matches.size(); k-- > 1;)
                 lines.erase(lines.begin() + static_cast<std::ptrdiff_t>(matches[k]));

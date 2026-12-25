@@ -112,6 +112,10 @@ inline bool parse_power_backup(std::string_view text, std::vector<PowerBackupEnt
             } else {
                 const std::string_view key = trim(line.substr(0, eq));
                 std::string_view value = trim(line.substr(eq + 1));
+                // Tolerate trailing '# ...' comments after a value (values are
+                // numbers or GUIDs, neither of which can contain '#').
+                if (const size_t hash = value.find('#'); hash != std::string_view::npos)
+                    value = trim(value.substr(0, hash));
                 if (key == "scheme") {
                     if (value.size() >= 2 && value.front() == '"' && value.back() == '"') {
                         value.remove_prefix(1);

@@ -77,8 +77,13 @@ int policy_id(PolicyField field) {
     return ID_POLICY_BASE + static_cast<int>(field);
 }
 
-constexpr int kTempMin = 30;
-constexpr int kTempMax = 100;
+// The graph spans the full temperature range accepted by curve.toml (0-120 C)
+// so hand-written points below 30 or above 100 stay visible and draggable;
+// the safety temperature keeps its own validated range (30-120 C).
+constexpr int kTempMin = 0;
+constexpr int kTempMax = 120;
+constexpr int kSafetyMin = 30;
+constexpr int kSafetyMax = 120;
 constexpr int kTableRows = 10;
 
 // Same rows as the reference tool: 90 C down to 45 C in 5 degree steps.
@@ -333,6 +338,15 @@ void set_policy_value(Curves& curves, const PolicyEditSpec& spec, int value) {
 
 void update_safety_edit(Editor& ed) {
     set_edit_int(ed.edit_safety, current_curve(ed).safety_temp);
+}
+
+// The safety temperature field is shared between the CPU and GPU tabs. Before
+// switching tabs (or saving), fold a valid draft back into the outgoing tab's
+// curve so an unsaved edit is not silently discarded.
+void commit_safety_draft(Editor& ed) {
+    const int safety = get_edit_int(ed.edit_safety);
+    if (safety >= kSafetyMin && safety <= kSafetyMax)
+        current_curve(ed).safety_temp = safety;
 }
 
 // Sets (or creates) one point of a curve at the given temperature.
@@ -738,7 +752,7 @@ bool save(Editor& ed) {
     apply_all_cells(ed);
 
     const int safety = get_edit_int(ed.edit_safety);
-    if (safety < kTempMin || safety > 120) {
+    if (safety < kSafetyMin || safety > kSafetyMax) {
         ::MessageBoxW(ed.hwnd, L"安全温度需要在 30-120 °C 之间。", kTitle, MB_ICONWARNING | MB_OK);
         return false;
     }
@@ -1046,9 +1060,12 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         for (int tab = 0; tab < 2; tab++) {
             const RECT r = tab_rect(tab);
             if (::PtInRect(&r, {x, y})) {
-                ed->tab = tab;
-                update_safety_edit(*ed);
-                ::InvalidateRect(hwnd, nullptr, FALSE);
+                if (ed->tab != tab) {
+                    commit_safety_draft(*ed);
+                    ed->tab = tab;
+                    update_safety_edit(*ed);
+                    ::InvalidateRect(hwnd, nullptr, FALSE);
+                }
                 return 0;
             }
         }
@@ -1166,9 +1183,36 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 } // namespace
 
 bool show_curve_editor(HWND owner, HINSTANCE inst, const std::wstring& path) {
+    // The editor is a fixed-size dense layout in DIPs. On small or scaled
+    // laptop displays (1366x768, 150% DPI) 980x720 DIP can exceed the work
+    // area and push the bottom Save/Cancel buttons off-screen, so shrink the
+    // layout scale uniformly until the whole window fits the monitor's work
+    // area. Non-client thickness is measured for this window style.
+    MONITORINFO monitor_info{};
+    monitor_info.cbSize = sizeof(monitor_info);
+    if (!::GetMonitorInfoW(::MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &monitor_info)) {
+        monitor_info.rcWork = {0, 0, ::GetSystemMetrics(SM_CXSCREEN),
+                               ::GetSystemMetrics(SM_CYSCREEN)};
+    }
+    const int work_left = monitor_info.rcWork.left;
+    const int work_top = monitor_info.rcWork.top;
+    const int work_width = monitor_info.rcWork.right - work_left;
+    const int work_height = monitor_info.rcWork.bottom - work_top;
+
     HDC screen = ::GetDC(nullptr);
-    g_scale = ::GetDeviceCaps(screen, LOGPIXELSX) / 96.0f;
+    const float dpi_scale = ::GetDeviceCaps(screen, LOGPIXELSX) / 96.0f;
     ::ReleaseDC(nullptr, screen);
+    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+    RECT probe_rc{0, 0, 100, 100};
+    ::AdjustWindowRectEx(&probe_rc, style, FALSE, WS_EX_DLGMODALFRAME);
+    const int nc_w = (probe_rc.right - probe_rc.left) - 100;
+    const int nc_h = (probe_rc.bottom - probe_rc.top) - 100;
+    g_scale = dpi_scale;
+    if (work_width > nc_w)
+        g_scale = std::min(g_scale, (work_width - nc_w) / 980.0f);
+    if (work_height > nc_h)
+        g_scale = std::min(g_scale, (work_height - nc_h) / 720.0f);
+    g_scale = std::max(g_scale, 0.5f);
 
     Editor ed;
     ed.owner = owner;
@@ -1192,26 +1236,15 @@ bool show_curve_editor(HWND owner, HINSTANCE inst, const std::wstring& path) {
     }
 
     RECT rc{0, 0, s(980), s(720)};
-    ::AdjustWindowRectEx(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_CONTROLPARENT);
-    MONITORINFO monitor_info{};
-    monitor_info.cbSize = sizeof(monitor_info);
-    if (!::GetMonitorInfoW(::MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &monitor_info)) {
-        monitor_info.rcWork = {0, 0, ::GetSystemMetrics(SM_CXSCREEN),
-                               ::GetSystemMetrics(SM_CYSCREEN)};
-    }
+    ::AdjustWindowRectEx(&rc, style, FALSE, WS_EX_DLGMODALFRAME);
     const int width = rc.right - rc.left;
     const int height = rc.bottom - rc.top;
-    const int work_left = monitor_info.rcWork.left;
-    const int work_top = monitor_info.rcWork.top;
-    const int work_width = monitor_info.rcWork.right - work_left;
-    const int work_height = monitor_info.rcWork.bottom - work_top;
     int x = work_left + (work_width - width) / 2;
     int y = work_top + (work_height - height) / 2;
     x = width <= work_width ? std::clamp(x, work_left, work_left + work_width - width) : work_left;
     y = height <= work_height ? std::clamp(y, work_top, work_top + work_height - height) : work_top;
     HWND hwnd = ::CreateWindowExW(WS_EX_CONTROLPARENT | WS_EX_DLGMODALFRAME, kClass, kTitle,
-                                  WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, x, y,
-                                  width, height, owner, nullptr, inst, &ed);
+                                  style, x, y, width, height, owner, nullptr, inst, &ed);
     if (!hwnd)
         return false;
 

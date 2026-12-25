@@ -7,6 +7,7 @@
 #include "sensors.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
@@ -68,6 +69,10 @@ public:
 
     Snapshot snapshot() const;
     std::uint64_t snapshot_sequence() const;
+    // True once a sensor/EC fault or timeout has halted software control. Such
+    // a Control cannot be restarted by a hot settings update: the latches are
+    // permanent for this instance and Engine must reload instead.
+    bool halted() const { return halt_requested(); }
 
 private:
     void sampler_loop(std::stop_token stop, bool sample_now);
@@ -120,10 +125,19 @@ private:
     std::atomic<bool> sensor_fault_{false};
     int consecutive_cpu_temp_failures_ = 0;
     int consecutive_gpu_temp_failures_ = 0;
+    // Wall-clock anchors for the last good temperature. The failure-count limit
+    // alone stretches with interval_sec; these cap how long a frozen reading may
+    // steer a fan regardless of the configured sample period.
+    std::chrono::steady_clock::time_point last_cpu_good_{};
+    std::chrono::steady_clock::time_point last_gpu_good_{};
 
     // Curve-mode hysteresis: the last temperature each fan's duty was computed
     // from, so a temperature that wobbles by less than transition_c does not
-    // make the fan chase it.
+    // make the fan chase it. The source curve pointer is tracked per fan so
+    // switching fan 2 between the GPU and CPU curve starts a fresh hysteresis
+    // state instead of reusing a target computed from the other curve.
+    const FanCurve* curve_src_[2] = {nullptr, nullptr};
+    bool curve_safety_active_[2] = {false, false};
     int last_curve_temp_[2] = {0, 0};
     bool have_curve_temp_[2] = {false, false};
     // Target last produced by the curve. Inside the hysteresis band the fan keeps

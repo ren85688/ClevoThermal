@@ -2,11 +2,14 @@
 #include "ec_timeout.hpp"
 
 #include "log.hpp"
+#include "win_dll.hpp"
 
 #include <windows.h>
 #include <setupapi.h>
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -180,6 +183,7 @@ public:
     bool init(std::string* err) override {
         if (inited_)
             return true;
+        write_unresponsive_.store(false, std::memory_order_release);
 
         lib_.reset(::LoadLibraryW(L"C:\\Program Files\\PawnIO\\PawnIOLib.dll"));
         if (!lib_) {
@@ -187,10 +191,10 @@ public:
                 *err = "PawnIOLib.dll 未安装（需要 PawnIO）";
             return false;
         }
-        open_ = reinterpret_cast<pfn_open>(::GetProcAddress(lib_.get(), "pawnio_open"));
-        load_ = reinterpret_cast<pfn_load>(::GetProcAddress(lib_.get(), "pawnio_load"));
-        exec_ = reinterpret_cast<pfn_exec>(::GetProcAddress(lib_.get(), "pawnio_execute"));
-        close_ = reinterpret_cast<pfn_close>(::GetProcAddress(lib_.get(), "pawnio_close"));
+        open_ = cfc::dll_symbol<pfn_open>(lib_.get(), "pawnio_open");
+        load_ = cfc::dll_symbol<pfn_load>(lib_.get(), "pawnio_load");
+        exec_ = cfc::dll_symbol<pfn_exec>(lib_.get(), "pawnio_execute");
+        close_ = cfc::dll_symbol<pfn_close>(lib_.get(), "pawnio_close");
         if (!open_ || !load_ || !exec_ || !close_) {
             if (err)
                 *err = "PawnIOLib 导出缺失";
@@ -210,9 +214,9 @@ public:
 
         const std::wstring dir = exe_dir_w();
         const std::wstring candidates[] = {
-            dir + L"\\LpcACPIEC.bin",
-            L"C:\\Program Files\\PawnIO\\LpcACPIEC.bin",
             L"C:\\Program Files\\PawnIO\\modules\\LpcACPIEC.bin",
+            L"C:\\Program Files\\PawnIO\\LpcACPIEC.bin",
+            dir + L"\\LpcACPIEC.bin",
         };
         std::vector<UCHAR> blob;
         for (const auto& p : candidates) {
@@ -261,10 +265,8 @@ public:
         // back when the fans are handed over instead of leaving Custom behind.
         dchu_.reset(::LoadLibraryW(L"C:\\Program Files (x86)\\ControlCenter\\InsydeDCHU.dll"));
         if (dchu_) {
-            dchu_set_ = reinterpret_cast<pfn_dchu_set>(
-                ::GetProcAddress(dchu_.get(), "SetDCHU_Data"));
-            dchu_get_ = reinterpret_cast<pfn_dchu_get>(
-                ::GetProcAddress(dchu_.get(), "GetDCHU_Data_Buffer"));
+            dchu_set_ = cfc::dll_symbol<pfn_dchu_set>(dchu_.get(), "SetDCHU_Data");
+            dchu_get_ = cfc::dll_symbol<pfn_dchu_get>(dchu_.get(), "GetDCHU_Data_Buffer");
             if (dchu_get_) {
                 unsigned char original[64] = {};
                 const int gr = dchu_get_(121, original);
@@ -289,6 +291,19 @@ public:
             log("InsydeDCHU.dll 不可用，无法切 Custom 模式");
         }
 
+        // 0x99 duty writes are only honoured in the EC's Custom fan mode. If
+        // that mode could not be confirmed, every later set_speed would be
+        // silently ignored by the EC while returning success - refuse to init
+        // instead of pretending the backend is healthy.
+        if (!dchu_custom_active_) {
+            if (err)
+                *err = "无法确认 EC 已进入 DCHU Custom 风扇模式（0x99 手动占空比会被忽略）；"
+                       "请确认 ControlCenter/InsydeDCHU 可用后重试";
+            errorf("HybridEc init: DCHU Custom fan mode not confirmed; refusing to start");
+            release_resources();
+            return false;
+        }
+
         inited_ = true;
         return true;
     }
@@ -299,15 +314,16 @@ public:
         if (percent < 0 || percent > 100)
             return -1;
         std::lock_guard lock(mu_);
-        if (dchu_set_ && dchu_restored_) {
+        if (dchu_set_ && (!dchu_custom_active_ || dchu_restored_)) {
             // A previous set_auto() handed the fans back to the firmware's own
             // fan mode, where 0x99 duty writes are ignored: retake Custom first.
             // If the retake cannot be confirmed, fail the write so the control
             // loop reports it and retries instead of claiming success.
             if (!enter_custom_mode_locked()) {
-                note_failure("dchu custom");
+                note_write_failure("dchu custom");
                 return -1;
             }
+            dchu_restored_ = false;
         }
 
         // Strictly follow the curve: no auto handoff, no minimum-duty clamp.
@@ -315,11 +331,11 @@ public:
         // simply stops until the curve rises again.
         const auto duty = static_cast<std::uint8_t>(percent * 255 / 100);
         if (!write_duty(fan, duty)) {
-            note_failure("set duty");
+            note_write_failure("set duty");
             return -1;
         }
         auto_[fan - 1] = false;
-        note_success();
+        note_write_success();
         return 0;
     }
 
@@ -328,11 +344,11 @@ public:
             return -1;
         std::lock_guard lock(mu_);
         if (!release_fan(fan)) {
-            note_failure("release");
+            note_write_failure("release");
             return -1;
         }
         auto_[fan - 1] = true;
-        note_success();
+        note_write_success();
         // Both fans are released: put the firmware FanMode captured in init()
         // back. A failure here is reported so Engine retries / surfaces it.
         if (auto_[0] && auto_[1] && dchu_set_ && !dchu_restored_) {
@@ -351,13 +367,13 @@ public:
         std::array<unsigned char, kDsmOutSize> out{};
         DWORD got = 0;
         if (!dsm_live(bridge_.get(), out, &got)) {
-            note_failure("rpm dsm");
+            debugf("hybrid EC: DCHU _DSM RPM read failed");
             return false;
         }
         // ACPI_EVAL_OUTPUT_BUFFER header is 16 bytes; PK0C payload starts at +16.
         const size_t base = 16;
         if (got < base + 6) {
-            note_failure("rpm short");
+            debugf("hybrid EC: DCHU _DSM RPM reply too short ({} bytes)", got);
             return false;
         }
         const auto raw_at = [&](size_t off) {
@@ -365,13 +381,16 @@ public:
         };
         *fan1_rpm = static_cast<int>(raw_at(base + 2));
         *fan2_rpm = static_cast<int>(raw_at(base + 4));
-        note_success();
-        // GetCpuFanRpm in ClevoEcInfo.dll returns this 16-bit EC value directly;
-        // there is no tach division on this firmware.
+        // RPM read failures are reported through read_rpms()'s return value.
+        // They must not touch the duty-write health state: a broken optional
+        // tachometer is not evidence that the fan write path failed.
         return true;
     }
 
     const char* backend() const override { return "PawnIO-DCHU"; }
+    bool unresponsive() const override {
+        return write_unresponsive_.load(std::memory_order_acquire);
+    }
 
 private:
     HRESULT pio_read(int port, ULONG64* val) {
@@ -379,6 +398,10 @@ private:
         ULONG64 out[1] = {0};
         SIZE_T ret = 0;
         const HRESULT hr = exec_(pawn_.get(), "ioctl_pio_read", in, 1, out, 1, &ret);
+        // The reply is only valid when PawnIO reports one output element;
+        // a success HRESULT with ret == 0 would otherwise yield a bogus 0.
+        if (FAILED(hr) || ret < 1)
+            return FAILED(hr) ? hr : E_FAIL;
         if (val)
             *val = out[0];
         return hr;
@@ -443,6 +466,11 @@ private:
     // is verified by reading the item back.
     bool enter_custom_mode_locked() {
         unsigned char custom[4] = {6, 0, 0, 1}; // FanMode 6 = Custom
+        // Intentional: when readback is available the readback value decides
+        // success, not SetDCHU_Data's return code. In DCHU, the method id can
+        // be returned even when the write was skipped (e.g. already in Custom
+        // mode before this call), and what matters physically is that FanMode
+        // reads back as 6 with the expected layout.
         const int r = dchu_set_(121, custom, 4);
         bool confirmed = false;
         if (dchu_get_) {
@@ -501,14 +529,39 @@ private:
         return true;
     }
 
-    void note_failure(const char* what) {
+    void note_write_failure(const char* what) {
+        ++consecutive_write_failures_;
+        const auto now = std::chrono::steady_clock::now();
+        if (first_write_failure_at_.time_since_epoch().count() == 0)
+            first_write_failure_at_ = now;
         if (!degraded_) {
             degraded_ = true;
-            errorf("EC transaction failed ({}); retrying on the next cycle", what);
+            errorf("EC write transaction failed ({}); retrying on the next cycle", what);
+        } else if (consecutive_write_failures_ % 10 == 0) {
+            logf("EC writes still failing ({}); {} consecutive failures", what,
+                 consecutive_write_failures_);
+        }
+        // A transient miss is retried by Control; a port/controller that keeps
+        // refusing writes must be reported as unresponsive so Control halts
+        // software control and hands the fans back to EC auto instead of
+        // retrying forever on a stale manual duty.
+        const bool window_exceeded =
+            now - first_write_failure_at_ >= std::chrono::seconds(10);
+        if (!write_unresponsive_.load(std::memory_order_acquire) &&
+            (consecutive_write_failures_ >= kMaxWriteFailures || window_exceeded)) {
+            write_unresponsive_.store(true, std::memory_order_release);
+            errorf("EC duty writes failed {} times over {} ms ({}); marking backend unresponsive",
+                   consecutive_write_failures_,
+                   static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                              now - first_write_failure_at_)
+                                              .count()),
+                   what);
         }
     }
 
-    void note_success() {
+    void note_write_success() {
+        consecutive_write_failures_ = 0;
+        first_write_failure_at_ = {};
         if (degraded_) {
             degraded_ = false;
             log("EC responding again");
@@ -545,6 +598,8 @@ private:
         close_ = nullptr;
         inited_ = false;
         degraded_ = false;
+        consecutive_write_failures_ = 0;
+        first_write_failure_at_ = {};
     }
 
     ModuleHandle lib_;
@@ -566,6 +621,10 @@ private:
     std::mutex mu_;
     bool inited_ = false;
     bool degraded_ = false;
+    static constexpr int kMaxWriteFailures = 5;
+    int consecutive_write_failures_ = 0;
+    std::chrono::steady_clock::time_point first_write_failure_at_{};
+    std::atomic<bool> write_unresponsive_{false};
 };
 
 class SimEc final : public IEc {

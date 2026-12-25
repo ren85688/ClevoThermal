@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -20,66 +21,19 @@
 namespace cfc::disk {
 namespace {
 
-#ifndef IOCTL_STORAGE_QUERY_PROPERTY
-#define IOCTL_STORAGE_QUERY_PROPERTY 0x002D1400
-#endif
-
-constexpr ULONG kStorageAdapterTemperatureProperty = 4;
-constexpr ULONG kStorageDeviceTemperatureProperty = 5;
-constexpr ULONG kStorageAdapterProtocolSpecificProperty = 49;
-
-struct SpecIn {
-    ULONG ProtocolType;
-    ULONG DataType;
-    ULONG RequestValue;
-    ULONG RequestSubValue;
-    ULONG DataOffset;
-    ULONG DataLength;
-    ULONG FixedReturnData;
-    ULONG Sub2;
-    ULONG Sub3;
-    ULONG Sub4;
-};
-
-struct Query {
-    ULONG PropertyId;
-    ULONG QueryType;
-    UCHAR Parameters[64];
-};
-
-struct TemperatureInfo {
-    USHORT Index;
-    SHORT Temperature;
-    SHORT MaxTemperature;
-    SHORT MinTemperature;
-    SHORT Reserved;
-};
-
-struct TemperatureDescriptor {
-    ULONG Version;
-    ULONG Size;
-    SHORT CriticalTemperature;
-    SHORT WarningTemperature;
-    USHORT InfoCount;
-    USHORT Reserved0;
-    TemperatureInfo Info[4];
-};
-
-struct DeviceDescriptor {
-    ULONG Version;
-    ULONG Size;
-    UCHAR DeviceType;
-    UCHAR DeviceTypeModifier;
-    BOOLEAN RemovableMedia;
-    BOOLEAN CommandQueueing;
-    ULONG VendorIdOffset;
-    ULONG ProductIdOffset;
-    ULONG ProductRevisionOffset;
-    ULONG SerialNumberOffset;
-    ULONG BusType;
-    ULONG RawPropertiesLength;
-    UCHAR RawDeviceProperties[1];
-};
+// Use the SDK definitions from <winioctl.h> directly. Hand-copied versions of
+// these structures/ids got both the property ids and the descriptor layout
+// wrong, which silently broke the SATA/SAS fallback temperature path.
+static_assert(sizeof(STORAGE_PROTOCOL_SPECIFIC_DATA) == 40,
+              "STORAGE_PROTOCOL_SPECIFIC_DATA ABI changed");
+static_assert(offsetof(STORAGE_TEMPERATURE_DATA_DESCRIPTOR, TemperatureInfo) == 24,
+              "STORAGE_TEMPERATURE_DATA_DESCRIPTOR ABI changed");
+static_assert(offsetof(STORAGE_TEMPERATURE_INFO, Temperature) == 2,
+              "STORAGE_TEMPERATURE_INFO ABI changed");
+// Bytes before AdditionalParameters in STORAGE_PROPERTY_QUERY (PropertyId + QueryType).
+constexpr std::size_t kQueryHeaderBytes = 8;
+constexpr std::size_t kProtocolInBytes =
+    kQueryHeaderBytes + sizeof(STORAGE_PROTOCOL_SPECIFIC_DATA);
 
 struct Cache {
     struct Device {
@@ -103,16 +57,17 @@ Cache g_cache;
 std::atomic<bool> g_invalidate_requested{false};
 
 std::wstring model_of(HANDLE h) {
-    Query q{};
-    q.PropertyId = 0; // StorageDeviceProperty
-    alignas(DeviceDescriptor) std::array<unsigned char, 1024> buf{};
+    STORAGE_PROPERTY_QUERY q{};
+    q.PropertyId = StorageDeviceProperty;
+    q.QueryType = PropertyStandardQuery;
+    alignas(STORAGE_DEVICE_DESCRIPTOR) std::array<unsigned char, 1024> buf{};
     DWORD ret = 0;
     if (!::DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof(q), buf.data(),
                            static_cast<DWORD>(buf.size()), &ret, nullptr))
         return {};
-    if (ret < sizeof(DeviceDescriptor))
+    if (ret < sizeof(STORAGE_DEVICE_DESCRIPTOR))
         return {};
-    const auto* d = reinterpret_cast<const DeviceDescriptor*>(buf.data());
+    const auto* d = reinterpret_cast<const STORAGE_DEVICE_DESCRIPTOR*>(buf.data());
     auto text = [&](ULONG offset, std::size_t limit) -> std::wstring {
         if (offset == 0 || offset >= ret)
             return {};
@@ -137,29 +92,37 @@ std::wstring model_of(HANDLE h) {
 // NVMe SMART / Health log page (0x02) through the protocol-specific property.
 // Composite temperature is bytes 1-2 of the log page, in Kelvin.
 bool nvme_temperature(HANDLE h, int* celsius) {
-    Query q{};
-    q.PropertyId = kStorageAdapterProtocolSpecificProperty;
-    q.QueryType = 0;
-    SpecIn spec{};
-    spec.ProtocolType = 3; // NVMe
-    spec.DataType = 2;     // log page
-    spec.RequestValue = 2; // SMART / health
-    spec.DataOffset = sizeof(SpecIn);
-    spec.DataLength = 512;
-    std::memcpy(q.Parameters, &spec, sizeof(spec));
+    STORAGE_PROPERTY_QUERY q{};
+    q.PropertyId = StorageAdapterProtocolSpecificProperty;
+    q.QueryType = PropertyStandardQuery;
+    STORAGE_PROTOCOL_SPECIFIC_DATA spec{};
+    spec.ProtocolType = ProtocolTypeNvme;
+    spec.DataType = NVMeDataTypeLogPage; // 2
+    spec.ProtocolDataRequestValue = 2;   // SMART / health log page
+    spec.ProtocolDataRequestSubValue = 0;
+    spec.ProtocolDataOffset = sizeof(STORAGE_PROTOCOL_SPECIFIC_DATA);
+    spec.ProtocolDataLength = 512;
+    std::array<unsigned char, kProtocolInBytes> in{};
+    std::memcpy(in.data(), &q, kQueryHeaderBytes);
+    std::memcpy(in.data() + kQueryHeaderBytes, &spec, sizeof(spec));
 
-    alignas(SpecIn) std::array<unsigned char, 64 + 512> out{};
+    // Output: STORAGE_PROTOCOL_DATA_DESCRIPTOR (8-byte Version/Size header)
+    // followed by the echoed STORAGE_PROTOCOL_SPECIFIC_DATA (40 bytes) and then
+    // the 512-byte log page at ProtocolDataOffset.
+    alignas(STORAGE_PROTOCOL_SPECIFIC_DATA)
+        std::array<unsigned char, kProtocolInBytes + 512> out{};
     DWORD ret = 0;
-    const DWORD in_size = 8 + sizeof(SpecIn);
-    if (!::DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, in_size, out.data(),
+    if (!::DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, in.data(),
+                           static_cast<DWORD>(in.size()), out.data(),
                            static_cast<DWORD>(out.size()), &ret, nullptr))
         return false;
-    if (ret < 8 + sizeof(SpecIn))
+    if (ret < kProtocolInBytes)
         return false;
-    const auto* got = reinterpret_cast<const SpecIn*>(out.data() + 8);
-    if (got->DataOffset < sizeof(SpecIn) || got->DataLength < 3)
+    const auto* got = reinterpret_cast<const STORAGE_PROTOCOL_SPECIFIC_DATA*>(out.data() + 8);
+    if (got->ProtocolDataOffset < sizeof(STORAGE_PROTOCOL_SPECIFIC_DATA) ||
+        got->ProtocolDataLength < 3)
         return false;
-    const std::size_t data_at = 8 + got->DataOffset;
+    const std::size_t data_at = 8 + got->ProtocolDataOffset;
     if (data_at + 3 > ret)
         return false;
     const unsigned kelvin = out[data_at + 1] | (out[data_at + 2] << 8);
@@ -172,19 +135,27 @@ bool nvme_temperature(HANDLE h, int* celsius) {
     return true;
 }
 
-bool property_temperature(HANDLE h, ULONG property, int* celsius) {
-    Query q{};
+bool property_temperature(HANDLE h, STORAGE_PROPERTY_ID property, int* celsius) {
+    STORAGE_PROPERTY_QUERY q{};
     q.PropertyId = property;
-    q.QueryType = 0;
-    TemperatureDescriptor out{};
+    q.QueryType = PropertyStandardQuery;
+    alignas(STORAGE_TEMPERATURE_DATA_DESCRIPTOR) std::array<
+        unsigned char,
+        offsetof(STORAGE_TEMPERATURE_DATA_DESCRIPTOR, TemperatureInfo) +
+            sizeof(STORAGE_TEMPERATURE_INFO) * 4>
+        out{};
     DWORD ret = 0;
-    if (!::DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, 12, &out, sizeof(out), &ret, nullptr))
+    if (!::DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof(q), out.data(),
+                           static_cast<DWORD>(out.size()), &ret, nullptr))
         return false;
-    if (ret < sizeof(ULONG) * 2 + 2 || out.InfoCount == 0)
+    if (ret < offsetof(STORAGE_TEMPERATURE_DATA_DESCRIPTOR, TemperatureInfo) +
+                  sizeof(STORAGE_TEMPERATURE_INFO))
         return false;
-    int value = out.Info[0].Temperature;
-    if (value >= 273)
-        value -= 273;
+    const auto* desc = reinterpret_cast<const STORAGE_TEMPERATURE_DATA_DESCRIPTOR*>(out.data());
+    if (desc->InfoCount == 0)
+        return false;
+    // STORAGE_TEMPERATURE_INFO::Temperature is already in degrees Celsius.
+    const int value = desc->TemperatureInfo[0].Temperature;
     if (value <= 0 || value > 120)
         return false;
     *celsius = value;
@@ -193,8 +164,8 @@ bool property_temperature(HANDLE h, ULONG property, int* celsius) {
 
 bool temperature_of(HANDLE h, int* celsius) {
     return nvme_temperature(h, celsius) ||
-           property_temperature(h, kStorageDeviceTemperatureProperty, celsius) ||
-           property_temperature(h, kStorageAdapterTemperatureProperty, celsius);
+           property_temperature(h, StorageDeviceTemperatureProperty, celsius) ||
+           property_temperature(h, StorageAdapterTemperatureProperty, celsius);
 }
 
 int system_disk() {

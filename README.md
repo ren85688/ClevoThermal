@@ -206,7 +206,7 @@ pcie_saving=false    # 南桥（PCH）降温开关状态，启动时自动恢复
 ```
 
 风扇目标转速、曲线调校、温度显示和两个风扇策略的开关都保存在 `curve.toml`。
-`config.toml` 只保留后端、温度来源、调试日志、GPU 空闲检测和每个风扇的 `max_speed` 硬上限。
+`config.toml` 只保留后端、温度来源、调试日志、GPU 空闲检测和每个风扇的 `max_speed` 普通目标上限（`safety_temp` 强制散热与强制冷却不受该上限约束，始终可到 100%）。
 旧版的 `target_temp`、`target_temp_offset`、`ctrl_step`、`ctrl_interval`、`min_speed_list`、
 `power_sample_count`、`hw_detect_interval` 已不再使用；包含这些键的旧配置仍可加载，它们会被忽略。
 
@@ -228,6 +228,12 @@ pcie_saving=false    # 南桥（PCH）降温开关状态，启动时自动恢复
 
 完整改动、审查修复、未完成事项与验证范围见 [win/CHANGELOG-Windows.md](win/CHANGELOG-Windows.md)。近期版本摘要：
 
+- **v2.9**：按深度代码审查报告修复 32 项问题：安全温度/强制冷却绕过 `max_speed` 且立即 100%、
+  温度冻结墙钟上限、EC `set_auto` 安全交还不被无响应锁存拒绝、WMI watchdog/读回确认与写失败重试、
+  DCHU 未确认即拒绝启动、传感器辅助通道超时不毒化进程、`TimedExecutor` 异常隔离、日志轮转与
+  路径/DCHU 导出符号安全加载、`Engine` 故障锁存后拒绝假成功热更新、配置注释保留、曲线迁移备份
+  不覆盖/只读提示、`/probe` 纳入单实例锁、后台化自启/电源计划操作、曲线编辑器适配小屏与跨标签
+  安全温度草稿、强制冷却完成持久化并发修复、SDK 磁盘温度结构、PawnIO 返回值与文件大小校验等。
 - **v2.17.7**：补齐审查遗留项：DCHU FanMode 原值捕获与恢复、WMI `set_auto` 读回确认、NVML 失败指数退避、
   电源计划原值持久化与失败回滚、低斜率 slew 精度、`Engine` 启停移出 UI 线程、UTF-8/长路径支持、
   睡眠唤醒后刷新磁盘与显示传感器；新增 CI 与对应测试。
@@ -290,7 +296,7 @@ WMI 方法号与返回格式依 BIOS 版本而变，其他机型请先跑 `/prob
 
 ## 作者
 
-**浮生如梦三千** — Windows 移植与维护（WMI 后端、界面、PCH / 硬盘温度功能）。当前版本 **v2.17.7**。
+**浮生如梦三千** — Windows 移植与维护（WMI 后端、界面、PCH / 硬盘温度功能）。当前版本 **v2.9**。
 
 ## 致谢与协议来源
 

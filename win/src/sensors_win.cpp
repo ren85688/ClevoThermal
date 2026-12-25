@@ -7,6 +7,7 @@
 #include "platform.hpp"
 #include "msr.hpp"
 #include "wmi_acpi.hpp"
+#include "win_dll.hpp"
 
 #include <windows.h>
 #include <shlobj.h>
@@ -69,6 +70,11 @@ std::wstring find_nvidia_smi() {
 // Runs a command with a hard timeout and captures its stdout+stderr. A stuck
 // driver process is terminated rather than left to block the sampler forever.
 QueryStatus run_capture(const std::wstring& cmdline, int timeout_ms, std::string& out) {
+    // The budget starts before CreatePipe/CreateProcessW: everything this helper
+    // does - creation, draining, termination grace - is charged to timeout_ms so
+    // the worst-case cost is strictly below the outer sensor executor deadline.
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = TRUE;
@@ -124,8 +130,6 @@ QueryStatus run_capture(const std::wstring& cmdline, int timeout_ms, std::string
 
     // Drain stdout/stderr while the child runs. Waiting for exit first can
     // deadlock when the child fills the pipe and blocks on its next write.
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     bool timed_out = false;
     bool process_exited = false;
     for (;;) {
@@ -153,8 +157,17 @@ QueryStatus run_capture(const std::wstring& cmdline, int timeout_ms, std::string
         capture_ok = drain_available();
     ::CloseHandle(rd);
 
-    if (!process_exited)
-        ::WaitForSingleObject(pi.hProcess, 1000);
+    if (!process_exited) {
+        // TerminateProcess is asynchronous: give the child a short exit grace
+        // carved out of the SAME deadline (at most 200 ms), never an extra
+        // open-ended wait that would push the call past timeout_ms.
+        const auto now = std::chrono::steady_clock::now();
+        const auto remaining_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+        const DWORD grace = static_cast<DWORD>(std::clamp<long long>(remaining_ms, 0, 200));
+        if (grace > 0)
+            ::WaitForSingleObject(pi.hProcess, grace);
+    }
     DWORD code = 0;
     ::GetExitCodeProcess(pi.hProcess, &code);
     ::CloseHandle(pi.hThread);
@@ -178,7 +191,7 @@ struct NvmlUtilization {
 
 template <class Fn>
 Fn nvml_symbol(HMODULE mod, const char* name) {
-    return reinterpret_cast<Fn>(reinterpret_cast<void (*)()>(::GetProcAddress(mod, name)));
+    return cfc::dll_symbol<Fn>(mod, name);
 }
 
 class CpuSensors {
@@ -366,8 +379,17 @@ public:
         if (!msr::read(kMsrPkgEnergyStatus, &v))
             return std::nullopt;
         const std::uint32_t raw = static_cast<std::uint32_t>(v & 0xFFFFFFFFu);
-        if (have_last_ && raw < last_raw_)
-            wraps_++;
+        if (have_last_ && raw < last_raw_) {
+            // A counter that goes backwards is only a 32-bit wrap when the old
+            // value was near the top and the new one near the bottom. S3 resume
+            // or a CPU reset clears the counter to a small value: treat that as
+            // a rebase, not a 2^32 wrap that would fabricate a huge power spike.
+            const bool plausible_wrap = last_raw_ > 0x80000000u && raw < 0x80000000u;
+            if (plausible_wrap)
+                wraps_++;
+            else
+                wraps_ = 0;
+        }
         last_raw_ = raw;
         have_last_ = true;
 
@@ -423,24 +445,33 @@ private:
     // Reads IA32_THERM_STATUS on every logical CPU and returns the hottest one.
     // Reading it only on the calling thread's core was the reason a lightly
     // loaded machine could report a cold, idle core as "the CPU temperature".
+    // Uses group affinities so >64-logical-processor systems scan every group,
+    // and only restores the saved affinity if reading it actually succeeded.
     int read_max_core() const {
         HANDLE thread = ::GetCurrentThread();
-        DWORD_PTR old = ::SetThreadAffinityMask(thread, static_cast<DWORD_PTR>(1));
-        if (old == 0)
-            old = 1;
+        GROUP_AFFINITY saved{};
+        const bool affinity_saved = ::GetThreadGroupAffinity(thread, &saved) != 0;
 
         int best = -1;
-        for (DWORD i = 0; i < logical_processors_; i++) {
-            if (!::SetThreadAffinityMask(thread, static_cast<DWORD_PTR>(1) << i))
-                continue;
-            std::uint64_t v = 0;
-            if (msr::read(kMsrThermStatus, &v) && ((v >> 31) & 1) != 0) {
-                const int temp = margin_to_c(static_cast<int>((v >> 16) & 0x7F));
-                if (temp > best)
-                    best = temp;
+        const WORD group_count = ::GetActiveProcessorGroupCount();
+        for (WORD g = 0; g < group_count; ++g) {
+            const DWORD count = ::GetActiveProcessorCount(g);
+            for (DWORD i = 0; i < count && i < 64; ++i) {
+                GROUP_AFFINITY ga{};
+                ga.Group = g;
+                ga.Mask = static_cast<KAFFINITY>(1) << i;
+                if (!::SetThreadGroupAffinity(thread, &ga, nullptr))
+                    continue;
+                std::uint64_t v = 0;
+                if (msr::read(kMsrThermStatus, &v) && ((v >> 31) & 1) != 0) {
+                    const int temp = margin_to_c(static_cast<int>((v >> 16) & 0x7F));
+                    if (temp > best)
+                        best = temp;
+                }
             }
         }
-        ::SetThreadAffinityMask(thread, old);
+        if (affinity_saved)
+            ::SetThreadGroupAffinity(thread, &saved, nullptr);
         return best;
     }
 
@@ -525,7 +556,30 @@ public:
         return smi_meter(out);
     }
 
+    // Short TTL cache around the nvidia-smi fallback: a control tick, a UI
+// refresh and an idle check can all ask for the GPU within one sample period,
+// and each uncached call would spawn a fresh nvidia-smi.exe process. 1.5 s is
+// well below the fan-control sample period and collapses duplicate queries.
     QueryStatus smi_meter(GpuMeter* out) {
+        const auto now = std::chrono::steady_clock::now();
+        if (smi_cache_valid_ && now - smi_cache_at_ < kSmiCacheTtl) {
+            if (smi_cache_status_ == QueryStatus::Ok && out)
+                *out = smi_cache_meter_;
+            return smi_cache_status_;
+        }
+        GpuMeter meter;
+        const QueryStatus st = smi_meter_now(&meter);
+        smi_cache_at_ = now;
+        smi_cache_status_ = st;
+        smi_cache_valid_ = true;
+        if (st == QueryStatus::Ok)
+            smi_cache_meter_ = meter;
+        if (out && st == QueryStatus::Ok)
+            *out = meter;
+        return st;
+    }
+
+    QueryStatus smi_meter_now(GpuMeter* out) {
         if (smi_.empty())
             return QueryStatus::Failed;
         std::string text;
@@ -551,7 +605,10 @@ public:
     // background CPU use, so NVML is preferred and nvidia-smi stays only as a
     // fallback and for the process list.
     bool try_nvml() {
-        HMODULE mod = ::LoadLibraryW(L"nvml.dll");
+        // Load only from System32. A bare-name LoadLibraryW would search the
+        // application directory first, letting a fake nvml.dll next to cfc.exe
+        // run with administrator rights on portable installs.
+        HMODULE mod = ::LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!mod)
             return false;
 
@@ -565,13 +622,16 @@ public:
 
         if (!nvml_init_ || !nvml_handle_ || !nvml_temp_ || !nvml_power_ || !nvml_util_ ||
             nvml_init_() != 0) {
+            if (nvml_shutdown_)
+                nvml_shutdown_();
             ::FreeLibrary(mod);
             return false;
         }
         nvml_ = mod;
 
         if (nvml_handle_(0, &dev_) != 0 || dev_ == nullptr) {
-            nvml_shutdown_();
+            if (nvml_shutdown_)
+                nvml_shutdown_();
             ::FreeLibrary(mod);
             nvml_ = nullptr;
             return false;
@@ -613,19 +673,36 @@ public:
     }
 
     QueryStatus clients(const std::vector<std::string>& exclude, GpuProcList* out) {
+        const auto now = std::chrono::steady_clock::now();
+        if (clients_cache_valid_ && now - clients_cache_at_ < kClientsCacheTtl) {
+            if (clients_cache_status_ != QueryStatus::Ok)
+                return clients_cache_status_;
+            out->names = clients_cache_names_;
+            out->unidentified = clients_cache_unidentified_;
+            out->in_use = gpu_clients_in_use(out->names, exclude);
+            return QueryStatus::Ok;
+        }
+        if (smi_.empty())
+            return QueryStatus::Failed;
         std::string text;
         const std::wstring cmd = L"\"" + smi_ +
                                  L"\" --query-compute-apps=pid,process_name "
                                  L"--format=csv,noheader";
         const auto st = run_capture(cmd, kNvidiaSmiTimeoutMs, text);
-        if (st == QueryStatus::Failed && text.empty())
-            return st;
+        clients_cache_at_ = now;
+        clients_cache_status_ = st;
+        clients_cache_valid_ = true;
+        clients_cache_names_.clear();
+        clients_cache_unidentified_ = false;
         if (st != QueryStatus::Ok)
             return st;
 
-        out->names.clear();
-        out->unidentified = false;
-        parse_smi_compute_apps(text, out);
+        GpuProcList parsed;
+        parse_smi_compute_apps(text, &parsed);
+        clients_cache_names_ = parsed.names;
+        clients_cache_unidentified_ = parsed.unidentified;
+        out->names = std::move(parsed.names);
+        out->unidentified = parsed.unidentified;
         out->in_use = gpu_clients_in_use(out->names, exclude);
         return QueryStatus::Ok;
     }
@@ -653,7 +730,18 @@ private:
     // while NVML is backed off.
     int nvml_backoff_ms_ = 0;
     std::chrono::steady_clock::time_point nvml_retry_at_{};
+    static constexpr auto kSmiCacheTtl = std::chrono::milliseconds(1500);
+    static constexpr auto kClientsCacheTtl = std::chrono::milliseconds(2000);
     bool smi_ok_ = false;
+    bool smi_cache_valid_ = false;
+    std::chrono::steady_clock::time_point smi_cache_at_{};
+    QueryStatus smi_cache_status_ = QueryStatus::Failed;
+    GpuMeter smi_cache_meter_{};
+    bool clients_cache_valid_ = false;
+    std::chrono::steady_clock::time_point clients_cache_at_{};
+    QueryStatus clients_cache_status_ = QueryStatus::Failed;
+    std::vector<std::string> clients_cache_names_;
+    bool clients_cache_unidentified_ = false;
 
     std::wstring smi_;
     std::string name_;
@@ -665,12 +753,15 @@ public:
         : temp_source_(std::move(temp_source)), temp_backend_(std::move(backend)) {}
 
     bool open(std::string* err) override {
-        if (!cpu_.open(err, temp_source_, temp_backend_))
-            return false;
+        // CPU sensors only. GPU detection is a separate optional step
+        // (detect_gpu) run under its own budget by the timed wrapper.
+        return cpu_.open(err, temp_source_, temp_backend_);
+    }
+
+    void detect_gpu() override {
         have_gpu_ = gpu_.detect();
         if (!have_gpu_)
             log("no NVIDIA GPU found; fan 2 uses the CPU-only table");
-        return true;
     }
 
     std::optional<int> cpu_temp_c() override { return cpu_.temp_c(); }
@@ -751,8 +842,11 @@ private:
 
 std::unique_ptr<ISensors> make_real_sensors(const std::string& cpu_temp_source,
                                            const std::string& temp_source) {
-    return make_timed_sensors(
-        std::make_unique<RealSensors>(cpu_temp_source, temp_source));
+    // process_lifetime_latch=false: a single core timeout must not poison the
+    // process for good. The user's Reload button always gets a fresh attempt;
+    // the fresh backend is still bounded by the timed wrapper.
+    return make_timed_sensors(std::make_unique<RealSensors>(cpu_temp_source, temp_source),
+                              kDefaultSensorTimeout, false);
 }
 std::unique_ptr<ISensors> make_sim_sensors() { return std::make_unique<SimSensors>(); }
 

@@ -60,6 +60,10 @@ bool write_file_utf8(const std::string& utf8_path, std::string_view data);
 bool remove_file_utf8(const std::string& utf8_path);
 bool move_file_replace_utf8(const std::string& from_utf8, const std::string& to_utf8);
 bool copy_file_utf8(const std::string& from_utf8, const std::string& to_utf8);
+// Like copy_file_utf8, but fails instead of overwriting an existing destination.
+bool copy_file_new_utf8(const std::string& from_utf8, const std::string& to_utf8);
+// True when the file exists and carries FILE_ATTRIBUTE_READONLY.
+bool is_readonly_file_utf8(const std::string& utf8_path);
 // "dir/file.toml" + "curve.toml" -> "dir/curve.toml" (pure string operation,
 // keeps the separator style of the input).
 std::string path_sibling_utf8(const std::string& file_path, const std::string& sibling_name);

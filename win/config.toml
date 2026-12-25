@@ -18,7 +18,8 @@ gpu_sleep_delay=30
 gpu_proc_exclude=["dwm.exe","explorer.exe"]
 gpu_sleep_temp=60
 
-# 各风扇的硬上限；v2.16 及以前的温控/功耗参数已删除，旧键会被忽略，保存时可清理。
+# 各风扇普通曲线目标与联动辅助的占空比上限；不影响 safety_temp 强制散热和强制冷却（两者始终可到 100%）。
+# v2.16 及以前的温控/功耗参数已删除，旧键会被忽略，保存时可清理。
 [cpu]
 max_speed=100
 

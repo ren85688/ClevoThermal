@@ -8,12 +8,14 @@
 
 namespace cfc {
 
-// Covers the longest legitimate composite WMI operation while staying clear of
-// it: init runs open + two fan probes (3 x 3000 ms = 9000 ms), and a watchdog
-// readback holding WmiEc::mu_ can run two fan probes plus a set_auto (9000 ms)
-// before the queued caller's own 3000 ms call starts. 15000 leaves 3000 ms of
-// headroom so a slow-but-bounded call never trips the outer deadline early.
+// Budget formula: the longest legitimate composite WMI operation is bounded
+// inside WmiEc itself (init ~9 s: open + 2 probes of 3 s; set_auto has its own
+// 8 s deadline and may overrun one 3 s native call, ~14 s hard worst case).
+// 15000 ms leaves headroom over every inner operation, and set_auto receives a
+// separate 25 s budget so the safety hand-back is never cut off by the ordinary
+// timeout. A genuinely hung backend is still bounded by these deadlines.
 inline constexpr std::chrono::milliseconds kDefaultEcTimeout{15000};
+inline constexpr std::chrono::milliseconds kDefaultEcAutoTimeout{25000};
 
 // All calls are executed by one dedicated I/O thread. A caller waits only for
 // its deadline; if the native backend call hangs, the wrapper returns kEcTimeout

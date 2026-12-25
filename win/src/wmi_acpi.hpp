@@ -25,6 +25,12 @@ bool available();
 // cancelled safely in-process.
 bool unresponsive();
 
+// Explicit session recovery used by a reload: succeeds only when the previous
+// timed-out native call has actually returned and the supervisor worker is idle
+// again. On success the unresponsive latch is cleared so a fresh open() can
+// probe the BIOS interface; on failure the latch stays and false is returned.
+bool try_recover_session();
+
 bool read_fan_info(int fan, FanInfo* out);              // fan 1 or 2
 bool read_device(std::uint8_t* out, std::size_t size);  // method 0x0C, 256 bytes
 bool set_duty(int d1, int d2);                          // 0-255; fans 3/4 follow d2

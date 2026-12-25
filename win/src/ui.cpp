@@ -34,6 +34,7 @@
 #include <cwchar>
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -41,16 +42,22 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <cwctype>
 
 namespace {
 
 constexpr wchar_t kClassName[] = L"CfcMainWnd";
 constexpr wchar_t kSimClassName[] = L"CfcMainWndSim";
 constexpr wchar_t kAppName[] = L"Clevo 风扇控制";
-constexpr wchar_t kAppVersion[] = L"2.17.7";
+constexpr wchar_t kAppVersion[] = L"2.9";
 constexpr wchar_t kTaskName[] = L"ClevoFanControl";
-constexpr wchar_t kMutexName[] = L"ClevoFanControl.Win.3";
-constexpr wchar_t kSimMutexName[] = L"ClevoFanControl.Win.3.Sim";
+// Global\ makes the lock span logon sessions (RDP / fast user switching), so two
+// sessions cannot both drive the same physical EC. If a standard-user token
+// cannot create a Global object, fall back to the session-local name.
+constexpr wchar_t kMutexName[] = L"Global\\ClevoFanControl.Win.3";
+constexpr wchar_t kMutexNameLocal[] = L"ClevoFanControl.Win.3";
+constexpr wchar_t kSimMutexName[] = L"Global\\ClevoFanControl.Win.3.Sim";
+constexpr wchar_t kSimMutexNameLocal[] = L"ClevoFanControl.Win.3.Sim";
 
 constexpr UINT WM_TRAY = WM_APP + 1;
 constexpr UINT WM_START_ENGINE = WM_APP + 2;
@@ -58,6 +65,7 @@ constexpr UINT WM_SHOW_WINDOW = WM_APP + 3;
 constexpr UINT WM_SCREENSHOT = WM_APP + 4;
 constexpr UINT WM_CURVE_UPDATED = WM_APP + 5;
 constexpr UINT WM_ENGINE_DONE = WM_APP + 6;
+constexpr UINT WM_AUX_DONE = WM_APP + 7;
 
 // Control IDs.
 constexpr int ID_PAUSE = 1001;
@@ -117,6 +125,7 @@ UINT g_taskbar_created = 0;
 HWND g_main_window = nullptr;
 HHOOK g_kbd_hook = nullptr;
 std::wstring g_error_text;
+std::wstring g_notice_text;
 std::wstring g_config_path;
 std::wstring g_curve_path;
 std::wstring g_machine;
@@ -133,9 +142,87 @@ bool g_fan_assist_enabled = false;
 bool g_force_cooling_enabled = false;
 bool g_force_cooling_persist_pending = false;
 ULONGLONG g_force_cooling_retry_at = 0;
+int g_force_cooling_retry_count = 0;
+// Set when Force Cooling auto-finished and its persisted switch has not yet
+// been confirmed off; prevents a modal curve editor's stale copy from re-arming.
+bool g_force_cooling_finished_latch = false;
+bool g_curve_editor_open = false;
+bool g_autostart_busy = false;
+bool g_pcie_busy = false;
 bool g_pcie_wanted = false;
 bool g_pcie_restore_scheduled = false;
 HWND g_tooltip = nullptr;
+
+// ---- background helper worker ---------------------------------------------
+// schtasks.exe queries/updates and power-plan changes can block for seconds or
+// more. They run on this single worker (FIFO), and the result is posted back as
+// a heap-allocated AuxResult that the UI thread deletes in WM_AUX_DONE.
+
+enum class AuxKind { AutostartQuery, AutostartSet, PcieSet };
+enum class TaskState { NotFound, Exists, Error };
+struct AuxResult {
+    AuxKind kind = AuxKind::AutostartQuery;
+    bool ok = false;
+    bool on = false;
+    TaskState query_state = TaskState::Error;
+    bool config_ok = true;
+    bool from_toggle = false;
+    int pcie_phase = 0;
+    std::string why;
+};
+
+std::mutex g_aux_mu;
+std::condition_variable g_aux_cv;
+std::jthread g_aux_worker;
+std::deque<std::function<void()>> g_aux_queue;
+std::atomic<HWND> g_aux_hwnd{nullptr};
+
+void aux_worker_loop(std::stop_token stop) {
+    for (;;) {
+        std::function<void()> task;
+        {
+            std::unique_lock lock(g_aux_mu);
+            g_aux_cv.wait(lock, [&] { return stop.stop_requested() || !g_aux_queue.empty(); });
+            if (stop.stop_requested())
+                return;
+            task = std::move(g_aux_queue.front());
+            g_aux_queue.pop_front();
+        }
+        task();
+    }
+}
+
+void ensure_aux_worker() {
+    if (!g_aux_worker.joinable())
+        g_aux_worker = std::jthread(aux_worker_loop);
+}
+
+void post_aux_result(AuxResult* r) {
+    HWND h = g_aux_hwnd.load();
+    if (!h || !::PostMessageW(h, WM_AUX_DONE, 0, reinterpret_cast<LPARAM>(r)))
+        delete r;
+}
+
+void queue_aux_task(std::function<void()> task) {
+    ensure_aux_worker();
+    {
+        std::lock_guard lock(g_aux_mu);
+        g_aux_queue.push_back(std::move(task));
+    }
+    g_aux_cv.notify_one();
+}
+
+void stop_aux_worker() {
+    if (!g_aux_worker.joinable())
+        return;
+    {
+        std::lock_guard lock(g_aux_mu);
+        g_aux_worker.request_stop();
+        g_aux_queue.clear();
+    }
+    g_aux_cv.notify_all();
+    g_aux_worker.join();
+}
 
 // Curves/policy hot updates run off the UI thread because stopping a sampler
 // may have to wait for a blocking nvidia-smi query. Only the newest queued
@@ -259,28 +346,106 @@ std::wstring read_bios_string(const wchar_t* name) {
 
 // ---- autostart scheduled task --------------------------------------------
 
-bool run_hidden(const std::wstring& cmd, DWORD timeout_ms) {
+std::wstring system_tool_path(const wchar_t* name) {
+    wchar_t dir[MAX_PATH]{};
+    const UINT n = ::GetSystemDirectoryW(dir, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH)
+        return name;
+    return std::wstring(dir, n) + L"\\" + name;
+}
+
+std::wstring oem_to_wide(const std::string& raw) {
+    if (raw.empty())
+        return {};
+    const int n = ::MultiByteToWideChar(CP_OEMCP, 0, raw.data(), static_cast<int>(raw.size()),
+                                        nullptr, 0);
+    if (n <= 0)
+        return {};
+    std::wstring w(static_cast<size_t>(n), L'\0');
+    ::MultiByteToWideChar(CP_OEMCP, 0, raw.data(), static_cast<int>(raw.size()), w.data(), n);
+    return w;
+}
+
+// Runs a helper process hidden with a hard timeout. The command line's first
+// token must already be an absolute path (system_tool_path) so CreateProcess
+// never searches the application directory first. On timeout the process is
+// terminated and awaited, so callers never race a half-finished task-store
+// update.
+bool run_hidden(const std::wstring& cmd, DWORD timeout_ms, std::wstring* output = nullptr) {
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE read_pipe = nullptr;
+    HANDLE write_pipe = nullptr;
+    const bool have_pipe = ::CreatePipe(&read_pipe, &write_pipe, &sa, 0) != FALSE;
+    if (have_pipe)
+        ::SetHandleInformation(read_pipe, HANDLE_FLAG_INHERIT, 0);
+
     STARTUPINFOW si{};
     si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.dwFlags = STARTF_USESHOWWINDOW | (have_pipe ? STARTF_USESTDHANDLES : 0);
     si.wShowWindow = SW_HIDE;
+    if (have_pipe) {
+        si.hStdOutput = write_pipe;
+        si.hStdError = write_pipe;
+    }
     PROCESS_INFORMATION pi{};
     std::wstring line = cmd;
-    if (!::CreateProcessW(nullptr, line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
-                          nullptr, &si, &pi))
+    const BOOL created = ::CreateProcessW(nullptr, line.data(), nullptr, nullptr,
+                                          have_pipe ? TRUE : FALSE, CREATE_NO_WINDOW, nullptr,
+                                          nullptr, &si, &pi);
+    if (write_pipe)
+        ::CloseHandle(write_pipe);
+    if (!created) {
+        if (read_pipe)
+            ::CloseHandle(read_pipe);
         return false;
+    }
     const DWORD wait = ::WaitForSingleObject(pi.hProcess, timeout_ms);
-    if (wait == WAIT_TIMEOUT)
+    const bool timed_out = wait == WAIT_TIMEOUT;
+    if (timed_out) {
         ::TerminateProcess(pi.hProcess, 1);
+        // TerminateProcess is asynchronous; wait for teardown before reading the
+        // exit code and reporting the outcome.
+        ::WaitForSingleObject(pi.hProcess, 2000);
+    }
+    if (read_pipe) {
+        std::string raw;
+        char buf[512];
+        DWORD got = 0;
+        while (::ReadFile(read_pipe, buf, sizeof(buf), &got, nullptr) && got > 0)
+            raw.append(buf, got);
+        ::CloseHandle(read_pipe);
+        if (output)
+            *output = oem_to_wide(raw);
+    }
     DWORD code = 1;
     ::GetExitCodeProcess(pi.hProcess, &code);
     ::CloseHandle(pi.hThread);
     ::CloseHandle(pi.hProcess);
-    return wait != WAIT_TIMEOUT && code == 0;
+    return !timed_out && code == 0;
 }
 
-bool autostart_query() {
-    return run_hidden(L"schtasks.exe /Query /TN \"" + std::wstring(kTaskName) + L"\"", 5000);
+TaskState autostart_query_state(std::wstring* detail = nullptr) {
+    std::wstring out;
+    const bool ok = run_hidden(L"\"" + system_tool_path(L"schtasks.exe") + L"\" /Query /TN \"" +
+                                   std::wstring(kTaskName) + L"\"",
+                               5000, &out);
+    if (ok)
+        return TaskState::Exists;
+    std::wstring lower = out;
+    for (wchar_t& c : lower)
+        c = static_cast<wchar_t>(::towlower(c));
+    static const wchar_t* const kNotFoundTokens[] = {
+        L"cannot find the file specified", L"系统找不到指定的文件", L"找不到指定的文件",
+        L"does not exist", L"不存在"};
+    for (const wchar_t* token : kNotFoundTokens) {
+        if (lower.find(token) != std::wstring::npos)
+            return TaskState::NotFound;
+    }
+    if (detail)
+        *detail = out;
+    return TaskState::Error;
 }
 
 std::wstring xml_escape(const std::wstring& in) {
@@ -310,14 +475,18 @@ std::wstring xml_escape(const std::wstring& in) {
     return out;
 }
 
-bool autostart_set(bool on) {
+bool autostart_set(bool on, std::wstring* detail = nullptr) {
     if (!on) {
-        // Nothing to remove is a success; a failed delete must not be reported
-        // as "off" (the task would silently come back at next logon).
-        if (!autostart_query())
+        // Nothing to remove is a success; a failed query or delete must not be
+        // reported as "off" (the task would silently come back at next logon).
+        const TaskState state = autostart_query_state(detail);
+        if (state == TaskState::NotFound)
             return true;
-        return run_hidden(L"schtasks.exe /Delete /TN \"" + std::wstring(kTaskName) + L"\" /F",
-                          5000);
+        if (state == TaskState::Error)
+            return false;
+        return run_hidden(L"\"" + system_tool_path(L"schtasks.exe") + L"\" /Delete /TN \"" +
+                              std::wstring(kTaskName) + L"\" /F",
+                          5000, detail);
     }
 
     // Run as the current user with the highest available level: an administrator
@@ -357,7 +526,8 @@ bool autostart_set(bool on) {
         L"    <Priority>7</Priority>\n"
         L"  </Settings>\n"
         L"  <Actions Context=\"Author\"><Exec><Command>" +
-        xml_escape(g_exe_path) + L"</Command><Arguments>/autostart</Arguments></Exec></Actions>\n"
+        xml_escape(g_exe_path) + L"</Command><Arguments>/autostart</Arguments><WorkingDirectory>" +
+        xml_escape(cfc::exe_dir().wstring()) + L"</WorkingDirectory></Exec></Actions>\n"
         L"</Task>\n";
 
     const auto path = cfc::data_dir() / L"autostart.xml";
@@ -369,12 +539,59 @@ bool autostart_set(bool on) {
     std::fwrite(xml.c_str(), sizeof(wchar_t), xml.size(), f);
     std::fclose(f);
 
-    const bool ok = run_hidden(L"schtasks.exe /Create /TN \"" + std::wstring(kTaskName) +
-                                   L"\" /XML \"" + path.wstring() + L"\" /F",
-                               15000);
+    const bool ok = run_hidden(L"\"" + system_tool_path(L"schtasks.exe") + L"\" /Create /TN \"" +
+                                   std::wstring(kTaskName) + L"\" /XML \"" + path.wstring() +
+                                   L"\" /F",
+                               15000, detail);
     std::error_code ec;
     std::filesystem::remove(path, ec);
     return ok;
+}
+
+void queue_autostart_query() {
+    queue_aux_task([] {
+        auto* r = new AuxResult;
+        r->kind = AuxKind::AutostartQuery;
+        std::wstring detail;
+        r->query_state = autostart_query_state(&detail);
+        r->why = cfc::to_utf8(detail);
+        post_aux_result(r);
+    });
+}
+
+void queue_autostart_set(bool on) {
+    if (g_autostart_busy)
+        return;
+    g_autostart_busy = true;
+    queue_aux_task([on] {
+        auto* r = new AuxResult;
+        r->kind = AuxKind::AutostartSet;
+        r->on = on;
+        std::wstring detail;
+        r->ok = autostart_set(on, &detail);
+        r->why = cfc::to_utf8(detail);
+        post_aux_result(r);
+    });
+}
+
+void queue_pcie_set(bool on, int phase, bool from_toggle) {
+    if (from_toggle) {
+        if (g_pcie_busy)
+            return;
+        g_pcie_busy = true;
+    }
+    const std::string cfg_path = cfc::to_utf8(g_config_path);
+    queue_aux_task([on, phase, from_toggle, cfg_path] {
+        auto* r = new AuxResult;
+        r->kind = AuxKind::PcieSet;
+        r->on = on;
+        r->pcie_phase = phase;
+        r->from_toggle = from_toggle;
+        r->ok = cfc::power::set_pcie_saving(on, &r->why);
+        if (from_toggle && r->ok)
+            r->config_ok = cfc::update_config_flag(cfg_path, "pcie_saving", on);
+        post_aux_result(r);
+    });
 }
 
 // ---- layout --------------------------------------------------------------
@@ -620,6 +837,8 @@ void paint(HDC dc, const RECT& rc) {
     std::wstring footer;
     if (g_error) {
         footer = L"错误：" + g_error_text;
+    } else if (!g_notice_text.empty()) {
+        footer = L"提示：" + g_notice_text;
     } else {
         const std::wstring backend = cfc::to_utf16(g_engine.backend());
         const std::wstring temp = cfc::to_utf16(g_engine.temp_source());
@@ -638,7 +857,9 @@ void paint(HDC dc, const RECT& rc) {
             footer += L" · 已暂停";
     }
     draw_text(dc, footer, g_layout.footer, g_font_small,
-              g_error || write_error ? kRed : kMuted,
+              g_error || write_error ? kRed
+              : !g_notice_text.empty() ? kOrange
+                                       : kMuted,
               DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
 
     const std::wstring signature = std::wstring(L"浮生如梦三千 · v") + kAppVersion;
@@ -910,7 +1131,13 @@ void on_engine_op_done(HWND hwnd) {
             g_paused = false;
             g_error = false;
             g_error_text.clear();
+            g_notice_text.clear();
             sync_curve_ui_settings(hwnd, g_engine.curves());
+            const std::string curve_warning = g_engine.curve_warning();
+            if (!curve_warning.empty()) {
+                cfc::logf("curve.toml migration warning: {}", curve_warning);
+                tray_balloon(hwnd, kAppName, cfc::to_utf16(curve_warning).c_str());
+            }
             // Restore the PCIe power saving switch if it was on last time. Wait
             // 30 s after the program starts so a power plan written by BIOS or
             // Control Center at logon cannot overwrite it afterwards; the switch
@@ -948,15 +1175,21 @@ void on_engine_op_done(HWND hwnd) {
             g_error = true;
             g_error_text = L"暂停时交还 EC 自动控制失败，请检查风扇状态后重新加载或退出。";
         } else if (unconfirmed) {
-            g_paused = false;
-            g_error = true;
-            g_error_text =
-                L"暂停时交还 EC 自动控制未确认（EC 已接受指令，但读回仍是手动占空比）。"
-                L"请检查风扇状态后重新加载或退出。";
+            // The EC accepted the hand-back sequence; the read-back just could
+            // not confirm it. Pausing is a deliberate user action, so honour the
+            // paused state and surface a non-blocking yellow notice instead of
+            // locking the UI in a red error state.
+            g_paused = true;
+            g_error = false;
+            g_error_text.clear();
+            g_notice_text =
+                L"已暂停；交还 EC 自动控制未确认（EC 已接受指令，但读回仍是手动占空比）。"
+                L"请检查风扇状态，必要时重新加载或退出。";
         } else {
             g_paused = true;
             g_error = false;
             g_error_text.clear();
+            g_notice_text.clear();
         }
         g_stop_for_fault = false;
     }
@@ -994,6 +1227,8 @@ void sync_curve_ui_settings(HWND hwnd, const cfc::Curves& curves) {
     if (!curves.force_cooling.enabled) {
         g_force_cooling_persist_pending = false;
         g_force_cooling_retry_at = 0;
+        g_force_cooling_retry_count = 0;
+        g_force_cooling_finished_latch = false;
     }
     if (g_display)
         g_display->configure(curves);
@@ -1131,11 +1366,16 @@ void reload_config(HWND hwnd) {
 // cached temperatures and current fan duties in place, and perform the join
 // that may wait on a sensor query on the worker thread rather than the UI.
 void apply_curve_settings(HWND hwnd, const cfc::Curves& curves) {
+    // While a Force Cooling completion is latched off, never re-arm it from a
+    // stale enabled=true (e.g. an old copy written by the curve editor).
+    cfc::Curves next = curves;
+    if (g_force_cooling_finished_latch && next.force_cooling.enabled)
+        next.force_cooling.enabled = false;
     if (g_engine_busy) {
         // A start/stop is in flight; remember that the saved file is newer than
         // what the running engine may have loaded and resync on completion.
         g_curve_settings_during_op = true;
-        sync_curve_ui_settings(hwnd, curves);
+        sync_curve_ui_settings(hwnd, next);
         return;
     }
     if (!g_engine.running()) {
@@ -1143,11 +1383,12 @@ void apply_curve_settings(HWND hwnd, const cfc::Curves& curves) {
         return;
     }
     ensure_curve_update_worker();
-    const bool rearm_force = curves.force_cooling.enabled && !g_force_cooling_enabled;
-    sync_curve_ui_settings(hwnd, curves);
+    const bool rearm_force =
+        next.force_cooling.enabled && !g_force_cooling_enabled && !g_force_cooling_finished_latch;
+    sync_curve_ui_settings(hwnd, next);
     {
         std::lock_guard lock(g_curve_update_mu);
-        g_curve_update_request = PendingCurveUpdate{curves, rearm_force};
+        g_curve_update_request = PendingCurveUpdate{next, rearm_force};
         ++g_curve_update_request_gen;
         g_curve_update_result_ready = false;
     }
@@ -1158,19 +1399,49 @@ void apply_curve_settings(HWND hwnd, const cfc::Curves& curves) {
 // active run cooled down or was cancelled immediately because both readings
 // were already below target. Turn the persisted switch off so it stays off
 // after reload; the running Control already keeps its completed latch.
+constexpr int kForceCoolingPersistMaxAttempts = 5;
+
 void persist_finished_force_cooling(HWND hwnd) {
-    if (!g_force_cooling_enabled)
+    if (g_force_cooling_enabled) {
+        if (!g_force_cooling_persist_pending) {
+            const auto snap = g_engine.snapshot();
+            if (!snap.policy.force_cooling_finished)
+                return;
+            // Auto-finished: flip the displayed switch off immediately so it can
+            // never be re-armed by a stale copy, then persist the change.
+            g_force_cooling_enabled = false;
+            g_force_cooling_finished_latch = true;
+            g_force_cooling_persist_pending = true;
+            g_force_cooling_retry_count = 0;
+            g_force_cooling_retry_at = 0;
+            ::InvalidateRect(hwnd, nullptr, FALSE);
+        }
+    } else if (!g_force_cooling_persist_pending) {
         return;
-    const auto snap = g_engine.snapshot();
-    if (!g_force_cooling_persist_pending && !snap.policy.force_cooling_finished)
+    }
+    // While the modal curve editor is open its in-memory copy still says
+    // enabled=true; writing now would just be overwritten when the user saves.
+    // The completion stays latched in memory and is reconciled after it closes.
+    if (g_curve_editor_open)
         return;
     const ULONGLONG now = ::GetTickCount64();
-    if (g_force_cooling_persist_pending && now < g_force_cooling_retry_at)
+    if (now < g_force_cooling_retry_at)
         return;
     const auto fail_retry = [&](const char* message) {
+        ++g_force_cooling_retry_count;
+        if (g_force_cooling_retry_count >= kForceCoolingPersistMaxAttempts) {
+            g_force_cooling_persist_pending = false;
+            g_force_cooling_retry_at = 0;
+            cfc::errorf("{}; giving up after {} attempts", message,
+                        g_force_cooling_retry_count);
+            tray_balloon(hwnd, kAppName,
+                         L"强制冷却已完成，但无法写入 curve.toml；重启后开关状态可能仍显示为开启。");
+            return;
+        }
         g_force_cooling_persist_pending = true;
         g_force_cooling_retry_at = now + 5000;
-        cfc::errorf("{}; retrying in 5 s", message);
+        cfc::errorf("{}; retry {}/{} in 5 s", message, g_force_cooling_retry_count,
+                    kForceCoolingPersistMaxAttempts);
     };
     auto curves = cfc::load_curves(cfc::to_utf8(g_curve_path));
     if (!curves) {
@@ -1187,6 +1458,8 @@ void persist_finished_force_cooling(HWND hwnd) {
     g_force_cooling_enabled = false;
     g_force_cooling_persist_pending = false;
     g_force_cooling_retry_at = 0;
+    g_force_cooling_retry_count = 0;
+    g_force_cooling_finished_latch = false;
     cfc::log("Force Cooling finished/cancelled: CPU and GPU are both below target");
     ::InvalidateRect(hwnd, nullptr, FALSE);
 }
@@ -1218,17 +1491,12 @@ void poll_control_fault(HWND hwnd) {
 // Southbridge / SSD cooling: switch the active power plan's PCIe link state
 // power management to maximum savings (and bounce the plan so it applies).
 void toggle_pcie_saving(HWND hwnd) {
-    const bool on = !cfc::power::pcie_saving_active();
-    std::string why;
-    if (!cfc::power::set_pcie_saving(on, &why)) {
-        const std::wstring message = L"无法修改电源计划：\r\n" + cfc::to_utf16(why);
-        ::MessageBoxW(hwnd, message.c_str(), kAppName, MB_ICONERROR | MB_OK);
+    if (g_pcie_busy)
         return;
-    }
-    g_pcie_wanted = on;
-    g_pcie_restore_scheduled = true;
-    cfc::update_config_flag(cfc::to_utf8(g_config_path), "pcie_saving", on);
-    ::InvalidateRect(hwnd, nullptr, FALSE);
+    // The power-plan change bounces the plan (Sleep 150 ms) and writes
+    // config.toml; run it on the helper worker so the UI never blocks.
+    queue_pcie_set(!cfc::power::pcie_saving_active(), 0, true);
+    (void)hwnd;
 }
 
 // Writes one [general] key and restarts the engine so the new backend or
@@ -1269,11 +1537,21 @@ void toggle_policy(HWND hwnd, bool assist) {
     }
     if (assist)
         curves->fan_assist.enabled = !curves->fan_assist.enabled;
-    else
+    else {
         // Force Cooling can be auto-finished in the UI before a new manual
         // request: base the next state on the displayed switch, not on a
         // potentially stale persisted value.
-        curves->force_cooling.enabled = !g_force_cooling_enabled;
+        const bool turn_on = !g_force_cooling_enabled;
+        curves->force_cooling.enabled = turn_on;
+        if (turn_on) {
+            // An explicit new request supersedes any pending completion
+            // persistence so the fresh enabled=true is not stripped afterwards.
+            g_force_cooling_finished_latch = false;
+            g_force_cooling_persist_pending = false;
+            g_force_cooling_retry_count = 0;
+            g_force_cooling_retry_at = 0;
+        }
+    }
     if (!cfc::save_curves(cfc::to_utf8(g_curve_path), *curves)) {
         ::MessageBoxW(hwnd, L"无法写入 curve.toml。", kAppName, MB_ICONERROR | MB_OK);
         return;
@@ -1287,19 +1565,71 @@ void open_config_dir(HWND hwnd) {
 }
 
 void toggle_autostart(HWND hwnd, bool on) {
-    if (!autostart_set(on)) {
-        ::MessageBoxW(hwnd, L"无法更新开机自启计划任务。\n请确认以管理员身份运行。", kAppName,
-                      MB_ICONERROR | MB_OK);
-        g_autostart = autostart_query();
-    } else {
-        g_autostart = on;
-    }
+    // schtasks can block for seconds; run off the UI thread and report back
+    // through WM_AUX_DONE.
+    queue_autostart_set(on);
     (void)hwnd;
+}
+
+void handle_aux_result(HWND hwnd, AuxResult* raw) {
+    std::unique_ptr<AuxResult> r(raw);
+    switch (r->kind) {
+    case AuxKind::AutostartQuery:
+        if (r->query_state == TaskState::Exists)
+            g_autostart = true;
+        else if (r->query_state == TaskState::NotFound)
+            g_autostart = false;
+        else
+            cfc::errorf("autostart query failed: {}", r->why);
+        ::InvalidateRect(hwnd, nullptr, FALSE);
+        break;
+    case AuxKind::AutostartSet:
+        g_autostart_busy = false;
+        if (r->ok) {
+            g_autostart = r->on;
+        } else {
+            ::MessageBoxW(hwnd, L"无法更新开机自启计划任务。\n请确认以管理员身份运行。", kAppName,
+                          MB_ICONERROR | MB_OK);
+            queue_autostart_query();
+        }
+        ::InvalidateRect(hwnd, nullptr, FALSE);
+        break;
+    case AuxKind::PcieSet:
+        if (r->from_toggle)
+            g_pcie_busy = false;
+        if (!r->ok) {
+            if (r->from_toggle) {
+                const std::wstring message =
+                    L"无法修改电源计划：\r\n" + cfc::to_utf16(r->why);
+                ::MessageBoxW(hwnd, message.c_str(), kAppName, MB_ICONERROR | MB_OK);
+            } else if (r->pcie_phase == 30) {
+                cfc::errorf("PCH/disk cooling after startup delay failed: {}", r->why);
+            } else {
+                cfc::errorf("PCH/disk cooling 60 s re-check failed: {}", r->why);
+            }
+            break;
+        }
+        g_pcie_wanted = r->on;
+        g_pcie_restore_scheduled = true;
+        if (r->pcie_phase == 30)
+            cfc::log("PCH/disk cooling applied 30 s after startup");
+        else if (r->pcie_phase == 60)
+            cfc::log("PCH/disk cooling re-applied 60 s after startup");
+        if (r->from_toggle && !r->config_ok) {
+            cfc::errorf("pcie_saving changed but config.toml could not be written");
+            ::MessageBoxW(hwnd,
+                          L"已临时切换电源设置，但无法写入 config.toml，重启软件后设置不会保留。",
+                          kAppName, MB_ICONWARNING | MB_OK);
+        }
+        ::InvalidateRect(hwnd, nullptr, FALSE);
+        break;
+    }
 }
 
 void shutdown_app(HWND hwnd) {
     finish_curve_updates(hwnd);
     stop_curve_update_worker();
+    stop_aux_worker();
     stop_engine_worker();
     g_engine.stop();
     tray_remove(hwnd);
@@ -1318,6 +1648,10 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     if (msg == WM_CURVE_UPDATED) {
         poll_curve_update_result(hwnd);
+        return 0;
+    }
+    if (msg == WM_AUX_DONE) {
+        handle_aux_result(hwnd, reinterpret_cast<AuxResult*>(lp));
         return 0;
     }
     if (msg == WM_ENGINE_DONE) {
@@ -1392,13 +1726,16 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         tray_add(hwnd);
         g_taskbar_created = ::RegisterWindowMessageW(L"TaskbarCreated");
         g_main_window = hwnd;
+        g_aux_hwnd.store(hwnd);
         g_curve_notify_window.store(hwnd);
         g_kbd_hook = ::SetWindowsHookExW(WH_KEYBOARD_LL, low_level_keyboard, nullptr, 0);
         if (!g_kbd_hook)
             cfc::errorf("keyboard hook failed: {}", ::GetLastError());
         update_pause_button(hwnd);
 
-        g_autostart = autostart_query();
+        // Query the scheduled task asynchronously so a slow Task Scheduler
+        // service cannot block window creation / the first paint.
+        queue_autostart_query();
 
         g_display = std::make_unique<cfc::DisplaySensors>();
         ::SetTimer(hwnd, 1, 1000, nullptr);
@@ -1437,13 +1774,8 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == 3) {
             ::KillTimer(hwnd, 3);
-            if (g_pcie_wanted && !cfc::power::pcie_saving_active()) {
-                std::string pcie_why;
-                if (cfc::power::set_pcie_saving(true, &pcie_why))
-                    cfc::log("PCH/disk cooling applied 30 s after startup");
-                else
-                    cfc::errorf("PCH/disk cooling after startup delay failed: {}", pcie_why);
-            }
+            if (g_pcie_wanted && !cfc::power::pcie_saving_active())
+                queue_pcie_set(true, 30, false);
             // One more check a minute after startup, in case another program
             // rewrote the plan between logon and now.
             ::SetTimer(hwnd, 4, 30000, nullptr);
@@ -1451,13 +1783,8 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (wp == 4) {
             ::KillTimer(hwnd, 4);
-            if (g_pcie_wanted && !cfc::power::pcie_saving_active()) {
-                std::string pcie_why;
-                if (cfc::power::set_pcie_saving(true, &pcie_why))
-                    cfc::log("PCH/disk cooling re-applied 60 s after startup");
-                else
-                    cfc::errorf("PCH/disk cooling 60 s re-check failed: {}", pcie_why);
-            }
+            if (g_pcie_wanted && !cfc::power::pcie_saving_active())
+                queue_pcie_set(true, 60, false);
             return 0;
         }
         if (wp == 2) {
@@ -1557,14 +1884,27 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_OPEN:
             open_config_dir(hwnd);
             return 0;
-        case ID_CURVE:
-            if (cfc::show_curve_editor(hwnd, g_inst, g_curve_path)) {
+        case ID_CURVE: {
+            g_curve_editor_open = true;
+            const bool saved = cfc::show_curve_editor(hwnd, g_inst, g_curve_path);
+            g_curve_editor_open = false;
+            // If Force Cooling auto-finished while the modal editor was open, its
+            // stale copy may have just written enabled=true back. Reconcile the
+            // finished state before applying anything to the running engine.
+            if (g_force_cooling_persist_pending || g_force_cooling_finished_latch) {
+                g_force_cooling_persist_pending = true;
+                g_force_cooling_retry_at = 0;
+                g_force_cooling_retry_count = 0;
+                persist_finished_force_cooling(hwnd);
+            }
+            if (saved) {
                 if (auto curves = cfc::load_curves(cfc::to_utf8(g_curve_path)))
                     apply_curve_settings(hwnd, *curves);
                 else
                     reload_config(hwnd);
             }
             return 0;
+        }
         case ID_BACKEND_WMI:
             switch_setting(hwnd, "ec_backend", "wmi");
             return 0;
@@ -1671,6 +2011,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp) { // system is really shutting down: hand the fans back
             finish_curve_updates(hwnd);
             stop_curve_update_worker();
+            stop_aux_worker();
             stop_engine_worker();
             g_engine.stop();
         }
@@ -1679,6 +2020,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DESTROY:
         ::KillTimer(hwnd, 1);
         g_curve_notify_window.store(nullptr);
+        g_aux_hwnd.store(nullptr);
         if (g_kbd_hook) {
             ::UnhookWindowsHookEx(g_kbd_hook);
             g_kbd_hook = nullptr;
@@ -1713,20 +2055,57 @@ bool has_arg(const wchar_t* arg) {
     return found;
 }
 
+std::wstring current_exe_path() {
+    std::wstring buf(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD n =
+            ::GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (n == 0)
+            return {};
+        if (n < buf.size()) {
+            buf.resize(n);
+            return buf;
+        }
+        buf.resize(buf.size() * 2);
+    }
+}
+
+// config.toml lives next to the exe. When that folder is read-only (the
+// program was dropped into Program Files) but has no config yet, fall back to
+// %LOCALAPPDATA%\ClevoFanControl. Main and /probe share this resolution so the
+// probe inspects the same backend and temperature source as the main app.
+std::wstring resolve_config_path() {
+    std::wstring path = (cfc::exe_dir() / L"config.toml").wstring();
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec) && !cfc::dir_writable(cfc::exe_dir()))
+        path = (cfc::data_dir() / L"config.toml").wstring();
+    return path;
+}
+
+struct ScopeExit {
+    std::function<void()> fn;
+    ~ScopeExit() {
+        if (fn)
+            fn();
+    }
+};
+
 // /probe: read every sensor once and report, without touching fan duty. This is
 // the safe first run on a machine whose EC differs from the one the project was
 // verified on: it proves the driver loads, the EC answers and the MSRs read, and
 // it never writes a duty value (after init it explicitly hands both fans back to
 // EC auto, because some backends switch the EC into a manual fan mode on init).
+// It only runs while holding the single-instance mutex, so it can never race a
+// running tray instance over the EC.
 int run_probe() {
-    cfc::init_log(cfc::to_utf8(cfc::data_dir() / L"cfc.log"));
+    // Never share the production cfc.log: init_log rotates files and a second
+    // process rotating cfc.log would split the running instance's log stream.
+    cfc::init_log(cfc::to_utf8(cfc::data_dir() / L"cfc-probe.log"));
+    ScopeExit cleanup{[] {
+        cfc::pch::shutdown();
+        cfc::shutdown_log();
+    }};
     cfc::logf("probe: {} mode", cfc::simulation_mode() ? "simulation" : "hardware");
-
-    if (!cfc::simulation_mode() && !cfc::is_admin()) {
-        // No extra dialog here either: relaunch elevated and let UAC ask.
-        cfc::relaunch_elevated();
-        return 0;
-    }
 
     std::wstring report;
     auto line = [&](const std::wstring& text) {
@@ -1736,7 +2115,7 @@ int run_probe() {
     };
 
     std::string backend = "auto", temp_backend = "auto", cpu_source = "auto";
-    if (auto c = cfc::load_config((cfc::exe_dir() / L"config.toml").string())) {
+    if (auto c = cfc::load_config(cfc::to_utf8(resolve_config_path()))) {
         backend = c->ec_backend;
         temp_backend = c->temp_source;
         cpu_source = c->cpu_temp_source;
@@ -1837,14 +2216,17 @@ int run_probe() {
 
     const bool restored = restore_probe_auto();
     ::MessageBoxW(nullptr, report.c_str(), kAppName, MB_ICONINFORMATION | MB_OK);
-    cfc::pch::shutdown();
-    cfc::shutdown_log();
     return restored ? 0 : 1;
 }
 
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
+    // Restrict implicit DLL resolution to System32 before anything can load a
+    // DLL. This closes the "drop a fake nvml.dll next to cfc.exe" elevation
+    // path, and also covers delay-loaded dependencies of absolute-path DLLs
+    // such as InsydeDCHU.dll.
+    ::SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
     g_inst = inst;
 
     INITCOMMONCONTROLSEX icc{};
@@ -1855,11 +2237,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     const bool sim = has_arg(L"/sim");
     cfc::set_simulation_mode(sim);
     const bool autostart = has_arg(L"/autostart");
+    const bool probe = has_arg(L"/probe");
 
     ::SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-
-    if (has_arg(L"/probe"))
-        return run_probe();
 
     // Requesting elevation directly removes the extra "是否以管理员身份重新启动"
     // dialog this program used to show: double-clicking gives the regular UAC
@@ -1871,23 +2251,56 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
 
     // Simulation is a hardware-free preview and may coexist with one normal
     // hardware instance. Both kinds still have their own single-instance guard.
+    // The lock is taken before /probe as well: a probe running beside the tray
+    // app would open the same EC, hand the fans back to EC auto and leave the
+    // steady-state controller believing it still owns manual duty.
     const wchar_t* window_class = sim ? kSimClassName : kClassName;
-    HANDLE mutex = ::CreateMutexW(nullptr, FALSE, sim ? kSimMutexName : kMutexName);
-    if (mutex && ::GetLastError() == ERROR_ALREADY_EXISTS) {
-        if (HWND existing = ::FindWindowW(window_class, nullptr))
-            ::PostMessageW(existing, WM_SHOW_WINDOW, 0, 0);
-        return 0;
+    HANDLE mutex = nullptr;
+    DWORD mutex_err = ERROR_SUCCESS;
+    const wchar_t* primary_name = sim ? kSimMutexName : kMutexName;
+    const wchar_t* fallback_name = sim ? kSimMutexNameLocal : kMutexNameLocal;
+    mutex = ::CreateMutexW(nullptr, FALSE, primary_name);
+    mutex_err = ::GetLastError();
+    if (!mutex) {
+        // No SeCreateGlobalPrivilege (standard token): fall back to the
+        // session-local name so the app still starts single-instanced.
+        mutex = ::CreateMutexW(nullptr, FALSE, fallback_name);
+        mutex_err = ::GetLastError();
+    }
+    if (mutex && mutex_err == ERROR_ALREADY_EXISTS) {
+        if (probe) {
+            ::MessageBoxW(nullptr,
+                          L"主程序正在运行。为避免抢占风扇控制权，自检已取消；"
+                          L"如需自检请先退出托盘主程序。",
+                          kAppName, MB_ICONWARNING | MB_OK);
+        } else {
+            // The first instance may still be creating its window (e.g. while
+            // starting up); wait briefly for it instead of exiting silently.
+            HWND existing = nullptr;
+            for (int i = 0; i < 30 && !(existing = ::FindWindowW(window_class, nullptr)); ++i)
+                ::Sleep(100);
+            if (existing)
+                ::PostMessageW(existing, WM_SHOW_WINDOW, 0, 0);
+            else
+                ::MessageBoxW(nullptr, L"程序已经在运行（正在启动或最小化到托盘）。", kAppName,
+                              MB_ICONINFORMATION | MB_OK);
+        }
+        if (mutex)
+            ::CloseHandle(mutex);
+        return probe ? 1 : 0;
     }
 
-    g_exe_path = (cfc::exe_dir() / L"cfc.exe").wstring();
+    if (probe) {
+        const int rc = run_probe();
+        if (mutex)
+            ::CloseHandle(mutex);
+        return rc;
+    }
 
-    // config.toml lives next to the exe. When that folder is read-only (the
-    // program was dropped into Program Files) but has no config yet, fall back to
-    // %LOCALAPPDATA%\ClevoFanControl so the app can still create its default.
-    g_config_path = (cfc::exe_dir() / L"config.toml").wstring();
-    std::error_code config_ec;
-    if (!std::filesystem::exists(g_config_path, config_ec) && !cfc::dir_writable(cfc::exe_dir()))
-        g_config_path = (cfc::data_dir() / L"config.toml").wstring();
+    g_exe_path = current_exe_path();
+    if (g_exe_path.empty())
+        g_exe_path = (cfc::exe_dir() / L"cfc.exe").wstring();
+    g_config_path = resolve_config_path();
     g_curve_path = (std::filesystem::path(g_config_path).parent_path() / L"curve.toml").wstring();
 
     cfc::init_log(cfc::to_utf8(cfc::data_dir() / L"cfc.log"));
@@ -1899,6 +2312,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
         HDC screen = ::GetDC(nullptr);
         g_scale = ::GetDeviceCaps(screen, LOGPIXELSX) / 96.0f;
         ::ReleaseDC(nullptr, screen);
+        // Keep the fixed main-window layout inside the work area even on
+        // 1366x768 @ 150% (client height 456 DIP plus caption/borders).
+        RECT work{};
+        if (::SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0)) {
+            const float by_h = (work.bottom - work.top - 72) /
+                               static_cast<float>(280 + card_height_dip());
+            const float by_w = (work.right - work.left - 40) / 600.0f;
+            if (by_h > 0.5f && g_scale > by_h)
+                g_scale = by_h;
+            if (by_w > 0.5f && g_scale > by_w)
+                g_scale = by_w;
+        }
     }
 
     g_icon = static_cast<HICON>(
@@ -1927,6 +2352,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     if (!hwnd) {
         ::MessageBoxW(nullptr, L"无法创建主窗口。", kAppName, MB_ICONERROR | MB_OK);
         cfc::shutdown_log();
+        if (mutex)
+            ::CloseHandle(mutex);
         return 1;
     }
 
@@ -1943,6 +2370,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     }
 
     stop_curve_update_worker();
+    stop_aux_worker();
     stop_engine_worker();
     g_engine.stop();
     if (g_display)

@@ -3,6 +3,7 @@
 #include "control.hpp"
 #include "display_sensors.hpp"
 #include "ec_timeout.hpp"
+#include "engine.hpp"
 #include "log.hpp"
 #include "sensors_timeout.hpp"
 
@@ -14,6 +15,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1024,13 +1026,6 @@ void test_timed_ec_bounds_blocked_calls() {
     check(result == cfc::kEcTimeout && elapsed >= std::chrono::milliseconds(60) &&
               elapsed < std::chrono::milliseconds(900) && timed->unresponsive(),
           "a blocked EC write returns kEcTimeout at its deadline and marks the backend unresponsive");
-    const auto retry_started = Clock::now();
-    const int auto_result = timed->set_auto(1);
-    const auto retry_elapsed =
-        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - retry_started);
-    check(auto_result == cfc::kEcTimeout && retry_elapsed < std::chrono::milliseconds(200) &&
-              shared->auto_calls.load() == 0,
-          "an unresponsive backend rejects later auto calls immediately without waiting again");
     std::weak_ptr<BlockingEc::Shared> observed = shared;
     const auto destroy_started = Clock::now();
     timed.reset();
@@ -1043,6 +1038,28 @@ void test_timed_ec_bounds_blocked_calls() {
     shared.reset();
     const bool released = wait_until([&] { return observed.expired(); }, 1800ms);
     check(released, "the detached I/O worker releases its backend after the stuck call eventually returns");
+}
+
+// H-03 regression: set_auto is the safety hand-back and must not be refused by
+// the unresponsive latch. Once the stuck native call finally returns, the
+// queued set_auto request is delivered to the backend instead of failing fast.
+void test_set_auto_bypasses_unresponsive_latch() {
+    auto shared = std::make_shared<BlockingEc::Shared>();
+    auto timed = cfc::make_timed_ec(std::make_unique<BlockingEc>(shared),
+                                    std::chrono::milliseconds(80));
+    const int result = timed->set_speed(1, 50);
+    check(result == cfc::kEcTimeout && timed->unresponsive() &&
+              shared->auto_calls.load() == 0,
+          "a blocked write marks the backend unresponsive before the auto hand-back");
+    shared->release = true;
+    shared->cv.notify_all();
+    const auto auto_started = Clock::now();
+    const int auto_result = timed->set_auto(1);
+    const auto auto_elapsed =
+        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - auto_started);
+    check(auto_result == 0 && shared->auto_calls.load() == 1 &&
+              auto_elapsed < std::chrono::milliseconds(2000),
+          "set_auto bypasses the unresponsive latch and reaches the backend after the stuck call returns");
 }
 
 void test_control_latches_ec_timeout_without_hanging() {
@@ -1069,13 +1086,14 @@ void test_control_latches_ec_timeout_without_hanging() {
         std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - stop_started);
     check(stop_elapsed < std::chrono::milliseconds(1200),
           "Control::stop returns promptly even while the underlying EC call is stuck");
-    const auto auto_started = Clock::now();
-    check(timed->set_auto(1) == cfc::kEcTimeout &&
-              std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - auto_started) <
-                  std::chrono::milliseconds(200),
-          "auto recovery on the unresponsive backend fails fast for the Engine/UI to report");
+    // Emergency hand-back bypasses the latch; releasing the stuck call lets the
+    // queued set_auto reach the backend so the Engine/UI can report a confirmed
+    // or failed hand-back instead of giving up without trying.
     shared->release = true;
     shared->cv.notify_all();
+    const int auto_result = timed->set_auto(1);
+    check(auto_result == 0 && shared->auto_calls.load() >= 1,
+          "auto recovery bypasses the unresponsive latch and is delivered once the stuck call returns");
 }
 
 void test_timed_sensors_bounds_hung_msr_or_nvml_call() {
@@ -1373,6 +1391,174 @@ void test_unknown_gpu_utilization_is_not_treated_as_idle() {
     control.stop();
 }
 
+class EngineFakeEc final : public cfc::IEc {
+public:
+    bool init(std::string*) override { return true; }
+    int set_speed(int fan, int) override {
+        if (fan == 1 || fan == 2)
+            speed_writes.fetch_add(1);
+        return 0;
+    }
+    int set_auto(int) override {
+        auto_calls.fetch_add(1);
+        return 0;
+    }
+    bool read_rpms(int* fan1_rpm, int* fan2_rpm) override {
+        if (!fan1_rpm || !fan2_rpm)
+            return false;
+        *fan1_rpm = 1000;
+        *fan2_rpm = 1100;
+        return true;
+    }
+    const char* backend() const override { return "fake-engine"; }
+    std::atomic<int> speed_writes{0};
+    std::atomic<int> auto_calls{0};
+};
+
+class EngineFakeSensors final : public cfc::ISensors {
+public:
+    bool open(std::string*) override { return true; }
+    std::optional<int> cpu_temp_c() override {
+        if (fail_cpu.load())
+            return std::nullopt;
+        return temp.load();
+    }
+    std::optional<std::uint64_t> cpu_energy_uj() override { return std::nullopt; }
+    bool gpu_present() const override { return false; }
+    cfc::QueryStatus gpu_meter(cfc::GpuMeter*) override { return cfc::QueryStatus::Failed; }
+    cfc::QueryStatus gpu_clients(const std::vector<std::string>&,
+                                 cfc::GpuProcList*) override {
+        return cfc::QueryStatus::Failed;
+    }
+    std::string temp_source_name() const override { return "FAKE"; }
+    std::atomic<int> temp{50};
+    std::atomic<bool> fail_cpu{false};
+};
+
+// T-02 regression: once Control has latched a sensor fault, Engine::update_curves
+// must return false with an error instead of restarting dead worker threads and
+// reporting success while no fan duty is written.
+void test_engine_rejects_hot_update_after_fault_latch() {
+    const auto base = std::filesystem::temp_directory_path() / "cfc_control_tests" / "engine";
+    std::error_code ec;
+    std::filesystem::remove_all(base, ec);
+    std::filesystem::create_directories(base, ec);
+    const std::string config_path = (base / "config.toml").string();
+    auto curves = cfc::default_curves();
+    curves.interval_sec = 1;
+    curves.show_rpm = false;
+    curves.show_power = false;
+    check(cfc::save_curves((base / "curve.toml").string(), curves),
+          "engine fixture writes curve.toml");
+
+    auto fake_ec = std::make_shared<EngineFakeEc>();
+    auto fake_sensors = std::make_shared<EngineFakeSensors>();
+    cfc::set_backend_factories(
+        [fake_ec](const std::string&) -> std::shared_ptr<cfc::IEc> { return fake_ec; },
+        [fake_sensors](const std::string&, const std::string&)
+            -> std::shared_ptr<cfc::ISensors> { return fake_sensors; });
+    cfc::Engine engine;
+    std::string err;
+    const bool started = engine.start(config_path, &err);
+    check(started, "engine starts through injected backend factories");
+    if (started) {
+        const bool sampled = wait_until(
+            [&] { return engine.snapshot().fans[0].temp == 50; }, 2500ms);
+        check(sampled, "engine samples the injected CPU temperature");
+        std::string update_err;
+        check(engine.update_curves(curves, &update_err) && update_err.empty(),
+              "healthy engine accepts a hot curve update");
+        fake_sensors->fail_cpu = true;
+        const bool faulted = wait_until(
+            [&] { return engine.snapshot().cpu_temp_fault; }, 6500ms);
+        check(faulted, "repeated CPU temperature failures latch the Control fault");
+        fake_sensors->fail_cpu = false;
+        const auto writes_before = fake_ec->speed_writes.load();
+        std::string hot_err;
+        const bool hot = engine.update_curves(curves, &hot_err);
+        check(!hot && !hot_err.empty() && engine.running() &&
+                  engine.snapshot().cpu_temp_fault,
+              "fault-latched engine rejects curve hot updates with an error instead of false success");
+        std::this_thread::sleep_for(350ms);
+        check(fake_ec->speed_writes.load() == writes_before,
+              "rejected hot update never restarts the halted fan threads");
+        engine.stop();
+    }
+    cfc::set_backend_factories({}, {});
+    std::filesystem::remove_all(base, ec);
+}
+
+class ThrowingEc final : public cfc::IEc {
+public:
+    bool init(std::string*) override { return true; }
+    int set_speed(int, int) override {
+        if (throw_next.exchange(false))
+            throw std::runtime_error("injected backend exception");
+        return 0;
+    }
+    int set_auto(int) override { return 0; }
+    bool read_rpms(int* f1, int* f2) override {
+        if (!f1 || !f2)
+            return false;
+        *f1 = 1000;
+        *f2 = 1100;
+        return true;
+    }
+    const char* backend() const override { return "throwing"; }
+    std::atomic<bool> throw_next{false};
+};
+
+// H-04 regression: an exception escaping the native backend must become an
+// ordinary failed reply; it must not kill the I/O worker or look like a timeout.
+void test_timed_ec_turns_exceptions_into_failed_replies() {
+    auto inner = std::make_unique<ThrowingEc>();
+    ThrowingEc* raw = inner.get();
+    auto timed = cfc::make_timed_ec(std::move(inner), 200ms);
+    raw->throw_next = true;
+    const int first = timed->set_speed(1, 50);
+    const int second = timed->set_speed(1, 50);
+    check(first == -1 && second == 0 && !timed->unresponsive(),
+          "a backend exception becomes a failed reply and later calls still work");
+}
+
+// S-02 regression: safety_temp (and Force Cooling) may reach 100% even when
+// max_speed is configured lower; ordinary curve targets stay capped.
+void test_safety_temperature_bypasses_max_speed() {
+    auto cfg = make_config(200);
+    cfg.cpu.max_speed = 50;
+    cfg.gpu = cfg.cpu;
+    cfg.gpu_cpu_only = cfg.cpu;
+    auto curves = cfc::default_curves();
+    curves.interval_sec = 1;
+    curves.tick_ms = 50;
+    curves.rate_limit = false;
+    curves.show_rpm = false;
+    curves.show_power = false;
+    curves.cpu.safety_temp = 60;
+    curves.gpu.safety_temp = 100;
+    FakeEc ec;
+    FakeSensors sensors;
+    sensors.cpu_temp = 40;
+    // Keep a present, cool dGPU so fan 2 follows the (non-safety) GPU curve;
+    // on CPU-only machines fan 2 legitimately shares the CPU curve and safety.
+    sensors.gpu_is_present = true;
+    sensors.gpu_temp = 40;
+    sensors.gpu_util = 10;
+    cfc::Control control(cfg, ec, sensors, &curves);
+    std::string err;
+    check(control.probe(&err), "probe for safety-temperature cap case");
+    control.start(true);
+    const bool sampled = wait_until(
+        [&] { return control.snapshot().fans[0].temp == 40 && control.snapshot().gpu_mode; },
+        1500ms);
+    check(sampled, "safety-temperature test samples the cool CPU/GPU readings");
+    sensors.cpu_temp = 75;
+    const bool hot = wait_until([&] { return ec.speed(1) == 100; }, 2000ms);
+    check(hot && ec.speed(2) <= 50,
+          "safety temperature forces 100% even when max_speed is 50%, while the cool fan stays capped");
+    control.stop();
+}
+
 } // namespace
 
 int main() {
@@ -1400,6 +1586,7 @@ int main() {
     test_gpu_temperature_fault_and_restore_failure_are_reported();
     test_gpu_idle_pause_does_not_count_as_failure();
     test_timed_ec_bounds_blocked_calls();
+    test_set_auto_bypasses_unresponsive_latch();
     test_control_latches_ec_timeout_without_hanging();
     test_timed_sensors_bounds_hung_msr_or_nvml_call();
     test_timed_sensors_forward_gpu_readings();
@@ -1409,6 +1596,9 @@ int main() {
     test_fan_assist_raises_auxiliary_fan_only();
     test_display_worker_is_visible_only();
     test_display_configure_ignores_non_display_changes();
+    test_engine_rejects_hot_update_after_fault_latch();
+    test_timed_ec_turns_exceptions_into_failed_replies();
+    test_safety_temperature_bypasses_max_speed();
 
     std::printf("\n%s (%d failure%s)\n", g_failures == 0 ? "PASS" : "FAIL", g_failures,
                 g_failures == 1 ? "" : "s");

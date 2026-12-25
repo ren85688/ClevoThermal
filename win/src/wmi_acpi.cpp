@@ -1,6 +1,7 @@
 #include "wmi_acpi.hpp"
 
 #include "log.hpp"
+#include "win_dll.hpp"
 
 #include <windows.h>
 
@@ -47,6 +48,10 @@ struct Supervisor {
     std::condition_variable cv;
     bool request_ready = false;
     bool reply_ready = false;
+    bool in_task = false;
+    std::uint64_t next_id = 0;
+    std::uint64_t task_id = 0;
+    std::uint64_t reply_id = 0;
     std::function<void()> task;
 };
 
@@ -56,19 +61,27 @@ std::once_flag g_supervisor_once;
 void supervisor_worker(std::shared_ptr<Supervisor> state) {
     for (;;) {
         std::function<void()> task;
+        std::uint64_t id = 0;
         {
             std::unique_lock lock(state->mu);
             state->cv.wait(lock, [&] { return state->request_ready; });
             task = std::move(state->task);
+            id = state->task_id;
             state->request_ready = false;
+            state->in_task = true;
         }
         try {
             task();
         } catch (...) {
-            errorf("WMI supervisor task threw an exception");
+            try {
+                errorf("WMI supervisor task threw an exception");
+            } catch (...) {
+            }
         }
         {
             std::lock_guard lock(state->mu);
+            state->in_task = false;
+            state->reply_id = id;
             state->reply_ready = true;
         }
         state->cv.notify_all();
@@ -92,17 +105,19 @@ bool invoke(std::function<void()> task) {
     if (g_unresponsive.load(std::memory_order_acquire))
         return false;
     std::unique_lock lock(state->mu);
+    const std::uint64_t id = ++state->next_id;
     state->task = std::move(task);
+    state->task_id = id;
     state->request_ready = true;
     state->reply_ready = false;
     state->cv.notify_all();
     const bool answered = state->cv.wait_for(lock, kNativeTimeout, [&] {
-        return state->reply_ready;
+        return state->reply_ready && state->reply_id == id;
     });
     if (!answered) {
         if (!g_unresponsive.exchange(true, std::memory_order_acq_rel))
             errorf("ACPI WMI operation timed out after {} ms; hardware fan state is uncertain, "
-                   "all further WMI calls are refused",
+                   "further WMI calls are refused until a reload confirms the worker is idle",
                    kNativeTimeout.count());
         g_available.store(false, std::memory_order_release);
         return false;
@@ -126,12 +141,9 @@ bool ensure(std::string* err) {
     if (!g_lib) {
         g_error = "advapi32 不可用";
     } else {
-        g_open = reinterpret_cast<pfn_open>(reinterpret_cast<void (*)()>(
-            ::GetProcAddress(g_lib, "WmiOpenBlock")));
-        g_exec = reinterpret_cast<pfn_exec>(reinterpret_cast<void (*)()>(
-            ::GetProcAddress(g_lib, "WmiExecuteMethodW")));
-        g_close = reinterpret_cast<pfn_close>(reinterpret_cast<void (*)()>(
-            ::GetProcAddress(g_lib, "WmiCloseBlock")));
+        g_open = cfc::dll_symbol<pfn_open>(g_lib, "WmiOpenBlock");
+        g_exec = cfc::dll_symbol<pfn_exec>(g_lib, "WmiExecuteMethodW");
+        g_close = cfc::dll_symbol<pfn_close>(g_lib, "WmiCloseBlock");
         if (!g_open || !g_exec || !g_close)
             g_error = "advapi32 缺少 WMI 入口";
     }
@@ -170,10 +182,31 @@ bool call_locked(ULONG method, std::uint32_t arg, std::uint8_t* out, ULONG* out_
 
 } // namespace
 
+bool try_recover_session() {
+    if (!g_unresponsive.load(std::memory_order_acquire))
+        return true;
+    if (!g_supervisor) {
+        g_unresponsive.store(false, std::memory_order_release);
+        return true;
+    }
+    const auto state = g_supervisor;
+    std::lock_guard call_lock(state->caller_mu);
+    {
+        std::unique_lock lock(state->mu);
+        if (state->in_task || state->request_ready)
+            return false; // the timed-out native call is still running
+        g_unresponsive.store(false, std::memory_order_release);
+    }
+    g_available.store(false, std::memory_order_release);
+    log("ACPI WMI backend was previously timed out but its worker is idle again; "
+        "clearing the latch for a fresh probe");
+    return true;
+}
+
 bool open(std::string* err) {
-    if (g_unresponsive.load(std::memory_order_acquire)) {
+    if (g_unresponsive.load(std::memory_order_acquire) && !try_recover_session()) {
         if (err)
-            *err = "ACPI WMI 已进入硬件状态不确定状态（此前调用超时）";
+            *err = "ACPI WMI 仍处于硬件状态不确定状态（此前的原生调用尚未返回；请重启程序后再试）";
         return false;
     }
     struct Result {
@@ -193,7 +226,7 @@ bool open(std::string* err) {
 }
 
 void close() {
-    if (g_unresponsive.load(std::memory_order_acquire))
+    if (g_unresponsive.load(std::memory_order_acquire) && !try_recover_session())
         return;
     struct Result {
         bool ok = false;

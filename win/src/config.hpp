@@ -8,10 +8,12 @@
 
 namespace cfc {
 
-// Per-fan hardware ceiling. The fan target itself comes exclusively from
-// curve.toml; the legacy temperature/power tuning keys are ignored on load.
+// Per-fan duty ceiling for ordinary curve targets and Fan Assist. The fan
+// target itself comes exclusively from curve.toml; the legacy
+// temperature/power tuning keys are ignored on load. Emergency paths
+// (safety_temp forcing 100% and Force Cooling) are not capped by max_speed.
 struct FanLimits {
-    int max_speed = 100; // percent, hard ceiling for curve and Fan Assist targets
+    int max_speed = 100; // percent, ceiling for ordinary curve and Fan Assist targets
 };
 
 // dGPU idle detection, from the [gpu_detect] table.

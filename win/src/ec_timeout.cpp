@@ -2,8 +2,11 @@
 
 #include "log.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
+#include <exception>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -29,12 +32,14 @@ const char* op_name(EcOp op) {
 }
 
 struct Request {
+    std::uint64_t id = 0;
     EcOp op = EcOp::Init;
     int fan = 0;
     int value = 0;
 };
 
 struct Reply {
+    std::uint64_t id = 0;
     bool success = false;
     int code = -1;
     int rpm1 = -1;
@@ -50,30 +55,58 @@ struct State {
     bool request_ready = false;
     bool reply_ready = false;
     bool worker_exited = false;
+    std::uint64_t reply_id = 0;
     Request request{};
     Reply reply{};
     std::atomic<bool> unresponsive{false};
 };
 
+// Runs one request on the worker thread. Any exception thrown by a backend is
+// turned into an ordinary failed reply (and logged) so the worker stays alive:
+// an escaped exception would terminate the thread, lose the reply and make every
+// later call - including the safety set_auto hand-back - wait for its deadline.
 Reply execute(IEc& inner, const Request& request) {
     Reply reply;
-    switch (request.op) {
-    case EcOp::Init:
-        reply.success = inner.init(&reply.error);
-        reply.code = reply.success ? 0 : -1;
-        break;
-    case EcOp::SetSpeed:
-        reply.code = inner.set_speed(request.fan, request.value);
-        reply.success = reply.code == 0;
-        break;
-    case EcOp::SetAuto:
-        reply.code = inner.set_auto(request.fan);
-        reply.success = reply.code == 0;
-        break;
-    case EcOp::ReadRpms:
-        reply.success = inner.read_rpms(&reply.rpm1, &reply.rpm2);
-        reply.code = reply.success ? 0 : -1;
-        break;
+    reply.id = request.id;
+    try {
+        switch (request.op) {
+        case EcOp::Init:
+            reply.success = inner.init(&reply.error);
+            reply.code = reply.success ? 0 : -1;
+            break;
+        case EcOp::SetSpeed:
+            reply.code = inner.set_speed(request.fan, request.value);
+            reply.success = reply.code == 0;
+            break;
+        case EcOp::SetAuto:
+            reply.code = inner.set_auto(request.fan);
+            reply.success = reply.code == 0;
+            break;
+        case EcOp::ReadRpms:
+            reply.success = inner.read_rpms(&reply.rpm1, &reply.rpm2);
+            reply.code = reply.success ? 0 : -1;
+            break;
+        }
+    } catch (const std::exception& e) {
+        reply = {};
+        reply.id = request.id;
+        reply.code = -1;
+        reply.success = false;
+        try {
+            reply.error = std::string("EC operation exception: ") + e.what();
+            errorf("EC {} operation threw an exception: {}", op_name(request.op), e.what());
+        } catch (...) {
+        }
+    } catch (...) {
+        reply = {};
+        reply.id = request.id;
+        reply.code = -1;
+        reply.success = false;
+        try {
+            reply.error = "EC operation threw an unknown exception";
+            errorf("EC {} operation threw an unknown exception", op_name(request.op));
+        } catch (...) {
+        }
     }
     return reply;
 }
@@ -109,10 +142,18 @@ void io_worker(std::shared_ptr<State> state) {
             state->request_ready = false;
             inner = state->inner.get();
         }
-        Reply reply = execute(*inner, request);
+        Reply reply = inner ? execute(*inner, request) : Reply{};
+        if (!inner) {
+            reply.id = request.id;
+            try {
+                reply.error = "EC backend is no longer available";
+            } catch (...) {
+            }
+        }
         {
             std::lock_guard lock(state->mu);
             state->reply = std::move(reply);
+            state->reply_id = request.id;
             state->reply_ready = true;
         }
         state->cv.notify_all();
@@ -122,7 +163,13 @@ void io_worker(std::shared_ptr<State> state) {
 class TimedEc final : public IEc {
 public:
     TimedEc(std::unique_ptr<IEc> inner, std::chrono::milliseconds timeout)
-        : timeout_(timeout) {
+        : timeout_(timeout),
+          // The safety hand-back gets a much longer budget than ordinary
+          // operations so a slow-but-progressing WmiEc::set_auto (bounded by
+          // its own deadline, ~14 s worst case) can finish instead of being cut
+          // off half-way. This is still a hard bound: a truly stuck backend
+          // returns kEcTimeout.
+          auto_timeout_(std::max(timeout, kDefaultEcAutoTimeout)) {
         state_ = std::make_shared<State>();
         backend_ = inner->backend();
         state_->inner = std::move(inner);
@@ -149,7 +196,7 @@ public:
     bool init(std::string* err) override {
         std::lock_guard call_lock(call_mu_);
         Reply reply;
-        if (!transact({EcOp::Init, 0, 0}, reply)) {
+        if (!transact({0, EcOp::Init, 0, 0}, reply, timeout_, false)) {
             if (state_->unresponsive.load(std::memory_order_acquire)) {
                 if (err)
                     *err = "EC 初始化超时；后端可能卡死，硬件状态不确定";
@@ -167,13 +214,20 @@ public:
     int set_speed(int fan, int percent) override {
         std::lock_guard call_lock(call_mu_);
         Reply reply;
-        return transact({EcOp::SetSpeed, fan, percent}, reply) ? reply.code : kEcTimeout;
+        return transact({0, EcOp::SetSpeed, fan, percent}, reply, timeout_, false) ? reply.code
+                                                                                 : kEcTimeout;
     }
 
     int set_auto(int fan) override {
         std::lock_guard call_lock(call_mu_);
         Reply reply;
-        return transact({EcOp::SetAuto, fan, 0}, reply) ? reply.code : kEcTimeout;
+        // Safety hand-back is never refused just because an earlier ordinary
+        // operation timed out. The request is still queued to the same worker
+        // and executes as soon as the stuck inner call (if any) returns; if the
+        // backend is truly hung the dedicated auto budget still bounds the wait.
+        if (!transact({0, EcOp::SetAuto, fan, 0}, reply, auto_timeout_, true))
+            return kEcTimeout;
+        return reply.code;
     }
 
     bool read_rpms(int* fan1_rpm, int* fan2_rpm) override {
@@ -183,7 +237,7 @@ public:
         *fan2_rpm = -1;
         std::lock_guard call_lock(call_mu_);
         Reply reply;
-        if (!transact({EcOp::ReadRpms, 0, 0}, reply))
+        if (!transact({0, EcOp::ReadRpms, 0, 0}, reply, timeout_, false))
             return false;
         *fan1_rpm = reply.rpm1;
         *fan2_rpm = reply.rpm2;
@@ -200,27 +254,35 @@ public:
     const char* backend() const override { return backend_.c_str(); }
 
 private:
-    bool transact(const Request& request, Reply& reply) {
-        if (state_->unresponsive.load(std::memory_order_acquire))
+    bool transact(const Request& request, Reply& reply, std::chrono::milliseconds timeout,
+                  bool allow_after_unresponsive) {
+        if (!allow_after_unresponsive &&
+            state_->unresponsive.load(std::memory_order_acquire))
             return false;
         std::unique_lock lock(state_->mu);
-        if (state_->stop || (state_->inner && state_->inner->unresponsive()))
+        if (state_->stop)
             return false;
-        state_->request = request;
+        if (!allow_after_unresponsive && state_->inner && state_->inner->unresponsive())
+            return false;
+        const std::uint64_t id = ++next_request_id_;
+        Request stamped = request;
+        stamped.id = id;
+        state_->request = stamped;
         state_->request_ready = true;
         state_->reply_ready = false;
         state_->cv.notify_all();
-        const bool answered = state_->cv.wait_for(lock, timeout_, [&] {
-            return state_->reply_ready || state_->stop;
+        const bool answered = state_->cv.wait_for(lock, timeout, [&] {
+            return state_->stop ||
+                   (state_->reply_ready && state_->reply_id == id);
         });
         if (!answered) {
             if (!state_->unresponsive.exchange(true, std::memory_order_acq_rel))
                 errorf("EC {} operation timed out after {} ms; hardware state is uncertain, "
-                       "refusing further EC operations",
-                       op_name(request.op), timeout_.count());
+                       "refusing further ordinary EC operations",
+                       op_name(request.op), timeout.count());
             return false;
         }
-        if (!state_->reply_ready)
+        if (state_->stop || state_->reply_id != id)
             return false;
         reply = state_->reply;
         return true;
@@ -229,6 +291,8 @@ private:
     std::shared_ptr<State> state_;
     std::string backend_;
     std::chrono::milliseconds timeout_;
+    std::chrono::milliseconds auto_timeout_;
+    std::uint64_t next_request_id_ = 0;
     std::mutex call_mu_;
 };
 

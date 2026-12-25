@@ -9,11 +9,21 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 
 namespace cfc {
+
+// Optional dependency-injection seam for tests/embedding. When unset, start()
+// uses the real factories (or the simulation ones in simulation mode). Set
+// before start(); passing empty functions restores the defaults.
+using EcFactory = std::function<std::shared_ptr<IEc>(const std::string& backend)>;
+using SensorsFactory =
+    std::function<std::shared_ptr<ISensors>(const std::string& cpu_source,
+                                            const std::string& temp_source)>;
+void set_backend_factories(EcFactory ec_factory, SensorsFactory sensors_factory);
 
 class Engine {
 public:
@@ -31,8 +41,9 @@ public:
 
     // Applies updated curves/policy settings in place. Backends, cached
     // temperature snapshot and current fan duties are preserved; one immediate
-    // sample re-evaluates the new settings. Returns false when not running or
-    // when the supplied curves fail range validation.
+    // sample re-evaluates the new settings. Returns false when not running, when
+    // the supplied curves fail range validation, or when Control is latched in
+    // a fault state (the new curves stay saved on disk and need a reload).
     bool update_curves(const Curves& curves, std::string* err, bool rearm_force_cooling = false);
 
     // Stops the threads and hands both fans back to the EC's own control.
@@ -60,6 +71,9 @@ public:
     // to read from the UI thread while a hot update runs on the worker thread).
     Curves curves() const;
     // False when the user hid RPM/duty/power; the sampler then skips those reads.
+    // Non-empty when the last start() migrated an old curve.toml in memory but
+    // could not write it back to disk; the UI should surface this once.
+    std::string curve_warning() const;
     bool show_rpm() const;
     bool show_power() const;
 
@@ -84,6 +98,7 @@ private:
     Snapshot last_snap_{};
     std::string backend_;
     std::string temp_source_;
+    std::string curve_warning_;
     std::shared_ptr<IEc> ec_;
     std::shared_ptr<ISensors> sensors_;
     std::shared_ptr<Control> control_;
