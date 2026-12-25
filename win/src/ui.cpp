@@ -50,7 +50,7 @@ namespace {
 constexpr wchar_t kClassName[] = L"CfcMainWnd";
 constexpr wchar_t kSimClassName[] = L"CfcMainWndSim";
 constexpr wchar_t kAppName[] = L"Clevo 风扇控制";
-constexpr wchar_t kAppVersion[] = L"2.9.1";
+constexpr wchar_t kAppVersion[] = L"2.9.2";
 constexpr wchar_t kTaskName[] = L"ClevoFanControl";
 // Global\ makes the lock span logon sessions (RDP / fast user switching), so two
 // sessions cannot both drive the same physical EC. If a standard-user token
@@ -634,6 +634,12 @@ void paint_card(HDC dc, RECT r, const wchar_t* title, const cfc::FanInput& f, bo
         COLORREF mode_color = kMuted;
         if (snap.gpu_presence == cfc::GpuPresence::Absent) {
             mode = L"无独显";
+        } else if (!snap.gpu_mode && snap.fans[1].conservative_full) {
+            // Present or Unknown GPU without a usable temperature reading yet:
+            // fan 2 is in the conservative 100% guard, never CPU-only mode.
+            mode = snap.gpu_presence == cfc::GpuPresence::Unknown ? L"GPU 状态未知"
+                                                                   : L"GPU 保护中";
+            mode_color = kOrange;
         } else if (snap.gpu_presence == cfc::GpuPresence::Unknown && !snap.gpu_mode) {
             // Detection timed out / driver unavailable: make the abnormal state
             // explicit instead of claiming "无独显".

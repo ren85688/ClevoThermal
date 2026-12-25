@@ -1,6 +1,6 @@
-# ClevoFanControl Windows 版 v2.9.1
+# ClevoFanControl Windows 版 v2.9.2
 
-> 当前发布版本为 **v2.9.1**。最新功能、安装和配置以
+> 当前发布版本为 **v2.9.2**。最新功能、安装和配置以
 > [项目 README](https://github.com/ren85688/ClevoThermal/blob/main/README.md)
 > 与 [CHANGELOG-Windows.md](./CHANGELOG-Windows.md) 为准；
 > 本文件保留早期 Windows 移植的架构与协议说明，其中“v1.9”等小标题是当时的历史记录。
@@ -95,7 +95,8 @@ IntelMSR.bin      PawnIO MSR 模块
 
 - **CPU 风扇 / GPU 风扇** 两张卡片：默认显示当前温度、曲线目标、占空比；
   转速和功耗默认隐藏（在曲线编辑器里单独开启）。
-- GPU 卡片右上角显示 `独显模式`（跟随显卡温度/功耗）或 `仅 CPU 模式`（独显空闲）。
+- GPU 卡片右上角显示 `独显模式`（跟随显卡温度/功耗）、`仅 CPU 模式`（独显空闲或确认无独显）、
+  `GPU 保护中` / `GPU 状态未知`（独显存在或状态未知但暂无可信温度读数，风扇 2 临时强制 100%）。
 - 状态：`运行中`（已接管双风扇）/ `已暂停`（EC 自动控制）/ `错误`（见底部红字与 `cfc.log`）。
 
 按钮：

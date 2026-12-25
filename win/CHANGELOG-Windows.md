@@ -1,6 +1,38 @@
 # ClevoFanControl Windows 更新记录
 
-当前版本：**v2.9.1**。
+当前版本：**v2.9.2**。
+
+## v2.9.2（2026-12-25）
+
+按《ClevoThermal 最新版本复核报告与 DeepSeek 修复指令》修复第二轮复核问题（NVML 错误码、
+Present/Unknown GPU 无可用读数时的保守保护、`run_process_capture()` 子进程回收确认），并在作者
+本机（HASEE NH5xJNX）完成真机验证：
+
+- **NVML 错误码（问题 1）**：`gpu_detect.hpp` 集中定义 NVML 返回码常量（`ALREADY_INITIALIZED=5`、
+  `NOT_FOUND=6`，注明来源 `nvml.h`），新增纯函数 `nvml_init_succeeded()` /
+  `classify_nvml_handle_result()`；`GpuSensors::try_nvml()` 改为只有 6 判定 `NoDevice`，5 与
+  其他错误码归 `Failed` 并记录原始 rc；初始化、设备名与温度/功耗/利用率读取统一用 `nvml_rc::kSuccess`
+  判断，正常 NVML 流程不变。
+- **GPU 保守保护（问题 2）**：`gpu_conservative_full` 改为
+  `!used_real_gpu && gpu_read_state != TempReadState::IdleKnown`（在 `pausing` 分支之后统一计算）：
+  Present 或 Unknown 只要没有可用的 GPU 温度（含首次读取失败）风扇 2 即进入 100% 保守保护，仅明确
+  Absent 或原有意的空闲暂停走 CPU-only；GPU 温度恢复可读后回到 GPU 曲线。界面徽标在 Present
+  保护期间显示“GPU 保护中”（Unknown 仍为“GPU 状态未知”），README 同步。
+- **子进程回收（问题 3）**：`run_process_capture()` 检查 `TerminateProcess()` 返回值并记录
+  `GetLastError()`；轮询与收尾都区分 `WaitForSingleObject()` 的 `WAIT_OBJECT_0` / `WAIT_TIMEOUT` /
+  `WAIT_FAILED`；只有确认退出后才读取退出码，`GetExitCodeProcess` 失败同样报错；无法确认退出时
+  返回新增的 `ProcessStatus::ReapFailed`（`sensors_win.cpp` 的 nvidia-smi 查询记为失败，不会伪装成
+  Timeout/Ok），所有失败路径关闭管道/线程/进程句柄。新增仅测试使用的 `ProcessCaptureHooks` 故障注入。
+- **测试**：新增 NVML 原始返回码映射测试、5 个 GPU 状态矩阵测试（Absent、Unknown/Present 首次
+  读取失败、Present 可读、缓存后失败与 EC 交还、保护后恢复），以及
+  `test_process_capture_reap_confirmation_and_fault_injection`（正常超时、输出超限、终止失败、等待
+  失败、等待失败后终止确认成功、取退出码失败，均以真实子进程已从系统进程表退出为准）；
+  `cfc_tests` 255 + `control_tests` 247 共 502 项断言全部通过（0 失败）。
+- **真机验证（HASEE NH5xJNX，RTX 3070 Laptop GPU，WMI 后端）**：`/probe` 全部通过（NVML 识别
+  GPU、PCH/硬盘/CPU/GPU 温度与风扇转速正常）；使用用户曲线连续控速约 80 秒无报错，退出恢复 EC
+  auto；默认曲线下曾出现一次 WMI 读回不一致后交还 EC auto，复跑 4 次及旧版对照未再现（既有
+  watchdog 判定，本次未改动）。Present + 首次读取失败与子进程故障分支仍由自动化测试覆盖，未在
+  真机构造。
 
 ## v2.9.1（2026-12-25）
 

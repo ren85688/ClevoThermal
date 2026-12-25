@@ -82,6 +82,7 @@ QueryStatus run_capture(const std::wstring& cmdline, int timeout_ms, std::string
         return QueryStatus::Ok;
     case ProcessStatus::Timeout:
         return QueryStatus::Timeout;
+    case ProcessStatus::ReapFailed:
     case ProcessStatus::Failed:
     default:
         return QueryStatus::Failed;
@@ -612,10 +613,11 @@ public:
             ::FreeLibrary(mod);
             return NvmlProbe::Failed;
         }
-        if (nvml_init_() != 0) {
+        const int init_rc = nvml_init_();
+        if (!nvml_init_succeeded(init_rc)) {
             // Initialization failed: nvmlShutdown must not be called and no
             // stale function pointers may survive the DLL unload.
-            log("nvmlInit_v2 failed; GPU state will be treated as unknown");
+            logf("nvmlInit_v2 failed (rc {}); GPU state will be treated as unknown", init_rc);
             clear_nvml_symbols_locked();
             ::FreeLibrary(mod);
             return NvmlProbe::Failed;
@@ -624,15 +626,20 @@ public:
         nvml_ = mod;
 
         const int handle_rc = nvml_handle_(0, &dev_);
-        if (handle_rc != 0 || dev_ == nullptr) {
-            const bool no_device = handle_rc == 5; // NVML_ERROR_NOT_FOUND
+        if (handle_rc != nvml_rc::kSuccess || dev_ == nullptr) {
+            const NvmlProbe probe = classify_nvml_handle_result(handle_rc, dev_ != nullptr);
+            if (probe == NvmlProbe::NoDevice)
+                log("NVML initialized but reported no device at index 0");
+            else
+                logf("NVML device handle query failed (rc {}); GPU state will be treated as unknown",
+                     handle_rc);
             close_nvml_locked();
-            return no_device ? NvmlProbe::NoDevice : NvmlProbe::Failed;
+            return probe;
         }
 
         if (nvml_name_) {
             char name[96]{};
-            if (nvml_name_(dev_, name, sizeof(name)) == 0)
+            if (nvml_name_(dev_, name, sizeof(name)) == nvml_rc::kSuccess)
                 name_ = name;
         }
         nvml_ok_ = true;
@@ -644,16 +651,16 @@ public:
         unsigned temp = 0;
         // Do not clear nvml_ok_ here: meter() owns the retry/backoff state so a
         // transient failure does not disable NVML for the whole process.
-        if (nvml_temp_(dev_, 0, &temp) != 0)
+        if (nvml_temp_(dev_, 0, &temp) != nvml_rc::kSuccess)
             return QueryStatus::Failed;
         double power = 0.0;
         unsigned milliwatts = 0;
-        if (nvml_power_(dev_, &milliwatts) == 0)
+        if (nvml_power_(dev_, &milliwatts) == nvml_rc::kSuccess)
             power = milliwatts / 1000.0;
         int util = 0;
         bool util_valid = false;
         NvmlUtilization usage{};
-        if (nvml_util_(dev_, &usage) == 0) {
+        if (nvml_util_(dev_, &usage) == nvml_rc::kSuccess) {
             util = static_cast<int>(usage.gpu);
             util_valid = true;
         }

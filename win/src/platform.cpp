@@ -1,5 +1,7 @@
 #include "platform.hpp"
 
+#include "log.hpp"
+
 #include <shlobj.h>
 #include <shellapi.h>
 
@@ -13,7 +15,30 @@ bool g_simulation = false;
 
 std::filesystem::path g_data_dir;
 
+// Test-only fault injection for run_process_capture(): a null hook calls the
+// real Win32 API. Left all-null in the application.
+ProcessCaptureHooks g_capture_hooks;
+
+BOOL capture_terminate(HANDLE process, UINT code) {
+    return g_capture_hooks.terminate_process ? g_capture_hooks.terminate_process(process, code)
+                                             : ::TerminateProcess(process, code);
+}
+
+DWORD capture_wait(HANDLE process, DWORD ms) {
+    return g_capture_hooks.wait_for_single_object
+               ? g_capture_hooks.wait_for_single_object(process, ms)
+               : ::WaitForSingleObject(process, ms);
+}
+
+BOOL capture_exit_code(HANDLE process, LPDWORD code) {
+    return g_capture_hooks.get_exit_code_process
+               ? g_capture_hooks.get_exit_code_process(process, code)
+               : ::GetExitCodeProcess(process, code);
+}
+
 } // namespace
+
+void set_process_capture_hooks(const ProcessCaptureHooks& hooks) { g_capture_hooks = hooks; }
 
 std::filesystem::path exe_dir() {
     std::vector<wchar_t> buf(MAX_PATH);
@@ -174,49 +199,109 @@ ProcessStatus run_process_capture(const std::wstring& cmdline,
     // deadlock when the child fills the pipe and blocks on its next write.
     bool timed_out = false;
     bool process_exited = false;
+    bool wait_failed = false;
+    DWORD last_reap_error = 0;
     for (;;) {
         if (!drain_available()) {
             capture_ok = false;
-            ::TerminateProcess(pi.hProcess, 1);
             break;
         }
-        const DWORD wait = ::WaitForSingleObject(pi.hProcess, 0);
+        const DWORD wait = capture_wait(pi.hProcess, 0);
         if (wait == WAIT_OBJECT_0) {
             process_exited = true;
             break;
         }
         if (wait == WAIT_FAILED) {
             capture_ok = false;
-            ::TerminateProcess(pi.hProcess, 1);
+            wait_failed = true;
+            last_reap_error = ::GetLastError();
             break;
         }
+        // WAIT_TIMEOUT (or WAIT_ABANDONED, which a process handle never
+        // returns): the child is still running, wait in short slices.
         const auto now = clock::now();
         if (now >= kill_deadline) {
             timed_out = true;
-            ::TerminateProcess(pi.hProcess, 1);
             break;
         }
         const auto remaining =
             std::chrono::duration_cast<std::chrono::milliseconds>(kill_deadline - now).count();
-        ::WaitForSingleObject(pi.hProcess,
-                              static_cast<DWORD>(std::clamp<long long>(remaining, 1, 10)));
+        const DWORD slice = capture_wait(
+            pi.hProcess, static_cast<DWORD>(std::clamp<long long>(remaining, 1, 10)));
+        if (slice == WAIT_OBJECT_0) {
+            process_exited = true;
+            break;
+        }
+        if (slice == WAIT_FAILED) {
+            capture_ok = false;
+            wait_failed = true;
+            last_reap_error = ::GetLastError();
+            break;
+        }
     }
     if (process_exited && capture_ok)
         capture_ok = drain_available();
     ::CloseHandle(rd);
 
+    if (wait_failed)
+        errorf("run_process_capture: WaitForSingleObject failed while polling child (error {}); "
+               "terminating child",
+               last_reap_error);
+
     if (!process_exited) {
-        // TerminateProcess is asynchronous; give the child its reserved exit
-        // grace, never waiting past the hard deadline.
+        // The child is still running: the timeout deadline passed, the output
+        // cap was hit, or the wait itself failed. Terminate it, then require a
+        // positive WAIT_OBJECT_0 confirmation before reading the exit code.
+        if (!capture_terminate(pi.hProcess, 1)) {
+            last_reap_error = ::GetLastError();
+            errorf("run_process_capture: TerminateProcess failed (error {}); waiting for the "
+                   "child to exit",
+                   last_reap_error);
+        }
+        // TerminateProcess is asynchronous: wait for exit inside the reserved
+        // grace window, never past the hard deadline. WAIT_TIMEOUT/WAIT_FAILED
+        // leave the exit unconfirmed; that must be reported as an error rather
+        // than a normal Timeout/Failed result.
         const auto now = clock::now();
         const auto left =
             std::chrono::duration_cast<std::chrono::milliseconds>(hard_deadline - now).count();
-        const long long wait_ms = std::min<long long>(left, grace_ms);
-        if (wait_ms > 0)
-            ::WaitForSingleObject(pi.hProcess, static_cast<DWORD>(wait_ms));
+        const long long wait_ms = std::min<long long>(std::max<long long>(left, 0), grace_ms);
+        const DWORD wait = capture_wait(pi.hProcess, static_cast<DWORD>(wait_ms));
+        if (wait == WAIT_OBJECT_0) {
+            process_exited = true;
+        } else if (wait == WAIT_FAILED) {
+            last_reap_error = ::GetLastError();
+            errorf("run_process_capture: WaitForSingleObject failed while reaping child "
+                   "(error {}); child exit unconfirmed",
+                   last_reap_error);
+        }
+        // WAIT_TIMEOUT: still running at the deadline, exit unconfirmed.
     }
+
+    if (!process_exited) {
+        errorf("run_process_capture: child exit could not be confirmed after termination; "
+               "returning ReapFailed (last error {})",
+               last_reap_error);
+        ::CloseHandle(pi.hThread);
+        ::CloseHandle(pi.hProcess);
+        if (output)
+            *output = std::move(raw);
+        return ProcessStatus::ReapFailed;
+    }
+
+    // Only a confirmed exit is allowed to yield an exit code.
     DWORD code = 0;
-    ::GetExitCodeProcess(pi.hProcess, &code);
+    if (!capture_exit_code(pi.hProcess, &code)) {
+        last_reap_error = ::GetLastError();
+        errorf("run_process_capture: GetExitCodeProcess failed after confirmed exit (error {}); "
+               "returning ReapFailed",
+               last_reap_error);
+        ::CloseHandle(pi.hThread);
+        ::CloseHandle(pi.hProcess);
+        if (output)
+            *output = std::move(raw);
+        return ProcessStatus::ReapFailed;
+    }
     ::CloseHandle(pi.hThread);
     ::CloseHandle(pi.hProcess);
     if (output)

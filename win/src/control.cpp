@@ -459,12 +459,6 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
                     gpu_read_state = TempReadState::Stale;
                 }
                 used_real_gpu = have_gpu_;
-                // Unknown presence with no successful GPU reading yet: a dGPU may
-                // exist but we cannot measure it. Never fall back to the CPU-only
-                // curve; force fan 2 to 100% while the existing GPU failure limit
-                // counts down toward EC auto hand-back (or until a reading works).
-                gpu_conservative_full =
-                    gpu_presence == GpuPresence::Unknown && !have_gpu_ && !used_real_gpu;
 
                 // A hot or busy GPU cannot be about to idle, so the process query
                 // is skipped in those cases.
@@ -488,6 +482,14 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
                     }
                 }
             }
+            // Only an explicit Absent (the branch below) or the intentional idle
+            // pause (IdleKnown) may put fan 2 on the CPU-only curve. A Present or
+            // Unknown GPU without a usable temperature reading (no successful
+            // sample yet) gets the conservative 100% guard instead of silently
+            // falling back to CPU-only; the existing GPU failure limit still
+            // counts down toward EC auto hand-back or until a reading works.
+            gpu_conservative_full =
+                !used_real_gpu && gpu_read_state != TempReadState::IdleKnown;
         } else {
             consecutive_gpu_temp_failures_ = 0;
         }
@@ -505,17 +507,19 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
             log(used_real_gpu
                     ? "GPU fan mode: GPU+CPU (dGPU active)"
                     : gpu_conservative_full
-                          ? "GPU fan mode: GPU state unknown, no reading yet (fan 2 forced to 100%)"
+                          ? "GPU fan mode: no usable GPU temperature yet (fan 2 forced to 100%)"
                           : "GPU fan mode: CPU-only (dGPU idle/absent)");
             logged_gpu_mode_ = true;
             prev_gpu_active_ = used_real_gpu;
         }
         if (gpu_conservative_full != prev_gpu_guard_) {
             if (gpu_conservative_full)
-                errorf("GPU presence is unknown and no GPU reading succeeded; forcing fan 2 to "
-                       "100% (conservative unknown-GPU guard) until GPU state is confirmed");
+                errorf("GPU is {} with no usable temperature reading; forcing fan 2 to 100% "
+                       "(conservative GPU guard) until a reading succeeds or repeated failures "
+                       "return both fans to EC auto",
+                       gpu_presence == GpuPresence::Present ? "present" : "not confirmed absent");
             else if (prev_gpu_guard_)
-                log("GPU unknown-state guard released");
+                log("conservative GPU guard released");
             prev_gpu_guard_ = gpu_conservative_full;
         }
 
@@ -568,9 +572,10 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
             next.fans[1].avg_power = gpu_hist_.average_tail(kPowerDisplaySamples);
             next.fans[1].params = &cfg_.gpu;
         } else if (gpu_conservative_full) {
-            // Conservative unknown-GPU guard: the actual temperature is unknown
-            // (UI shows "--"); the fan thread ignores temp/curve/max_speed and
-            // targets 100% whenever conservative_full is set.
+            // Conservative guard for a Present/Unknown GPU without a usable
+            // temperature reading: the actual temperature is unknown (UI shows
+            // "--"); the fan thread ignores temp/curve/max_speed and targets
+            // 100% whenever conservative_full is set.
             next.fans[1].temp = 0;
             next.fans[1].avg_power = 0.0;
             next.fans[1].params = &cfg_.gpu;
@@ -586,8 +591,9 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
 
         // Hand each fan the table that applies to it. Fan 2 follows
         // the GPU curve while the dGPU drives it, the GPU curve at the forced
-        // 100% guard target while GPU state is unknown, and the CPU curve when
-        // it is in CPU-only mode.
+        // 100% guard target while the GPU has no usable temperature reading,
+        // and the CPU curve only in CPU-only mode (explicit Absent or the
+        // intentional idle pause).
         next.fans[0].curve = &curves_->cpu;
         next.fans[0].curve_target = curves_->cpu.speed_at(cpu_temp_now);
         next.fans[1].curve =

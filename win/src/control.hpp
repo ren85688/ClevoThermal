@@ -35,10 +35,12 @@ struct FanInput {
     const FanCurve* curve = nullptr;
     int curve_target = -1;
 
-    // True only while GPU presence is Unknown and no GPU reading has succeeded
-    // yet. The fan thread must then force 100% (bypassing curve, max_speed,
-    // Fan Assist and slew) because its GPU temperature source is unverified.
-    // UI displays "--" instead of a temperature for this fan.
+    // True while a GPU is Present or Unknown but no usable GPU temperature is
+    // available yet (no reading has succeeded). The fan thread must then force
+    // 100% (bypassing curve, max_speed, Fan Assist and slew) because its GPU
+    // temperature source is unverified. Only an explicit Absent GPU or the
+    // intentional idle pause may use the CPU-only curve. UI displays "--"
+    // instead of a temperature for this fan.
     bool conservative_full = false;
 };
 

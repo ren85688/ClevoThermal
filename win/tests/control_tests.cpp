@@ -25,6 +25,8 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <tlhelp32.h>
+#include <cwchar>
 #include <filesystem>
 #include <mutex>
 #include <stdexcept>
@@ -1538,6 +1540,289 @@ void test_gpu_detection_classification() {
           "GPU classification: empty nvidia-smi GPU name is Unknown");
 }
 
+// P1 regression: raw NVML return codes (not pre-built NvmlProbe values) must
+// map to the right probe/presence result. nvml.h: SUCCESS=0,
+// ALREADY_INITIALIZED=5, NOT_FOUND=6 - code 5 must never mean "no device".
+void test_nvml_raw_return_code_mapping() {
+    using cfc::GpuPresence;
+    using cfc::NvmlProbe;
+    check(cfc::nvml_rc::kSuccess == 0 && cfc::nvml_rc::kAlreadyInitialized == 5 &&
+              cfc::nvml_rc::kNotFound == 6,
+          "NVML constants match nvml.h: SUCCESS=0, ALREADY_INITIALIZED=5, NOT_FOUND=6");
+    check(cfc::nvml_init_succeeded(0) && !cfc::nvml_init_succeeded(5) &&
+              !cfc::nvml_init_succeeded(6) && !cfc::nvml_init_succeeded(9),
+          "only raw nvmlInit_v2 code 0 is usable; codes 5, 6 and 9 are not");
+    check(cfc::classify_nvml_handle_result(0, true) == NvmlProbe::Present,
+          "raw NVML handle code 0 with a valid device handle classifies as Present");
+    check(cfc::classify_nvml_handle_result(6, false) == NvmlProbe::NoDevice,
+          "raw NVML handle code 6 (NVML_ERROR_NOT_FOUND) classifies as NoDevice");
+    check(cfc::classify_nvml_handle_result(5, false) == NvmlProbe::Failed,
+          "raw NVML handle code 5 (NVML_ERROR_ALREADY_INITIALIZED) is Failed, never NOT_FOUND");
+    check(cfc::classify_nvml_handle_result(0, false) == NvmlProbe::Failed &&
+              cfc::classify_nvml_handle_result(3, false) == NvmlProbe::Failed &&
+              cfc::classify_nvml_handle_result(9, false) == NvmlProbe::Failed &&
+              cfc::classify_nvml_handle_result(999, false) == NvmlProbe::Failed,
+          "NVML success without a handle and other NVML error codes classify as Failed");
+    check(cfc::classify_gpu_detection(cfc::classify_nvml_handle_result(6, false), false, false,
+                                      false) == GpuPresence::Absent,
+          "raw NVML code 6 reaches Absent when nvidia-smi is not available");
+    check(cfc::classify_gpu_detection(cfc::classify_nvml_handle_result(5, false), false, false,
+                                      false) == GpuPresence::Unknown,
+          "raw NVML code 5 reaches Unknown (conservative side), never Absent");
+    check(cfc::classify_gpu_detection(cfc::classify_nvml_handle_result(0, true), false, false,
+                                      false) == GpuPresence::Present,
+          "raw NVML handle success reaches Present");
+}
+
+// P1 regression: fan 2 GPU state matrix, verified through the real EC fan
+// commands (and fan 1 unchanged) rather than only a snapshot boolean.
+
+// Absent + failed/unread meter: unchanged CPU-only curve, no guard, no fault.
+void test_gpu_state_matrix_absent_stays_cpu_only() {
+    const auto cfg = make_config(200);
+    cfc::Config limited = cfg;
+    limited.cpu.max_speed = 100;
+    limited.gpu.max_speed = 100;
+    limited.gpu_cpu_only.max_speed = 60;
+    auto curves = cfc::default_curves();
+    curves.interval_sec = 1;
+    curves.rate_limit = false;
+    curves.show_rpm = false;
+    curves.show_power = false;
+    curves.cpu.points = {{0, 35}, {100, 35}};
+    curves.gpu.points = {{0, 80}, {100, 80}};
+
+    FakeEc ec;
+    FakeSensors sensors;
+    sensors.gpu_is_present = false; // explicit Absent
+    sensors.gpu_meter_fail = true;  // would fail if it were ever queried
+    sensors.cpu_temp = 45;
+    cfc::Control control(limited, ec, sensors, &curves);
+    std::string err;
+    check(control.probe(&err), "probe for absent-GPU matrix case");
+    control.start(true);
+    const bool cpu_only = wait_until(
+        [&] {
+            const auto s = control.snapshot();
+            return s.gpu_presence == cfc::GpuPresence::Absent && !s.gpu_mode &&
+                   !s.fans[1].conservative_full && s.fans[1].temp == 45;
+        },
+        1500ms);
+    const bool speeds = ec.wait_for_speed(1, 35, 1500ms) && ec.wait_for_speed(2, 35, 1500ms);
+    check(cpu_only && speeds,
+          "absent GPU keeps fan 2 on the CPU-only curve (35%), not the GPU curve (80%) or the 100% guard");
+    std::this_thread::sleep_for(1150ms);
+    const auto snap = control.snapshot();
+    check(sensors.gpu_meter_calls.load() == 0 && !snap.gpu_temp_fault && !snap.cpu_temp_fault &&
+              ec.speed(1) == 35 && ec.speed(2) == 35,
+          "absent GPU never queries the GPU meter, never enters the guard and never faults");
+    control.stop();
+}
+
+// Present + first read fails: fan 2 enters the conservative 100% guard (not
+// CPU-only), fan 1 is untouched, and sustained failure still hands both fans
+// back to EC auto through the existing 3-strike limit.
+void test_gpu_state_matrix_present_first_read_failure_guards_then_halts() {
+    const auto cfg = make_config(200);
+    cfc::Config limited = cfg;
+    limited.gpu.max_speed = 50;
+    limited.gpu_cpu_only.max_speed = 50;
+    auto curves = cfc::default_curves();
+    curves.interval_sec = 1;
+    curves.rate_limit = true; // the guard must bypass slew limiting too
+    curves.show_rpm = false;
+    curves.show_power = false;
+    curves.cpu.points = {{0, 20}, {100, 20}};
+    curves.gpu.points = {{0, 30}, {100, 30}};
+
+    FakeEc ec;
+    FakeSensors sensors;
+    sensors.gpu_is_present = true; // GPU confirmed Present
+    sensors.gpu_meter_fail = true; // but the very first temperature read fails
+    sensors.cpu_temp = 45;
+    cfc::Control control(limited, ec, sensors, &curves);
+    std::string err;
+    check(control.probe(&err), "probe for Present GPU first-read-failure matrix case");
+    control.start(true);
+
+    const bool guarded = wait_until(
+        [&] {
+            const auto s = control.snapshot();
+            return s.gpu_presence == cfc::GpuPresence::Present && !s.gpu_mode &&
+                   s.fans[1].conservative_full;
+        },
+        1500ms);
+    const auto guarded_snap = control.snapshot();
+    check(guarded && guarded_snap.fans[1].curve_target == 100 &&
+              guarded_snap.fans[0].curve_target == 20 && guarded_snap.fans[1].temp == 0,
+          "Present GPU with a failed first read marks the conservative guard on fan 2 only");
+    check(ec.wait_for_speed(2, 100, 1500ms),
+          "Present-GPU guard forces fan 2 to 100% despite the 30% curve and 50% max_speed");
+    const bool fan1_ok = ec.wait_for_speed(1, 20, 1500ms);
+    const auto fan1_hist = ec.history(1);
+    check(fan1_ok && !fan1_hist.empty() &&
+              std::all_of(fan1_hist.begin(), fan1_hist.end(), [](int v) { return v == 20; }),
+          "Present-GPU guard leaves fan 1 on its normal CPU curve (20% only)");
+
+    const bool halted = wait_until(
+        [&] {
+            return control.snapshot().gpu_temp_fault && ec.is_auto(1) && ec.is_auto(2) &&
+                   ec.auto_calls(1) >= 1 && ec.auto_calls(2) >= 1;
+        },
+        4500ms);
+    check(halted && sensors.gpu_meter_calls.load() >= 3,
+          "Present-GPU guard keeps the 3-strike limit: sustained failure halts and returns both fans to EC auto");
+    const auto fan1_after = ec.history(1);
+    check(std::all_of(fan1_after.begin(), fan1_after.end(), [](int v) { return v == 20; }),
+          "fan 1 never receives a guard or fault duty on the Present-GPU path");
+    control.stop();
+}
+
+// Present + first read fails, then the meter recovers: the guard releases and
+// fan 2 follows the real GPU curve again with no leftover fault/guard state.
+void test_gpu_state_matrix_present_first_read_failure_recovers() {
+    const auto cfg = make_config(200);
+    auto curves = cfc::default_curves();
+    curves.interval_sec = 1;
+    curves.rate_limit = false;
+    curves.show_rpm = false;
+    curves.show_power = false;
+    curves.cpu.points = {{0, 25}, {100, 25}};
+    curves.gpu.points = {{0, 45}, {100, 45}};
+
+    FakeEc ec;
+    FakeSensors sensors;
+    sensors.gpu_is_present = true;
+    sensors.gpu_meter_fail = true;
+    sensors.cpu_temp = 45;
+    cfc::Control control(cfg, ec, sensors, &curves);
+    std::string err;
+    check(control.probe(&err), "probe for Present GPU guard recovery case");
+    control.start(true);
+    const bool guarded = wait_until(
+        [&] {
+            const auto s = control.snapshot();
+            return s.gpu_presence == cfc::GpuPresence::Present && !s.gpu_mode &&
+                   s.fans[1].conservative_full;
+        },
+        1500ms);
+    check(guarded && ec.wait_for_speed(2, 100, 1500ms) && ec.wait_for_speed(1, 25, 1500ms),
+          "Present GPU with a failed first read starts in the 100% guard while fan 1 follows the CPU curve");
+
+    // The GPU driver answers again: fan 2 must leave the guard and follow the
+    // real GPU curve, without any leftover fault or guard state.
+    sensors.gpu_temp = 70;
+    sensors.gpu_util = 30;
+    sensors.gpu_meter_fail = false;
+    const bool recovered = wait_until(
+        [&] {
+            const auto s = control.snapshot();
+            return s.gpu_mode && s.fans[1].temp == 70 && !s.fans[1].conservative_full &&
+                   s.fans[1].curve == &curves.gpu && !s.gpu_temp_fault;
+        },
+        2500ms);
+    check(recovered && ec.wait_for_speed(2, 45, 1500ms),
+          "a successful reading releases the guard and restores the GPU curve for fan 2 (45%)");
+    std::this_thread::sleep_for(1150ms);
+    const auto snap = control.snapshot();
+    check(snap.gpu_mode && !snap.fans[1].conservative_full && !snap.gpu_temp_fault &&
+              ec.speed(1) == 25 && ec.speed(2) == 45,
+          "after recovery no guard or fault state lingers and fan 1 stays on its CPU curve");
+    const auto fan1_hist = ec.history(1);
+    check(fan1_hist == std::vector<int>({20, 25}),
+          "fan 1 is never disturbed by the guard or its release (history 20 -> 25 only)");
+    control.stop();
+}
+
+// Present + a successful reading, then failures: the cached reading stays in
+// control through the grace window (GPU curve, no CPU-only fallback and no
+// 100% guard), then the 3-strike limit returns both fans to EC auto.
+void test_gpu_state_matrix_present_cache_then_failure_hands_back_to_ec() {
+    const auto cfg = make_config(200);
+    auto curves = cfc::default_curves();
+    curves.interval_sec = 1;
+    curves.rate_limit = false;
+    curves.show_rpm = false;
+    curves.show_power = false;
+    curves.cpu.points = {{0, 25}, {100, 25}};
+    curves.gpu.points = {{0, 45}, {100, 45}};
+
+    FakeEc ec;
+    FakeSensors sensors;
+    sensors.gpu_is_present = true;
+    sensors.gpu_temp = 70;
+    sensors.gpu_util = 30;
+    sensors.cpu_temp = 45;
+    cfc::Control control(cfg, ec, sensors, &curves);
+    std::string err;
+    check(control.probe(&err), "probe for Present GPU cached-then-failing case");
+    control.start(true);
+    const bool gpu_mode = wait_until(
+        [&] {
+            const auto s = control.snapshot();
+            return s.gpu_presence == cfc::GpuPresence::Present && s.gpu_mode &&
+                   s.fans[1].temp == 70 && !s.fans[1].conservative_full;
+        },
+        1500ms);
+    check(gpu_mode && ec.wait_for_speed(1, 25, 1500ms) && ec.wait_for_speed(2, 45, 1500ms),
+          "Present GPU with a working meter uses the GPU curve (45%) and keeps fan 1 on 25%");
+
+    sensors.gpu_meter_fail = true;
+    const bool two_failures =
+        wait_until([&] { return sensors.gpu_meter_calls.load() >= 3; }, 2600ms);
+    std::this_thread::sleep_for(80ms);
+    const auto grace = control.snapshot();
+    check(two_failures && grace.gpu_mode && grace.fans[1].temp == 70 &&
+              !grace.fans[1].conservative_full && !grace.gpu_temp_fault &&
+              ec.speed(1) == 25 && ec.speed(2) == 45,
+          "two failed samples keep the cached GPU reading in control: fan 2 stays on the GPU curve, no guard or CPU-only fallback");
+    const bool halted = wait_until(
+        [&] {
+            return control.snapshot().gpu_temp_fault && ec.is_auto(1) && ec.is_auto(2) &&
+                   ec.auto_calls(1) >= 1 && ec.auto_calls(2) >= 1;
+        },
+        3000ms);
+    check(halted && ec.speed(1) == 25 && ec.speed(2) == 45,
+          "third consecutive GPU meter failure halts software control and returns both fans to EC auto");
+    check(ec.history(2) == std::vector<int>({20, 45}),
+          "fan 2 never saw a 100% guard or CPU-only duty before the EC hand-back (history 20 -> 45)");
+    control.stop();
+}
+
+// Present + readable from the start: normal GPU curve behavior, fan 1 unchanged.
+void test_gpu_state_matrix_present_readable_uses_gpu_curve() {
+    const auto cfg = make_config(200);
+    auto curves = cfc::default_curves();
+    curves.interval_sec = 1;
+    curves.rate_limit = false;
+    curves.show_rpm = false;
+    curves.show_power = false;
+    curves.cpu.points = {{0, 25}, {100, 25}};
+    curves.gpu.points = {{0, 45}, {100, 45}};
+
+    FakeEc ec;
+    FakeSensors sensors;
+    sensors.gpu_is_present = true;
+    sensors.gpu_temp = 70;
+    sensors.gpu_util = 30;
+    sensors.cpu_temp = 45;
+    cfc::Control control(cfg, ec, sensors, &curves);
+    std::string err;
+    check(control.probe(&err), "probe for Present GPU readable matrix case");
+    control.start(true);
+    const bool gpu_mode = wait_until(
+        [&] {
+            const auto s = control.snapshot();
+            return s.gpu_presence == cfc::GpuPresence::Present && s.gpu_mode &&
+                   s.fans[1].temp == 70 && !s.fans[1].conservative_full &&
+                   s.fans[1].curve == &curves.gpu;
+        },
+        1500ms);
+    check(gpu_mode && ec.wait_for_speed(1, 25, 1500ms) && ec.wait_for_speed(2, 45, 1500ms),
+          "Present GPU with a working meter uses the GPU curve for fan 2 (45%) and keeps fan 1 on its CPU curve (25%)");
+    control.stop();
+}
+
 void test_timed_sensors_forward_unknown_gpu_presence() {
     auto sensors = std::make_unique<OkSensors>();
     sensors->presence = cfc::GpuPresence::Unknown;
@@ -1987,6 +2272,191 @@ void test_process_capture_helper() {
           "process capture merges stdout and stderr into one stream");
 }
 
+namespace {
+
+bool process_name_running(const std::wstring& exe_name) {
+    HANDLE snap = ::CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE)
+        return false;
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    bool found = false;
+    if (::Process32FirstW(snap, &entry)) {
+        do {
+            if (_wcsicmp(entry.szExeFile, exe_name.c_str()) == 0) {
+                found = true;
+                break;
+            }
+        } while (::Process32NextW(snap, &entry));
+    }
+    ::CloseHandle(snap);
+    return found;
+}
+
+std::atomic<int> g_wait_fail_first_calls{0};
+
+DWORD WINAPI wait_fail_first_call(HANDLE process, DWORD ms) {
+    if (g_wait_fail_first_calls.fetch_add(1) == 0) {
+        ::SetLastError(ERROR_INVALID_HANDLE);
+        return WAIT_FAILED;
+    }
+    return ::WaitForSingleObject(process, ms);
+}
+
+BOOL WINAPI terminate_fail_hook(HANDLE, UINT) {
+    ::SetLastError(ERROR_ACCESS_DENIED);
+    return FALSE;
+}
+
+DWORD WINAPI wait_fail_hook(HANDLE, DWORD) {
+    ::SetLastError(ERROR_INVALID_HANDLE);
+    return WAIT_FAILED;
+}
+
+BOOL WINAPI exit_code_fail_hook(HANDLE, LPDWORD) {
+    ::SetLastError(ERROR_INVALID_HANDLE);
+    return FALSE;
+}
+
+} // namespace
+
+// P3 regression: run_process_capture() must check TerminateProcess() and
+// WaitForSingleObject() results, confirm exit (WAIT_OBJECT_0) before reading
+// the exit code, and report an explicit ReapFailed error when the exit cannot
+// be confirmed. Win32 failures are injected through ProcessCaptureHooks.
+void test_process_capture_reap_confirmation_and_fault_injection() {
+    wchar_t sys[MAX_PATH]{};
+    const UINT n = ::GetSystemDirectoryW(sys, MAX_PATH);
+    const std::wstring sysdir = n ? std::wstring(sys, n) : std::wstring();
+    const std::wstring ping_exe = sysdir + L"\\ping.exe";
+    const std::wstring cmd_exe = sysdir + L"\\cmd.exe";
+
+    // Unique copies let the test verify child exit through the system process
+    // list without colliding with other ping/cmd instances on the machine.
+    const auto dir = std::filesystem::temp_directory_path() / "cfc_control_tests" / "proc_capture";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    const std::wstring tag = std::to_wstring(::GetCurrentProcessId());
+    const std::wstring ping_name = L"cfc_capture_ping_" + tag + L".exe";
+    const std::wstring cmd_name = L"cfc_capture_cmd_" + tag + L".exe";
+    const auto ping_copy = dir / ping_name;
+    const auto cmd_copy = dir / cmd_name;
+    std::filesystem::copy_file(ping_exe, ping_copy, std::filesystem::copy_options::overwrite_existing,
+                               ec);
+    std::filesystem::copy_file(cmd_exe, cmd_copy, std::filesystem::copy_options::overwrite_existing,
+                               ec);
+    check(std::filesystem::exists(ping_copy) && std::filesystem::exists(cmd_copy),
+          "process capture test copies ping.exe and cmd.exe to unique helper names");
+
+    const auto wait_gone = [](const std::wstring& name, int ms) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+        while (process_name_running(name)) {
+            if (std::chrono::steady_clock::now() >= deadline)
+                return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        return true;
+    };
+    const std::wstring ping_long = L"\"" + ping_copy.wstring() + L"\" -n 20 127.0.0.1";
+    const std::wstring ping_short = L"\"" + ping_copy.wstring() + L"\" -n 3 127.0.0.1";
+    const std::wstring overflow_cmd =
+        L"\"" + cmd_copy.wstring() +
+        L"\" /d /s /c \"for /l %i in (1,1,30000) do @echo 0123456789abcdef0123456789abcdef0123456789\"";
+    const std::wstring exit0_cmd = L"\"" + cmd_copy.wstring() + L"\" /d /s /c \"exit /b 0\"";
+
+    // 1. Normal timeout: the child is confirmed gone when Timeout is returned.
+    std::string out;
+    auto t0 = std::chrono::steady_clock::now();
+    auto st = cfc::run_process_capture(ping_long, 350ms, &out);
+    const auto timeout_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - t0)
+                                .count();
+    check(st == cfc::ProcessStatus::Timeout && timeout_ms >= 250 && timeout_ms < 1200,
+          "process capture timeout returns Timeout inside the budget");
+    check(wait_gone(ping_name, 500),
+          "process capture timeout child is already gone when Timeout is returned (exit confirmed)");
+
+    // 2. Output overflow: same exit confirmation on the capture-cap path.
+    out.assign("stale");
+    t0 = std::chrono::steady_clock::now();
+    st = cfc::run_process_capture(overflow_cmd, 6000ms, &out);
+    const auto overflow_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - t0)
+                                 .count();
+    check(st == cfc::ProcessStatus::Failed && out.size() <= 1024 * 1024 &&
+              out.find("stale") == std::string::npos && overflow_ms < 3000,
+          "process capture output overflow still returns Failed within the budget");
+    check(wait_gone(cmd_name, 500),
+          "process capture output-overflow child is confirmed gone before Failed is returned");
+
+    const cfc::ProcessCaptureHooks real_hooks{};
+
+    // 3. TerminateProcess fails and the child stays alive past the grace
+    // window: must be ReapFailed, never a normal Timeout.
+    cfc::ProcessCaptureHooks hooks{};
+    hooks.terminate_process = terminate_fail_hook;
+    cfc::set_process_capture_hooks(hooks);
+    out.assign("stale");
+    t0 = std::chrono::steady_clock::now();
+    st = cfc::run_process_capture(ping_short, 250ms, &out);
+    const auto termfail_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - t0)
+                                 .count();
+    const bool still_running = process_name_running(ping_name);
+    cfc::set_process_capture_hooks(real_hooks);
+    check(st == cfc::ProcessStatus::ReapFailed && termfail_ms < 1500,
+          "failed TerminateProcess is reported as ReapFailed, not a normal Timeout");
+    check(still_running && wait_gone(ping_name, 4000),
+          "the still-running child from the injected TerminateProcess failure exits by itself (no orphan)");
+
+    // 4. WaitForSingleObject fails with WAIT_FAILED: terminate still runs, but
+    // the unconfirmed exit must surface as ReapFailed, not Timeout/Failed/Ok.
+    hooks = {};
+    hooks.wait_for_single_object = wait_fail_hook;
+    cfc::set_process_capture_hooks(hooks);
+    out.assign("stale");
+    t0 = std::chrono::steady_clock::now();
+    st = cfc::run_process_capture(ping_long, 2000ms, &out);
+    const auto waitfail_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - t0)
+                                 .count();
+    cfc::set_process_capture_hooks(real_hooks);
+    check(st == cfc::ProcessStatus::ReapFailed && waitfail_ms < 1200,
+          "WaitForSingleObject WAIT_FAILED is surfaced as ReapFailed, not Timeout/Failed/Ok");
+    check(wait_gone(ping_name, 1000),
+          "after the injected wait failure the child was still terminated and is gone");
+
+    // 5. A wait failure followed by a confirmed termination is an error path
+    // (Failed), never Ok or Timeout, and the child is confirmed gone.
+    g_wait_fail_first_calls.store(0);
+    hooks = {};
+    hooks.wait_for_single_object = wait_fail_first_call;
+    cfc::set_process_capture_hooks(hooks);
+    out.assign("stale");
+    st = cfc::run_process_capture(ping_long, 2000ms, &out);
+    cfc::set_process_capture_hooks(real_hooks);
+    check(st == cfc::ProcessStatus::Failed && g_wait_fail_first_calls.load() >= 1,
+          "a wait failure followed by confirmed termination returns Failed (never Ok/Timeout)");
+    check(wait_gone(ping_name, 1000),
+          "wait-failure-then-reap path terminates and confirms the child exit");
+
+    // 6. The exit code is read only after a confirmed exit; a failing
+    // GetExitCodeProcess is an explicit ReapFailed error, not Ok.
+    hooks = {};
+    hooks.get_exit_code_process = exit_code_fail_hook;
+    cfc::set_process_capture_hooks(hooks);
+    out.assign("stale");
+    st = cfc::run_process_capture(exit0_cmd, 3000ms, &out);
+    cfc::set_process_capture_hooks(real_hooks);
+    check(st == cfc::ProcessStatus::ReapFailed,
+          "GetExitCodeProcess failure after a confirmed exit returns ReapFailed, not Ok");
+    check(!process_name_running(cmd_name),
+          "exit-code failure path still closes and reaps the confirmed-exited child");
+
+    std::filesystem::remove_all(dir, ec);
+}
+
 void test_engine_config_copy_and_concurrent_reload() {
     const auto base = std::filesystem::temp_directory_path() / "cfc_control_tests" / "engine_config";
     std::error_code ec;
@@ -2110,6 +2580,12 @@ int main() {
     test_timed_sensors_keep_backend_alive_after_timeout();
     test_screenshot_capture_and_failure_paths();
     test_gpu_detection_classification();
+    test_nvml_raw_return_code_mapping();
+    test_gpu_state_matrix_absent_stays_cpu_only();
+    test_gpu_state_matrix_present_first_read_failure_guards_then_halts();
+    test_gpu_state_matrix_present_first_read_failure_recovers();
+    test_gpu_state_matrix_present_cache_then_failure_hands_back_to_ec();
+    test_gpu_state_matrix_present_readable_uses_gpu_curve();
     test_timed_sensors_forward_unknown_gpu_presence();
     test_gpu_unknown_uses_conservative_guard_then_halts();
     test_gpu_unknown_but_readable_uses_gpu_curve();
@@ -2124,6 +2600,7 @@ int main() {
     test_engine_config_copy_and_concurrent_reload();
     test_cpu_topology_cache_helper();
     test_process_capture_helper();
+    test_process_capture_reap_confirmation_and_fault_injection();
     test_timed_ec_turns_exceptions_into_failed_replies();
     test_safety_temperature_bypasses_max_speed();
 

@@ -37,9 +37,13 @@ bool relaunch_elevated();
 
 // Outcome of run_process_capture(). Ok means the child exited before the
 // timeout with exit code 0. Timeout means it was terminated at the deadline
-// (after draining output continuously up to that point). Failed covers launch
-// errors, non-zero exits and output-limit overruns.
-enum class ProcessStatus { Ok, Timeout, Failed };
+// and its exit was confirmed (WAIT_OBJECT_0). Failed covers launch errors,
+// non-zero exits, output-limit overruns and wait failures followed by a
+// confirmed exit. ReapFailed means the child exit could not be confirmed
+// after termination (TerminateProcess and/or WaitForSingleObject failed, or
+// the child was still running at the hard deadline): the child may still be
+// running, so callers must not treat the result as a normal Timeout/Failed.
+enum class ProcessStatus { Ok, Timeout, Failed, ReapFailed };
 
 // Runs cmdline hidden with stdin redirected from NUL and stdout+stderr merged
 // into one pipe. Output is drained while the child runs, so a child that writes
@@ -47,11 +51,23 @@ enum class ProcessStatus { Ok, Timeout, Failed };
 // wall-clock budget covering creation, draining, termination and exit wait; a
 // small exit grace (at most 200 ms, and at most timeout/4) is reserved before
 // the deadline so TerminateProcess can be awaited without exceeding timeout.
+// Every failure path checks TerminateProcess()/WaitForSingleObject() and only
+// reads the exit code after the exit is confirmed.
 // Captured bytes (up to 1 MiB; at most the prefix before an overrun) are
 // stored in *output (cleared first) even on failure or timeout.
 ProcessStatus run_process_capture(const std::wstring& cmdline,
                                   std::chrono::milliseconds timeout,
                                   std::string* output = nullptr);
+
+// Test-only fault injection for run_process_capture(): each non-null hook
+// replaces one Win32 call (a hook that wants the real API can call it
+// directly). The application never sets these hooks.
+struct ProcessCaptureHooks {
+    BOOL(WINAPI* terminate_process)(HANDLE, UINT) = nullptr;
+    DWORD(WINAPI* wait_for_single_object)(HANDLE, DWORD) = nullptr;
+    BOOL(WINAPI* get_exit_code_process)(HANDLE, LPDWORD) = nullptr;
+};
+void set_process_capture_hooks(const ProcessCaptureHooks& hooks);
 
 // Directory to keep writable state in: next to the exe when that directory is
 // writable, otherwise %LOCALAPPDATA%\ClevoFanControl.

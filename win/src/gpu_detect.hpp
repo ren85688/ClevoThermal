@@ -4,6 +4,20 @@
 
 namespace cfc {
 
+// NVML return codes used by the GPU probe. Values copied from NVIDIA's nvml.h
+// (enum nvmlReturn_enum, NVML API reference):
+//   NVML_SUCCESS                   = 0
+//   NVML_ERROR_ALREADY_INITIALIZED = 5  (deprecated: init is ref-counted)
+//   NVML_ERROR_NOT_FOUND           = 6
+// nvml.dll is loaded dynamically at run time and the CUDA/NVML SDK headers are
+// not a build dependency, so the codes live in one place instead of bare
+// numbers scattered through the backend.
+namespace nvml_rc {
+inline constexpr int kSuccess = 0;
+inline constexpr int kAlreadyInitialized = 5;
+inline constexpr int kNotFound = 6;
+} // namespace nvml_rc
+
 // Outcome of the NVML probe used by the real GPU backend.
 //   Present   : nvmlInit_v2 succeeded and device 0 was found.
 //   NoDevice  : nvmlInit_v2 succeeded but device 0 does not exist (driver
@@ -13,6 +27,25 @@ namespace cfc {
 //   Failed    : the DLL exists but failed to load, missed exports, nvmlInit
 //               failed, or device 0 query failed for a non-absence reason.
 enum class NvmlProbe { Present, NoDevice, NoLibrary, Failed };
+
+// Raw nvmlInit_v2 return code: only NVML_SUCCESS (0) means NVML is usable.
+// Every other code - including the deprecated NVML_ERROR_ALREADY_INITIALIZED
+// (5) - leaves the GPU state Unknown rather than concluding absence.
+inline bool nvml_init_succeeded(int rc) { return rc == nvml_rc::kSuccess; }
+
+// Raw nvmlDeviceGetHandleByIndex_v2(0, &dev) return code, plus whether a
+// non-null handle came back:
+//   NVML_SUCCESS (0) with a handle -> Present
+//   NVML_ERROR_NOT_FOUND (6)       -> NoDevice (authoritative absence)
+//   anything else, including code 5 (NVML_ERROR_ALREADY_INITIALIZED, which is
+//   NOT "not found")               -> Failed (callers treat this as Unknown)
+inline NvmlProbe classify_nvml_handle_result(int rc, bool handle_valid) {
+    if (rc == nvml_rc::kSuccess && handle_valid)
+        return NvmlProbe::Present;
+    if (rc == nvml_rc::kNotFound)
+        return NvmlProbe::NoDevice;
+    return NvmlProbe::Failed;
+}
 
 // Pure decision table shared by the real backend and its unit tests.
 // Only two cases are conclusive absence:
