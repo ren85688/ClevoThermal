@@ -7,8 +7,10 @@
 #include "disk_cache.hpp"
 #include "dts.hpp"
 #include "fan_policy.hpp"
+#include "gpu_text.hpp"
 #include "log.hpp"
 #include "platform.hpp"
+#include "power_backup.hpp"
 
 #include <atomic>
 #include <cmath>
@@ -85,12 +87,46 @@ void test_law() {
     check(std::fabs(hist.average_tail(5) - 12.0) < 1e-9,
           "wrapped history keeps newest samples in order");
 
-    // Curve-mode slew limiting: 60 %/s up, 20 %/s down.
-    check(slew_step(20, 89, 60, 20, 1.0) == 80, "up rate 60 %/s over 1 s");
-    check(slew_step(20, 89, 60, 20, 2.0) == 89, "2 s reaches the target");
-    check(slew_step(89, 40, 60, 20, 1.0) == 69, "down rate 20 %/s over 1 s");
-    check(slew_step(89, 40, 60, 20, 0.1) == 87, "short tick still moves at least 2%");
-    check(slew_step(50, 50, 60, 20, 1.0) == 50, "steady state does not move");
+    // Curve-mode slew limiting: 60 %/s up, 20 %/s down. Fractional percent is
+    // carried between ticks so low rates are exact at a 200 ms tick.
+    cfc::SlewState slew;
+    check(slew_step(20, 89, 60, 20, 1.0, slew) == 80, "up rate 60 %/s over 1 s");
+    slew.reset();
+    check(slew_step(20, 89, 60, 20, 2.0, slew) == 89, "2 s reaches the target");
+    slew.reset();
+    check(slew_step(89, 40, 60, 20, 1.0, slew) == 69, "down rate 20 %/s over 1 s");
+    slew.reset();
+    check(slew_step(89, 40, 60, 20, 0.1, slew) == 87, "100 ms tick at 20 %/s moves 2% down");
+    slew.reset();
+    check(slew_step(50, 50, 60, 20, 1.0, slew) == 50, "steady state does not move");
+
+    // Low rate: 1 %/s at a 200 ms tick must move 1% every fifth tick, not 1%
+    // per tick (the old integer rounding turned 1 %/s into 5 %/s).
+    slew.reset();
+    check(slew_step(40, 90, 1, 1, 0.2, slew) == 40,
+          "1 %/s after 200 ms has not yet reached a whole percent");
+    check(slew_step(40, 90, 1, 1, 0.2, slew) == 40, "second 200 ms tick still below 1%");
+    check(slew_step(40, 90, 1, 1, 0.2, slew) == 40, "third 200 ms tick still below 1%");
+    check(slew_step(40, 90, 1, 1, 0.2, slew) == 40, "fourth 200 ms tick accrues 0.8%");
+    check(slew_step(40, 90, 1, 1, 0.2, slew) == 41,
+          "fifth 200 ms tick emits exactly 1% at 1 %/s");
+
+    // A rejected/skipped write refunds the deducted step so no movement is lost.
+    slew.reset();
+    check(slew_step(40, 90, 10, 10, 0.5, slew) == 45, "10 %/s over 0.5 s moves 5%");
+    slew.refund();
+    check(std::fabs(slew.carry - 5.0) < 1e-9,
+          "refund restores the unapplied step to the fractional carry");
+    check(slew_step(40, 90, 10, 10, 0.5, slew) == 50,
+          "a refunded step is retried together with the next tick's allowance");
+    slew.commit();
+    check(slew.carry == 0.0 && slew.pending_step == 0, "commit leaves no pending step");
+
+    // Direction reversal drops carry accumulated in the opposite direction.
+    slew.reset();
+    check(slew_step(40, 90, 1, 10, 0.2, slew) == 40, "1 %/s up accrues without moving");
+    check(slew_step(40, 30, 1, 10, 0.2, slew) == 38,
+          "reversal discards upward carry and moves down at the down rate");
 }
 
 void test_configuration_boundaries() {
@@ -119,6 +155,8 @@ void test_configuration_boundaries() {
     policy.note_attempt(4000);
     check(!policy.due(4001, false),
           "an empty rediscovery returns to the low-frequency retry policy");
+    policy.reset();
+    check(policy.due(4002, false), "reset makes the next enumeration due immediately");
 }
 
 void write_file(const std::filesystem::path& p, const std::string& text) {
@@ -756,6 +794,135 @@ void test_dts() {
     check(cfc::dts_margin_to_c(127, 100) == 0, "negative result clamps to 0");
 }
 
+void test_gpu_text() {
+    using namespace cfc;
+    GpuMeter m;
+    check(parse_smi_meter_text("55, 42.50, 17\n", &m) && m.temp_c == 55 &&
+              std::fabs(m.power_w - 42.5) < 1e-9 && m.util_pct == 17 && m.util_valid,
+          "nvidia-smi row parses temperature, power and utilization");
+    check(parse_smi_meter_text("60, [N/A], [N/A]\r\n", &m) && m.temp_c == 60 && m.power_w == 0.0 &&
+              m.util_pct == 0 && !m.util_valid,
+          "unknown power/utilization keep the temperature and mark utilization invalid");
+    check(parse_smi_meter_text("55, 10.0, 20\n70, 20.0, 30\n", &m) && m.temp_c == 55 &&
+              m.util_pct == 20,
+          "only the first GPU row is used");
+    check(!parse_smi_meter_text("[N/A], 10.0, 5\n", &m),
+          "an N/A temperature rejects the whole row");
+    check(!parse_smi_meter_text("55.0, 10.0, 5\n", &m),
+          "a non-integer temperature is rejected");
+    check(!parse_smi_meter_text("200, 10.0, 5\n", &m),
+          "an out-of-range temperature is rejected");
+    check(!parse_smi_meter_text("55C, 10.0, 5\n", &m),
+          "trailing characters in the temperature field are rejected");
+    check(parse_smi_meter_text("55, 10.0W, 5\n", &m) && m.power_w == 0.0 && m.util_pct == 5 &&
+              m.util_valid,
+          "a malformed power field falls back to zero without losing the other readings");
+    check(parse_smi_meter_text("55, 10.0, 101\n", &m) && !m.util_valid,
+          "an out-of-range utilization is treated as unknown, not as 0% idle");
+    check(parse_smi_meter_text("55, nan, 5\n", &m) && m.power_w == 0.0,
+          "a non-finite power value is rejected");
+    check(!parse_smi_meter_text("", &m), "empty nvidia-smi output is a failed query");
+
+    GpuProcList apps;
+    parse_smi_compute_apps("1234, C:\\Windows\\app.exe\r\n5678, C:\\Program Files\\Game\\g.exe\r\n",
+                           &apps);
+    check(apps.names.size() == 2 && apps.names[0] == "C:\\Windows\\app.exe" &&
+              apps.names[1] == "C:\\Program Files\\Game\\g.exe" && !apps.unidentified,
+          "compute app rows keep process names after the first comma");
+    parse_smi_compute_apps("42, \n", &apps);
+    check(apps.unidentified && apps.names.empty(),
+          "an unnamed process marks the compute app list unidentified");
+    check(!gpu_clients_in_use({"C:\\Windows\\app.exe"}, {"app.exe"}),
+          "a matching exclude pattern marks the client as excluded");
+    check(gpu_clients_in_use({"C:\\Other\\game.exe"}, {"app.exe", ""}),
+          "a non-matching client counts as GPU usage");
+    check(!gpu_clients_in_use({}, {"app.exe"}), "an empty client list is not in use");
+}
+
+void test_power_backup() {
+    const std::vector<cfc::PowerBackupEntry> entries = {
+        {"11111111-2222-3333-4444-555555555555", 2, 3},
+        {"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", 0, 1},
+    };
+    const std::string text = cfc::format_power_backup(entries);
+    std::vector<cfc::PowerBackupEntry> parsed;
+    check(cfc::parse_power_backup(text, &parsed) && parsed.size() == 2 &&
+              parsed[0].scheme == entries[0].scheme && parsed[0].ac == 2 && parsed[0].dc == 3 &&
+              parsed[1].scheme == entries[1].scheme && parsed[1].ac == 0 && parsed[1].dc == 1,
+          "power backup text round-trips all entries");
+    check(cfc::parse_power_backup("", &parsed) && parsed.empty(),
+          "an empty backup file parses as no entries");
+    check(!cfc::parse_power_backup("[[plan]]\nscheme = \"1111\"\nac = 2\n", &parsed) &&
+              parsed.empty(),
+          "an incomplete plan entry is dropped");
+    check(!cfc::parse_power_backup("[[plan]]\nscheme = \"1111\"\nac = 2\ndc = x\n", &parsed) &&
+              parsed.empty(),
+          "a non-numeric dc value drops the entry");
+    check(!cfc::parse_power_backup("[[plan]]\nscheme = \"bad scheme!\"\nac = 1\ndc = 2\n",
+                                   &parsed) &&
+              parsed.empty(),
+          "a scheme with invalid characters drops the entry");
+    check(!cfc::parse_power_backup(text + "[[plan]]\nscheme = \"9999\"\nac = 1\n", &parsed) &&
+              parsed.size() == 2,
+          "complete entries before a truncated one are still returned");
+}
+
+void test_curve_validation() {
+    const cfc::Curves ok = cfc::default_curves();
+    check(cfc::validate_curves(ok), "default curves pass validation");
+    cfc::Curves bad = ok;
+    bad.up_rate = 0;
+    check(!cfc::validate_curves(bad), "up_rate below 1 %/s is rejected");
+    bad = ok;
+    bad.interval_sec = 30;
+    check(!cfc::validate_curves(bad), "interval outside 1-10 s is rejected");
+    bad = ok;
+    bad.tick_ms = 10;
+    check(!cfc::validate_curves(bad), "tick_ms outside 50-1000 ms is rejected");
+    bad = ok;
+    bad.transition_c = 50;
+    check(!cfc::validate_curves(bad), "transition hysteresis outside 0-20 C is rejected");
+    bad = ok;
+    bad.cpu.points.clear();
+    check(!cfc::validate_curves(bad), "an empty fan curve is rejected");
+    bad = ok;
+    bad.cpu.points = {{50, 30}, {40, 40}, {70, 60}};
+    check(!cfc::validate_curves(bad), "non-ascending point temperatures are rejected");
+    bad = ok;
+    bad.gpu.points[0].second = 120;
+    check(!cfc::validate_curves(bad), "a speed above 100% is rejected");
+    bad = ok;
+    bad.gpu.safety_temp = 130;
+    check(!cfc::validate_curves(bad), "a safety temperature above 120 C is rejected");
+}
+
+void test_utf8_paths(const std::filesystem::path& dir) {
+    const std::filesystem::path sub = dir / L"中文 目录";
+    std::error_code ec;
+    std::filesystem::create_directories(sub, ec);
+    const std::string path = cfc::to_utf8((sub / L"曲线 配置.toml").wstring());
+    check(cfc::write_file_utf8(path, "hello 世界\n"),
+          "write_file_utf8 creates a file under a non-ASCII path");
+    check(cfc::file_exists_utf8(path), "file_exists_utf8 finds the non-ASCII file");
+    std::string text;
+    check(cfc::read_file_utf8(path, &text) && text == "hello 世界\n",
+          "read_file_utf8 round-trips UTF-8 content");
+    const std::string sibling = cfc::path_sibling_utf8(path, "curve.toml");
+    check(sibling == cfc::to_utf8((sub / L"curve.toml").wstring()),
+          "path_sibling_utf8 replaces the file name and keeps the directory");
+    const cfc::Curves curves = cfc::default_curves();
+    check(cfc::save_curves(sibling, curves),
+          "save_curves writes curve.toml next to a non-ASCII config");
+    auto loaded = cfc::load_curves(sibling);
+    check(loaded.has_value() && loaded->cpu.points == curves.cpu.points &&
+              loaded->gpu.points == curves.gpu.points,
+          "load_curves reads back the saved non-ASCII curve file");
+    const std::string renamed = cfc::path_sibling_utf8(path, "重命名.bin");
+    check(cfc::move_file_replace_utf8(path, renamed) && cfc::file_exists_utf8(renamed) &&
+              !cfc::file_exists_utf8(path),
+          "move_file_replace_utf8 renames a non-ASCII file");
+}
+
 } // namespace
 
 int main() {
@@ -771,6 +938,10 @@ int main() {
     test_curves(dir);
     test_fan_policy();
     test_dts();
+    test_gpu_text();
+    test_power_backup();
+    test_curve_validation();
+    test_utf8_paths(dir);
 
     std::printf("\n%s (%d failure%s)\n", g_failures == 0 ? "PASS" : "FAIL", g_failures,
                 g_failures == 1 ? "" : "s");

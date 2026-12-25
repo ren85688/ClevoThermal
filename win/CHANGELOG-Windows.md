@@ -1,6 +1,58 @@
 # ClevoFanControl Windows 更新记录
 
-当前版本：**v2.17.6**。
+当前版本：**v2.17.7**。
+
+## v2.17.7（2026-12-25）
+
+处理 v2.17.6 遗留的全部审查条目，并补齐对应测试与 CI：
+
+- **DCHU FanMode 捕获与恢复**（PawnIO 后端）：`HybridEc::init` 在接管前用 `GetDCHU_Data_Buffer(121)`
+  读取固件原风扇模式；进入 Custom 后读回校验，未确认即报错。`set_auto` 在两个风扇都释放后写回
+  原模式并读回比对，失败返回 -1 交给 Engine 重试；未捕获原值时不猜测、只记一次日志。`set_speed`
+  在已交还自动后需要重新接管时先重进 Custom，重进未确认则返回失败以便控制循环重试；`release_resources`
+  在未完成交还就销毁时尽力恢复原模式；`LpcACPIEC.bin` 读取检查大小上限与完整读入。
+- **WMI `set_auto` 读回验证**：`0x69` 写方法返回固定方法号不能证明生效；若该风扇此前被手动写过，
+  `set_auto` 之后最多 5 次、间隔 250 ms 回读 duty，只有读回值偏离最后手写值超过容差（8）才确认
+  交还成功。读回一直等于手写值返回新错误码 `kEcAutoUnconfirmed (-3)`，读回失败且后端已标记无响应
+  返回 -1。Engine 重试 3 次后区分“交还失败”与“未确认”，UI 与 `/probe` 分别给出不同提示。
+- **NVML 失败退避恢复**：NVML 查询失败不再永久放弃，改为 2 s → 4 s → … 最长 30 s 指数退避重试，
+  期间回退 nvidia-smi；到期重试成功后恢复 NVML 并记日志。
+- **电源计划原值持久化与失败回滚**：开启 PCH/硬盘降温时先把当前计划与 AC/DC 原始值原子写入
+  `power_aspm_backup.toml`（落盘失败则不改电源计划），支持多个计划；写入或重新应用失败时把
+  AC/DC 回滚到修改前的值。关闭时逐个恢复备份中的所有计划，全部成功才删除备份文件，部分失败
+  保留未恢复条目并返回失败；恢复非当前活动的计划只写注册表值，不调用 `PowerSetActiveScheme`
+  （避免把用户的活跃电源计划切走），备份中已被删除的计划会被跳过并移出备份。
+- **低斜率 slew 精度**：新增 `SlewState` 在 tick 之间保留小数百分比余量，1 %/s 在 200 ms tick 下
+  每 5 次才走 1%，不再被整数取整放大成 5 %/s；写失败或处于写退避时 `refund()` 退回未应用的步长，
+  写成功 `commit()`，方向反转丢弃反向余量；Force Cooling / 安全温度 / 关闭限速时重置。
+- **`Engine` 线程安全与 UI 异步启停**：`start` / `stop` / `update_curves` 由内部互斥串行化，
+  `snapshot`、`snapshot_sequence`、`config`、`curves`、`backend`、`temp_source` 等访问器加锁并返回
+  拷贝。UI 的启动、暂停、重新加载、故障停机改由后台 worker 队列执行并通过 `WM_ENGINE_DONE` 回主线程，
+  期间按钮禁用并显示“启动中…”/“正在暂停…”，不再阻塞消息循环。worker 在启停前等待曲线热更新完成，
+  过渡期间产生的曲线结果被安全丢弃，期间的设置修改在启停完成后自动重新应用，期间请求的
+  “重新加载配置”不会丢失而是排队到启停结束后执行。
+  `Engine::update_curves` 现在也调用 `validate_curves`，非法曲线不会改变正在运行的设置。
+- **非 ASCII / 长路径**：`platform` 新增基于宽字符 API 的 UTF-8 文件操作（`\\?\` 长路径前缀、UNC），
+  config / curve / log 全部改用；`Engine::start` 用 `path_sibling_utf8` 推导 `curve.toml` 路径，
+  不再经过 `std::filesystem::path::string()` 的窄字符代码页转换，中文目录不再损坏路径。
+- **磁盘枚举与睡眠恢复**：`EnumerationPolicy::reset()` 与 `disk::invalidate_cache()`；磁盘枚举范围扩到
+  PhysicalDrive0..31，SMART 缓冲从 16 个扩展区起步并在 `ERROR_MORE_DATA` 时扩容重试；新增
+  `DisplaySensors::refresh_now()`；窗口处理 `WM_POWERBROADCAST`，睡眠唤醒后清空磁盘缓存并立即刷新
+  PCH/硬盘/PCIe 显示。
+- **`TimedEc` 数据竞争**：`inner` 指针的读取、重置与 `unresponsive()` 检查全部在 `mu_` 锁内，
+  修复超时 worker 退出清理与调用线程并发访问 `inner` 的数据竞争。
+- **可测试性拆分**：新增 header-only 的 `gpu_text.hpp`（nvidia-smi / 计算进程输出严格解析）与
+  `power_backup.hpp`（备份文件序列化/解析），由单元测试直接覆盖。
+- **版本与工程维护**：窗口内版本字符串此前未随 2.17.6 更新（仍显示 2.17.5），现已同步并由
+  `cfc.rc`、README、CHANGELOG 统一为 **v2.17.7**。`build-tests.ps1` 在缺少 `default_config.inc`
+  时自动生成、控制测试补上 `platform.cpp`；新增 `.github/workflows/ci.yml`（windows-latest +
+  MSYS2 UCRT64 GCC 编译并运行两套测试）。
+- **测试**：新增 slew 低斜率/退避退款/方向反转、GPU 输出解析、电源计划备份解析、`validate_curves`、
+  UTF-8 路径读写、`EnumerationPolicy::reset` 等用例；Force Cooling 自动释放后的下降时序断言按
+  精确低斜率语义调整（1 %/s 首步约 1 s 后出现，而不是每个 tick 掉 1%）。
+- **验证范围**：MinGW-w64 GCC 16.2 编译通过；单元与控制断言全部通过（本机沙箱拦截子进程删除，
+  “atomic save removes the temporary file”一条为环境性失败）。DCHU 原模式恢复、WMI 读回确认、
+  NVML 退避、电源计划备份回滚均未在真实硬件上验证。
 
 ## v2.17.6（2026-12-25）
 

@@ -37,6 +37,18 @@ void DisplaySensors::configure(const Curves& curves) {
     cv_.notify_all();
 }
 
+void DisplaySensors::refresh_now() {
+    {
+        std::lock_guard lock(mu_);
+        const auto now = Clock::now();
+        next_pch_ = now;
+        next_disk_ = now;
+        next_pcie_ = now;
+        ++wake_generation_;
+    }
+    cv_.notify_all();
+}
+
 void DisplaySensors::set_visible(bool visible) {
     {
         std::lock_guard lock(mu_);

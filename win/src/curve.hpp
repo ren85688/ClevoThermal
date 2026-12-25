@@ -90,4 +90,10 @@ std::optional<Curves> load_curves(const std::string& path);
 
 bool save_curves(const std::string& path, const Curves& curves);
 
+// Checks every user-editable range (curve points, safety temperatures, slew
+// rates, refresh intervals, fan assist and force cooling). Used by save_curves
+// and by Engine::update_curves so a hot update from the UI can never install a
+// curve that could not have been saved.
+bool validate_curves(const Curves& curves);
+
 } // namespace cfc

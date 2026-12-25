@@ -25,6 +25,12 @@ using pfn_load = HRESULT(STDAPICALLTYPE*)(HANDLE, const UCHAR*, SIZE_T);
 using pfn_exec = HRESULT(STDAPICALLTYPE*)(HANDLE, PCSTR, const ULONG64*, SIZE_T, PULONG64,
                                           SIZE_T, PSIZE_T);
 using pfn_close = HRESULT(STDAPICALLTYPE*)(HANDLE);
+// InsydeDCHU.dll: SetDCHU_Data(id, data, size) writes data item `id`;
+// GetDCHU_Data_Buffer(id, out) copies the stored item into `out` (no size
+// parameter, so callers must supply a buffer large enough for that item).
+// Both return 0 when the item was not found or the internal store failed.
+using pfn_dchu_set = int(__cdecl*)(int, unsigned char*, int);
+using pfn_dchu_get = int(__cdecl*)(int, unsigned char*);
 
 constexpr GUID kBridgeGuid = {0x86994c74, 0xad43, 0x4812,
                               {0xb7, 0xe7, 0x0c, 0x42, 0x0b, 0x5c, 0x5f, 0xd7}};
@@ -215,10 +221,18 @@ public:
             if (f == INVALID_HANDLE_VALUE)
                 continue;
             const DWORD sz = ::GetFileSize(f, nullptr);
+            if (sz == INVALID_FILE_SIZE || sz == 0 || sz > 64u * 1024u * 1024u) {
+                ::CloseHandle(f);
+                continue;
+            }
             blob.resize(sz);
             DWORD got = 0;
-            ::ReadFile(f, blob.data(), sz, &got, nullptr);
+            const BOOL read_ok = ::ReadFile(f, blob.data(), sz, &got, nullptr);
             ::CloseHandle(f);
+            if (!read_ok || got != sz) {
+                blob.clear();
+                continue;
+            }
             break;
         }
         if (blob.empty()) {
@@ -242,17 +256,34 @@ public:
 
         // 0x99 manual duty only takes effect in the EC's Custom fan mode.
         // Without this, a fresh boot stays in Auto and every 0x99 write is
-        // ignored (high temperature, still 0 RPM).
-        ModuleHandle dchu;
-        dchu.reset(::LoadLibraryW(L"C:\\Program Files (x86)\\ControlCenter\\InsydeDCHU.dll"));
-        if (dchu) {
-            using set_fn = int(__cdecl*)(int, unsigned char*, int);
-            auto set_data =
-                reinterpret_cast<set_fn>(::GetProcAddress(dchu.get(), "SetDCHU_Data"));
-            if (set_data) {
-                unsigned char custom[4] = {6, 0, 0, 1}; // FanMode 6 = Custom
-                const int r = set_data(121, custom, 4);
-                logf("DCHU fan mode -> custom (ret={})", r);
+        // ignored (high temperature, still 0 RPM). The firmware's current
+        // FanMode (data item 121) is captured first so set_auto() can put it
+        // back when the fans are handed over instead of leaving Custom behind.
+        dchu_.reset(::LoadLibraryW(L"C:\\Program Files (x86)\\ControlCenter\\InsydeDCHU.dll"));
+        if (dchu_) {
+            dchu_set_ = reinterpret_cast<pfn_dchu_set>(
+                ::GetProcAddress(dchu_.get(), "SetDCHU_Data"));
+            dchu_get_ = reinterpret_cast<pfn_dchu_get>(
+                ::GetProcAddress(dchu_.get(), "GetDCHU_Data_Buffer"));
+            if (dchu_get_) {
+                unsigned char original[64] = {};
+                const int gr = dchu_get_(121, original);
+                if (gr != 0) {
+                    std::memcpy(dchu_saved_mode_, original, sizeof(dchu_saved_mode_));
+                    dchu_mode_saved_ = true;
+                    logf("DCHU fan mode before takeover: {},{},{},{} (ret={})",
+                         dchu_saved_mode_[0], dchu_saved_mode_[1], dchu_saved_mode_[2],
+                         dchu_saved_mode_[3], gr);
+                } else {
+                    log("DCHU GetDCHU_Data_Buffer(FanMode) returned 0; original fan mode unknown");
+                }
+            } else {
+                log("InsydeDCHU.dll 缺少 GetDCHU_Data_Buffer，无法读取或恢复原风扇模式");
+            }
+            if (dchu_set_) {
+                dchu_custom_active_ = enter_custom_mode_locked();
+            } else {
+                log("InsydeDCHU.dll 缺少 SetDCHU_Data，无法切 Custom 模式");
             }
         } else {
             log("InsydeDCHU.dll 不可用，无法切 Custom 模式");
@@ -268,6 +299,16 @@ public:
         if (percent < 0 || percent > 100)
             return -1;
         std::lock_guard lock(mu_);
+        if (dchu_set_ && dchu_restored_) {
+            // A previous set_auto() handed the fans back to the firmware's own
+            // fan mode, where 0x99 duty writes are ignored: retake Custom first.
+            // If the retake cannot be confirmed, fail the write so the control
+            // loop reports it and retries instead of claiming success.
+            if (!enter_custom_mode_locked()) {
+                note_failure("dchu custom");
+                return -1;
+            }
+        }
 
         // Strictly follow the curve: no auto handoff, no minimum-duty clamp.
         // If the curve asks for a duty below the fan's start threshold, the fan
@@ -277,6 +318,7 @@ public:
             note_failure("set duty");
             return -1;
         }
+        auto_[fan - 1] = false;
         note_success();
         return 0;
     }
@@ -289,7 +331,14 @@ public:
             note_failure("release");
             return -1;
         }
+        auto_[fan - 1] = true;
         note_success();
+        // Both fans are released: put the firmware FanMode captured in init()
+        // back. A failure here is reported so Engine retries / surfaces it.
+        if (auto_[0] && auto_[1] && dchu_set_ && !dchu_restored_) {
+            if (!restore_fan_mode_locked())
+                return -1;
+        }
         return 0;
     }
 
@@ -389,6 +438,69 @@ private:
         return wait_ibf();
     }
 
+    // Switches the EC to the DCHU "Custom" fan mode (FanMode 6) that accepts
+    // 0x99 manual duty writes. When GetDCHU_Data_Buffer is available the write
+    // is verified by reading the item back.
+    bool enter_custom_mode_locked() {
+        unsigned char custom[4] = {6, 0, 0, 1}; // FanMode 6 = Custom
+        const int r = dchu_set_(121, custom, 4);
+        bool confirmed = false;
+        if (dchu_get_) {
+            unsigned char check[64] = {};
+            const int gr = dchu_get_(121, check);
+            if (gr == 0 || std::memcmp(check, custom, sizeof(custom)) != 0) {
+                errorf("DCHU fan mode -> custom not confirmed (set ret={}, get ret={}, "
+                       "readback {},{},{},{}); manual duty may be ignored",
+                       r, gr, check[0], check[1], check[2], check[3]);
+                return false;
+            }
+            logf("DCHU fan mode -> custom (ret={})", r);
+            confirmed = true;
+        } else {
+            if (r == 0)
+                log("DCHU fan mode -> custom returned 0 (no readback available to confirm)");
+            else
+                logf("DCHU fan mode -> custom (ret={})", r);
+            confirmed = r != 0;
+        }
+        if (!confirmed)
+            return false;
+        // Only a confirmed Custom switch clears the handed-back state so a
+        // failed retake keeps retrying on the next duty write.
+        dchu_restored_ = false;
+        dchu_custom_active_ = true;
+        auto_[0] = false;
+        auto_[1] = false;
+        return true;
+    }
+
+    // Restores the FanMode captured in init(). Without a captured value the
+    // firmware mode is left untouched (never guessed) and only a log is kept.
+    bool restore_fan_mode_locked() {
+        if (!dchu_mode_saved_) {
+            if (!dchu_restore_warned_) {
+                dchu_restore_warned_ = true;
+                log("DCHU 原风扇模式未捕获，交还时不改动固件风扇模式");
+            }
+            return true;
+        }
+        const int r = dchu_set_(121, dchu_saved_mode_, 4);
+        unsigned char check[64] = {};
+        const int gr = dchu_get_(121, check);
+        if (gr == 0 || std::memcmp(check, dchu_saved_mode_, sizeof(dchu_saved_mode_)) != 0) {
+            errorf("DCHU fan mode restore failed (set ret={}, get ret={}, want {},{},{},{}, "
+                   "readback {},{},{},{}); fans may stay in Custom",
+                   r, gr, dchu_saved_mode_[0], dchu_saved_mode_[1], dchu_saved_mode_[2],
+                   dchu_saved_mode_[3], check[0], check[1], check[2], check[3]);
+            return false;
+        }
+        dchu_restored_ = true;
+        dchu_custom_active_ = false;
+        logf("DCHU fan mode restored to {},{},{},{} (ret={})", dchu_saved_mode_[0],
+             dchu_saved_mode_[1], dchu_saved_mode_[2], dchu_saved_mode_[3], r);
+        return true;
+    }
+
     void note_failure(const char* what) {
         if (!degraded_) {
             degraded_ = true;
@@ -405,6 +517,25 @@ private:
 
     // Close child resources before unloading the libraries that implement them.
     void release_resources() {
+        // Destroyed without a finished set_auto() hand-back (e.g. start() aborted
+        // after init): put the firmware FanMode back on a best-effort basis.
+        if (dchu_set_ && dchu_custom_active_ && dchu_mode_saved_ && !dchu_restored_) {
+            const int r = dchu_set_(121, dchu_saved_mode_, 4);
+            unsigned char check[64] = {};
+            const bool ok = dchu_get_ && dchu_get_(121, check) != 0 &&
+                            std::memcmp(check, dchu_saved_mode_, sizeof(dchu_saved_mode_)) == 0;
+            if (ok)
+                logf("DCHU fan mode restored on shutdown (ret={})", r);
+            else
+                errorf("DCHU fan mode restore on shutdown failed (set ret={}); fans may stay in Custom", r);
+        }
+        dchu_.reset();
+        dchu_set_ = nullptr;
+        dchu_get_ = nullptr;
+        dchu_mode_saved_ = false;
+        dchu_custom_active_ = false;
+        dchu_restored_ = false;
+        dchu_restore_warned_ = false;
         pawn_.reset();
         bridge_.reset();
         lib_.reset();
@@ -417,12 +548,21 @@ private:
     }
 
     ModuleHandle lib_;
+    ModuleHandle dchu_;
     PawnDevice pawn_;
     FileHandle bridge_;
     pfn_open open_ = nullptr;
     pfn_load load_ = nullptr;
     pfn_exec exec_ = nullptr;
     pfn_close close_ = nullptr;
+    pfn_dchu_set dchu_set_ = nullptr;
+    pfn_dchu_get dchu_get_ = nullptr;
+    bool dchu_mode_saved_ = false;
+    bool dchu_custom_active_ = false;
+    bool dchu_restored_ = false;
+    bool dchu_restore_warned_ = false;
+    unsigned char dchu_saved_mode_[4] = {};
+    bool auto_[2] = {false, false};
     std::mutex mu_;
     bool inited_ = false;
     bool degraded_ = false;

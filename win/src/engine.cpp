@@ -4,23 +4,37 @@
 #include "platform.hpp"
 
 #include <chrono>
-#include <filesystem>
 #include <thread>
+#include <utility>
 
 namespace cfc {
 
 Engine::~Engine() { stop(); }
 
 bool Engine::start(const std::string& config_path, std::string* err) {
+    std::lock_guard op_lock(op_mu_);
+
     // Keep the last UI-visible temperatures and applied duties across both a
     // full reload and pause/resume. They are displayed immediately after the
     // new Control starts and seed the fan threads so they do not jump to 20%.
-    const bool had_control = control_ != nullptr;
-    const Snapshot previous = control_ ? control_->snapshot() : last_snap_;
+    Snapshot previous;
+    bool had_control = false;
+    {
+        std::shared_ptr<Control> ctrl;
+        {
+            std::lock_guard lock(state_mu_);
+            had_control = control_ != nullptr;
+            ctrl = control_;
+            if (!ctrl)
+                previous = last_snap_;
+        }
+        if (ctrl)
+            previous = ctrl->snapshot();
+    }
     const bool have_cache = had_control || previous.fans[0].speed > 0 ||
                             previous.fans[1].speed > 0 || previous.fans[0].temp > 0 ||
                             previous.fans[1].temp > 0;
-    stop();
+    stop_locked();
 
     auto loaded = load_config(config_path);
     if (!loaded) {
@@ -28,136 +42,263 @@ bool Engine::start(const std::string& config_path, std::string* err) {
             *err = "config.toml 配置无效（详见 cfc.log）";
         return false;
     }
-    cfg_ = std::move(*loaded);
-    cfg_loaded_ = true;
+    const bool debug_log = loaded->debug_log;
+    const std::string ec_backend = loaded->ec_backend;
+    const std::string cpu_temp_source = loaded->cpu_temp_source;
+    const std::string temp_source = loaded->temp_source;
 
     // curve.toml is the only control law. Missing files are created from the
     // defaults by load_curves(); a broken existing file refuses software fan
     // control so the EC remains in charge instead of running a partial curve.
-    const auto curve_path =
-        (std::filesystem::path(config_path).parent_path() / "curve.toml").string();
-    if (auto c = load_curves(curve_path)) {
-        curves_ = std::move(*c);
-        log("fan curve loaded (curve-only control)");
-    } else {
+    const std::string curve_path = path_sibling_utf8(config_path, "curve.toml");
+    auto loaded_curves = load_curves(curve_path);
+    if (!loaded_curves) {
         if (err)
             *err = "curve.toml 曲线配置无效；未启动软件风扇控制，风扇由 EC 自动控制。详见 cfc.log";
         log("fan curve unusable; refusing software control and leaving fans to EC auto");
         return false;
     }
+    {
+        std::lock_guard lock(state_mu_);
+        cfg_ = std::move(*loaded);
+        cfg_loaded_ = true;
+        curves_ = std::move(*loaded_curves);
+    }
+    log("fan curve loaded (curve-only control)");
 
-    set_level(cfg_.debug_log ? Level::Debug : Level::Norm);
+    set_level(debug_log ? Level::Debug : Level::Norm);
 
-    backend_.clear();
-    temp_source_.clear();
-    ec_ = simulation_mode() ? make_sim_ec() : make_real_ec(cfg_.ec_backend);
+    {
+        std::lock_guard lock(state_mu_);
+        backend_.clear();
+        temp_source_.clear();
+    }
+    std::shared_ptr<IEc> ec(simulation_mode() ? make_sim_ec() : make_real_ec(ec_backend));
     std::string why;
-    if (!ec_->init(&why)) {
+    if (!ec->init(&why)) {
         if (err)
             *err = why;
         // A failed init must not leave a half-initialised backend owned by the
         // engine until the next reload or process exit.
-        ec_.reset();
+        ec.reset();
         return false;
     }
 
-    sensors_ = simulation_mode()
-                   ? make_sim_sensors()
-                   : make_real_sensors(cfg_.cpu_temp_source, cfg_.temp_source);
-    control_ = std::make_unique<Control>(cfg_, *ec_, *sensors_, &curves_);
-    if (!control_->probe(&why)) {
-        if (err)
+    std::shared_ptr<ISensors> sensors(
+        simulation_mode() ? make_sim_sensors()
+                          : make_real_sensors(cpu_temp_source, temp_source));
+    auto control = std::make_shared<Control>(cfg_, *ec, *sensors, &curves_);
+    if (!control->probe(&why)) {
+        control.reset();
+        // probe() may have left the fans in manual mode; hand them back first.
+        const HandBack hb = hand_back_auto(*ec);
+        if (err) {
             *err = why;
-        control_.reset();
-        if (!hand_back_auto() && err)
-            *err += "；交还 EC 自动控制失败，请立即检查风扇状态";
-        ec_.reset();
-        sensors_.reset();
+            if (hb == HandBack::Failed)
+                *err += "；交还 EC 自动控制失败，请立即检查风扇状态";
+            else if (hb == HandBack::Unconfirmed)
+                *err += "；交还 EC 自动控制未确认，请检查风扇状态";
+        }
+        ec.reset();
+        sensors.reset();
         return false;
     }
 
     if (have_cache) {
-        control_->seed_snapshot(previous);
-        control_->start(true);
+        control->seed_snapshot(previous);
+        control->start(true);
     } else {
-        control_->start();
+        control->start();
     }
-    backend_ = ec_->backend();
-    temp_source_ = sensors_->temp_source_name();
-    running_ = true;
-    auto_restore_failed_ = false;
-    logf("control started ({} backend)", backend_);
+    const std::string backend = ec->backend();
+    const std::string temp_source_name = sensors->temp_source_name();
+    {
+        std::lock_guard lock(state_mu_);
+        ec_ = std::move(ec);
+        sensors_ = std::move(sensors);
+        control_ = std::move(control);
+        backend_ = backend;
+        temp_source_ = temp_source_name;
+    }
+    auto_restore_failed_.store(false, std::memory_order_release);
+    auto_restore_unconfirmed_.store(false, std::memory_order_release);
+    running_.store(true, std::memory_order_release);
+    logf("control started ({} backend)", backend);
     return true;
 }
 
 bool Engine::update_curves(const Curves& curves, std::string* err, bool rearm_force_cooling) {
-    if (!running_ || !control_) {
+    std::lock_guard op_lock(op_mu_);
+    std::shared_ptr<Control> control;
+    {
+        std::lock_guard lock(state_mu_);
+        if (!running_.load(std::memory_order_acquire) || !control_) {
+            if (err)
+                *err = "engine is not running";
+            return false;
+        }
+        control = control_;
+    }
+    // Validate here as well: callers other than the curve editor (or a future
+    // hot-update path) must not be able to install a curve that save_curves()
+    // would reject. The engine keeps running with the previous settings.
+    if (!validate_curves(curves)) {
         if (err)
-            *err = "engine is not running";
+            *err = "曲线设置超出允许范围或无效（详见 cfc.log）";
         return false;
     }
     Curves prepared = curves;
     prepared.cpu.rebuild_cache();
     prepared.gpu.rebuild_cache();
-    const Curves previous = curves_;
+    FanAssistConfig previous_assist;
+    {
+        std::lock_guard lock(state_mu_);
+        previous_assist = curves_.fan_assist;
+    }
     // Curve settings do not require reopening sensors, releasing the EC
     // to auto, or rebuilding Control's power histories. Stop the workers,
     // replace the shared Curves object, reset only transient rule latches, then
     // sample immediately. Snapshot temperatures and duties remain visible.
-    control_->stop();
-    curves_ = std::move(prepared);
-    control_->prepare_for_curves_update(previous.fan_assist, rearm_force_cooling);
-    control_->start(true);
+    control->stop();
+    {
+        std::lock_guard lock(state_mu_);
+        curves_ = std::move(prepared);
+    }
+    control->prepare_for_curves_update(previous_assist, rearm_force_cooling);
+    control->start(true);
     log("fan settings updated in place");
     return true;
 }
 
 void Engine::stop() {
-    if (control_) {
-        last_snap_ = control_->snapshot();
-        control_->stop();
-        control_.reset();
+    std::lock_guard op_lock(op_mu_);
+    stop_locked();
+}
+
+void Engine::stop_locked() {
+    std::shared_ptr<Control> control;
+    std::shared_ptr<IEc> ec;
+    std::shared_ptr<ISensors> sensors;
+    bool was_running = false;
+    {
+        std::lock_guard lock(state_mu_);
+        control = std::move(control_);
+        ec = std::move(ec_);
+        sensors = std::move(sensors_);
+        was_running = running_.load(std::memory_order_acquire);
     }
-    if (ec_) {
+    if (control) {
+        const Snapshot snap = control->snapshot();
+        control->stop();
+        {
+            std::lock_guard lock(state_mu_);
+            last_snap_ = snap;
+        }
+        control.reset();
+    }
+    if (ec) {
         // Only a backend that completed init/start may be handed back to auto.
         // Calling set_auto on a half-initialised PawnIO backend would dereference
         // a null execute entry point.
-        if (running_)
-            hand_back_auto();
-        ec_.reset();
+        if (was_running)
+            hand_back_auto(*ec);
+        ec.reset();
     }
-    sensors_.reset();
-    running_ = false;
+    sensors.reset();
+    running_.store(false, std::memory_order_release);
 }
 
-bool Engine::hand_back_auto() {
-    bool ok1 = false;
-    bool ok2 = false;
-    for (int attempt = 1; attempt <= 3 && !(ok1 && ok2); ++attempt) {
-        if (!ok1)
-            ok1 = ec_->set_auto(1) == 0;
-        if (!ok2)
-            ok2 = ec_->set_auto(2) == 0;
-        if (!(ok1 && ok2) && attempt < 3)
+Engine::HandBack Engine::hand_back_auto(IEc& ec) {
+    int r1 = -1;
+    int r2 = -1;
+    for (int attempt = 1; attempt <= 3 && !(r1 == 0 && r2 == 0); ++attempt) {
+        // 0 = confirmed auto; kEcAutoUnconfirmed = accepted but readback still
+        // matched the manual duty, so retry the hand-back as well.
+        if (r1 != 0)
+            r1 = ec.set_auto(1);
+        if (r2 != 0)
+            r2 = ec.set_auto(2);
+        if (!(r1 == 0 && r2 == 0) && attempt < 3)
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
-    auto_restore_failed_ = !(ok1 && ok2);
-    if (auto_restore_failed_)
+    const auto text = [](int r) -> const char* {
+        if (r == 0)
+            return "auto";
+        if (r == kEcAutoUnconfirmed)
+            return "UNCONFIRMED";
+        if (r == kEcTimeout)
+            return "TIMEOUT";
+        return "FAILED";
+    };
+    const auto hard_failure = [](int r) { return r != 0 && r != kEcAutoUnconfirmed; };
+    const bool failed = hard_failure(r1) || hard_failure(r2);
+    const bool unconfirmed =
+        !failed && (r1 == kEcAutoUnconfirmed || r2 == kEcAutoUnconfirmed);
+    auto_restore_failed_.store(failed, std::memory_order_release);
+    auto_restore_unconfirmed_.store(unconfirmed, std::memory_order_release);
+    if (failed) {
         errorf("failed to hand both fans back to EC auto after 3 attempts (fan1 {}, fan2 {})",
-               ok1 ? "auto" : "FAILED", ok2 ? "auto" : "FAILED");
-    else
-        log("fans restored to EC auto");
-    return !auto_restore_failed_;
+               text(r1), text(r2));
+        return HandBack::Failed;
+    }
+    if (unconfirmed) {
+        errorf("EC auto hand-back accepted but not confirmed by readback after 3 attempts "
+               "(fan1 {}, fan2 {})",
+               text(r1), text(r2));
+        return HandBack::Unconfirmed;
+    }
+    log("fans restored to EC auto");
+    return HandBack::Confirmed;
 }
 
 Snapshot Engine::snapshot() const {
-    if (control_)
-        return control_->snapshot();
-    return last_snap_;
+    std::shared_ptr<Control> control;
+    {
+        std::lock_guard lock(state_mu_);
+        control = control_;
+        if (!control)
+            return last_snap_;
+    }
+    return control->snapshot();
 }
 
 std::uint64_t Engine::snapshot_sequence() const {
-    return control_ ? control_->snapshot_sequence() : 0;
+    std::shared_ptr<Control> control;
+    {
+        std::lock_guard lock(state_mu_);
+        control = control_;
+    }
+    return control ? control->snapshot_sequence() : 0;
+}
+
+const Config* Engine::config() const {
+    std::lock_guard lock(state_mu_);
+    return (running_.load(std::memory_order_acquire) || cfg_loaded_) ? &cfg_ : nullptr;
+}
+
+std::string Engine::backend() const {
+    std::lock_guard lock(state_mu_);
+    return backend_;
+}
+
+std::string Engine::temp_source() const {
+    std::lock_guard lock(state_mu_);
+    return temp_source_;
+}
+
+Curves Engine::curves() const {
+    std::lock_guard lock(state_mu_);
+    return curves_;
+}
+
+bool Engine::show_rpm() const {
+    std::lock_guard lock(state_mu_);
+    return curves_.show_rpm;
+}
+
+bool Engine::show_power() const {
+    std::lock_guard lock(state_mu_);
+    return curves_.show_power;
 }
 
 } // namespace cfc

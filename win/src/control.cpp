@@ -597,6 +597,9 @@ void Control::fan_loop(std::stop_token stop, int fan) {
     // Set after a failed EC write: retrying immediately would collide with the
     // ACPI EC driver while it is resetting the controller.
     auto write_pause_until = std::chrono::steady_clock::time_point{};
+    // Fractional-percent remainder for slew limiting, kept across ticks so low
+    // rates are exact; refunded when a step is computed but not written.
+    SlewState slew;
     // Set only when the next control step needs a timer (a curve ramp or a
     // pending retry). A fan that has reached its target
     // is idle here and waits exclusively for the next temperature snapshot.
@@ -668,15 +671,22 @@ void Control::fan_loop(std::stop_token stop, int fan) {
         // Force Cooling overrides both fans to legal 100% and bypasses slew.
         int final_desired = base_target;
         int target = base_target;
+        bool slew_limited = false;
         if (policy.force_cooling) {
             final_desired = 100;
             target = 100;
+            slew.reset();
         } else {
             final_desired =
                 std::clamp(base_target + policy.assist_add[index], 0, max_speed);
             target = final_desired;
-            if (!curve_safety && curves_->rate_limit)
-                target = slew_step(cur_speed, target, curves_->up_rate, curves_->down_rate, dt);
+            if (!curve_safety && curves_->rate_limit) {
+                slew_limited = true;
+                target = slew_step(cur_speed, target, curves_->up_rate, curves_->down_rate, dt,
+                                   slew);
+            } else {
+                slew.reset();
+            }
         }
 
         if (in.curve != nullptr && target != cur_speed)
@@ -691,9 +701,12 @@ void Control::fan_loop(std::stop_token stop, int fan) {
             // outage longer; back off for a second and try the same target again.
             if (ec_.set_speed(fan, target) == 0) {
                 cur_speed = target;
+                slew.commit();
                 std::lock_guard lock(mu_);
                 snap_.fans[index].write_error = false;
             } else {
+                if (slew_limited)
+                    slew.refund(); // the deducted percent was not applied
                 write_pause_until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
                 {
                     std::lock_guard lock(mu_);
@@ -705,12 +718,16 @@ void Control::fan_loop(std::stop_token stop, int fan) {
                 }
                 errorf("fan {}: EC write failed, backing off 1 s (temp {})", fan, in.temp);
             }
-        } else if (target == cur_speed) {
-            // A previous target write may have failed, but the current desired
-            // speed is the duty that is already applied. No retry is pending and
-            // the controller is healthy again.
-            std::lock_guard lock(mu_);
-            snap_.fans[index].write_error = false;
+        } else {
+            if (target != cur_speed && slew_limited)
+                slew.refund(); // computed while backing off; not sent to the EC
+            if (target == cur_speed) {
+                // A previous target write may have failed, but the current desired
+                // speed is the duty that is already applied. No retry is pending and
+                // the controller is healthy again.
+                std::lock_guard lock(mu_);
+                snap_.fans[index].write_error = false;
+            }
         }
 
         {

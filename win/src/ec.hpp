@@ -12,6 +12,11 @@ namespace cfc {
 // call cannot be safely cancelled and the hardware state is uncertain.
 inline constexpr int kEcTimeout = -2;
 
+// Returned when the backend accepted a request to hand a fan back to firmware
+// automatic control but a readback could not confirm that it took effect. The
+// hardware state is uncertain: callers must not report the hand-back as done.
+inline constexpr int kEcAutoUnconfirmed = -3;
+
 // Interface kept close to the original Ec class so the control law is unchanged.
 class IEc {
 public:

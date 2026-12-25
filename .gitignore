@@ -16,6 +16,7 @@ curve.toml
 
 # 工具链与压缩包
 toolchain/
+dist/
 *.zip
 
 # 编辑器 / 系统

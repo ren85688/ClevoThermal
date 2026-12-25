@@ -82,6 +82,8 @@ public:
         duty_[1] = next[1];
         expect_[0] = duty_[0];
         expect_[1] = duty_[1];
+        manual_touched_[0] = true;
+        manual_touched_[1] = true;
         wrote_ = true;
         read_failures_ = 0;
         // The BIOS/EC needs a moment to apply a new duty. Sleep until the first
@@ -96,15 +98,50 @@ public:
             return -1;
         std::lock_guard lock(mu_);
         const bool ok = wmi::set_auto(fan == 1 ? 0x1u : 0x2u);
-        if (ok) {
-            auto_mode_[fan - 1] = true;
-            duty_[fan - 1] = -1;
-            wrote_ = false;
-            read_failures_ = 0;
-            strikes_ = 0;
+        if (!ok) {
+            wake_cv_.notify_all();
+            return -1;
         }
+        if (manual_touched_[fan - 1]) {
+            // The BIOS returns the method id even when the write was skipped
+            // (ECOK=0), so a successful call proves nothing. The fan was driven
+            // with a manual duty before: auto mode is only confirmed when the
+            // readback no longer matches that manual duty. The EC applies mode
+            // changes lazily, so poll briefly before giving up.
+            bool confirmed = false;
+            for (int attempt = 0; attempt < 5; ++attempt) {
+                wmi::FanInfo info;
+                if (wmi::read_fan_info(fan, &info)) {
+                    if (info.duty >= 0 && std::abs(info.duty - duty_[fan - 1]) > kDutyTolerance) {
+                        confirmed = true;
+                        break;
+                    }
+                } else if (wmi::unresponsive()) {
+                    break;
+                }
+                if (attempt < 4)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            }
+            if (!confirmed) {
+                if (wmi::unresponsive()) {
+                    wake_cv_.notify_all();
+                    return -1;
+                }
+                errorf("WMI set_auto(fan {}) accepted but readback still matches manual duty {}; "
+                       "EC auto hand-back is unconfirmed",
+                       fan, duty_[fan - 1]);
+                wake_cv_.notify_all();
+                return kEcAutoUnconfirmed;
+            }
+            manual_touched_[fan - 1] = false;
+        }
+        auto_mode_[fan - 1] = true;
+        duty_[fan - 1] = -1;
+        wrote_ = false;
+        read_failures_ = 0;
+        strikes_ = 0;
         wake_cv_.notify_all();
-        return ok ? 0 : -1;
+        return 0;
     }
 
     bool read_rpms(int* fan1_rpm, int* fan2_rpm) override {
@@ -212,6 +249,9 @@ private:
     int strikes_ = 0;
     int read_failures_ = 0;
     bool auto_mode_[2] = {false, false};
+    // True once set_speed wrote a manual duty for the fan; set_auto only needs
+    // a readback confirmation for fans that were actually taken over.
+    bool manual_touched_[2] = {false, false};
     std::atomic<bool> failed_latched_{false};
     int duty_[2] = {-1, -1};
     int expect_[2] = {-1, -1};

@@ -18,4 +18,9 @@ struct DiskTemp {
 bool read_all(std::vector<DiskTemp>* out, std::string* why, unsigned cache_ms = 5000);
 bool unresponsive();
 
+// Drops the cached topology and forces a fresh enumeration on the next call.
+// Used after the system resumes from sleep: drives may have been removed,
+// re-added or renumbered while suspended, and the old cache must not win.
+void invalidate_cache();
+
 } // namespace cfc::disk

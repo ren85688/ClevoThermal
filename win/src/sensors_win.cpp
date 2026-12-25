@@ -2,6 +2,7 @@
 #include "sensors_timeout.hpp"
 
 #include "dts.hpp"
+#include "gpu_text.hpp"
 #include "log.hpp"
 #include "platform.hpp"
 #include "msr.hpp"
@@ -33,6 +34,12 @@ constexpr std::uint32_t kMsrPkgEnergyStatus = 0x611;  // 32-bit package counter
 constexpr std::uint32_t kMsrPkgThermStatus = 0x1B1;   // package temperature
 constexpr std::uint32_t kMsrThermStatus = 0x19C;      // per-core temperature
 constexpr std::uint32_t kMsrTempTarget = 0x1A2;       // TjMax in bits 23:16
+
+// NVML retry backoff after a transient meter failure (first retry after 2 s,
+// doubling up to 30 s). Kept below the 3-strike sensor-fault window so a single
+// failed sample during a driver hiccup can recover before the sampler trips.
+constexpr int kNvmlInitialBackoffMs = 2000;
+constexpr int kNvmlMaxBackoffMs = 30000;
 
 std::string trim(std::string_view sv) {
     while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r'))
@@ -480,8 +487,41 @@ public:
     }
 
     QueryStatus meter(GpuMeter* out) {
-        if (nvml_ok_ && nvml_meter(out) == QueryStatus::Ok)
-            return QueryStatus::Ok;
+        if (nvml_) {
+            const auto now = std::chrono::steady_clock::now();
+            if (nvml_ok_) {
+                if (nvml_meter(out) == QueryStatus::Ok) {
+                    if (nvml_backoff_ms_ != 0) {
+                        nvml_backoff_ms_ = 0;
+                        log("NVML meter recovered");
+                    }
+                    return QueryStatus::Ok;
+                }
+                // A single failed query (driver reset, GPU asleep, driver
+                // upgrading) used to disable NVML for the rest of the process
+                // and leave nvidia-smi (a process spawn per sample) as the only
+                // source. Fall back to nvidia-smi now, but retry NVML later
+                // with exponential backoff.
+                nvml_ok_ = false;
+                nvml_backoff_ms_ = std::min(nvml_backoff_ms_ > 0 ? nvml_backoff_ms_ * 2
+                                                                  : kNvmlInitialBackoffMs,
+                                            kNvmlMaxBackoffMs);
+                nvml_retry_at_ = now + std::chrono::milliseconds(nvml_backoff_ms_);
+                logf("NVML meter query failed; using nvidia-smi, retrying NVML in {} ms",
+                     nvml_backoff_ms_);
+            } else if (now >= nvml_retry_at_) {
+                if (nvml_meter(out) == QueryStatus::Ok) {
+                    nvml_ok_ = true;
+                    nvml_backoff_ms_ = 0;
+                    log("NVML meter recovered");
+                    return QueryStatus::Ok;
+                }
+                nvml_backoff_ms_ = std::min(nvml_backoff_ms_ > 0 ? nvml_backoff_ms_ * 2
+                                                                  : kNvmlInitialBackoffMs,
+                                            kNvmlMaxBackoffMs);
+                nvml_retry_at_ = now + std::chrono::milliseconds(nvml_backoff_ms_);
+            }
+        }
         return smi_meter(out);
     }
 
@@ -495,69 +535,13 @@ public:
         const auto st = run_capture(cmd, kNvidiaSmiTimeoutMs, text);
         if (st != QueryStatus::Ok)
             return st;
-        if (trim(text).empty())
-            return QueryStatus::Failed; // an empty meter line is not a reading
-
         // One line per GPU; the fan curve follows GPU 0, same as nvidia-smi's own
         // default on a single-dGPU laptop.
-        const auto line_end = text.find('\n');
-        const std::string line = trim(text.substr(0, line_end));
-
-        int field = 0;
-        std::optional<int> temp;
-        double power = 0.0;
-        int util = 0;
-        bool util_valid = false;
-        const auto parse_int = [](const std::string& s, long lo, long hi, long* value) {
-            if (s.empty() || s[0] == '[')
-                return false;
-            char* end = nullptr;
-            errno = 0;
-            const long v = std::strtol(s.c_str(), &end, 10);
-            if (errno != 0 || end != s.c_str() + s.size() || v < lo || v > hi)
-                return false;
-            *value = v;
-            return true;
-        };
-        std::size_t pos = 0;
-        while (pos <= line.size()) {
-            const auto comma = line.find(',', pos);
-            const std::string part =
-                trim(line.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos));
-            if (field == 0) {
-                long v = 0;
-                if (parse_int(part, 0, 150, &v))
-                    temp = static_cast<int>(v);
-            } else if (field == 1) {
-                // Power can read "[N/A]" on a suspended laptop GPU. That is not a
-                // failed query: the temperature is the value the control law
-                // needs, so an unavailable wattage is treated as zero.
-                char* end = nullptr;
-                errno = 0;
-                const double v = std::strtod(part.c_str(), &end);
-                if (!part.empty() && part[0] != '[' && errno == 0 &&
-                    end == part.c_str() + part.size() && std::isfinite(v) && v >= 0.0 &&
-                    v < 100000.0)
-                    power = v;
-            } else if (field == 2) {
-                long v = 0;
-                if (parse_int(part, 0, 100, &v)) {
-                    util = static_cast<int>(v);
-                    util_valid = true;
-                }
-            }
-            field++;
-            if (comma == std::string::npos)
-                break;
-            pos = comma + 1;
-        }
-
-        if (!temp || field < 2)
-            return QueryStatus::Failed;
-        out->temp_c = *temp;
-        out->power_w = power;
-        out->util_pct = util < 0 ? 0 : (util > 100 ? 100 : util);
-        out->util_valid = util_valid;
+        GpuMeter meter;
+        if (!parse_smi_meter_text(text, &meter))
+            return QueryStatus::Failed; // no valid temperature line is not a reading
+        if (out)
+            *out = meter;
         return QueryStatus::Ok;
     }
 
@@ -605,10 +589,10 @@ public:
 
     QueryStatus nvml_meter(GpuMeter* out) {
         unsigned temp = 0;
-        if (nvml_temp_(dev_, 0, &temp) != 0) {
-            nvml_ok_ = false;
+        // Do not clear nvml_ok_ here: meter() owns the retry/backoff state so a
+        // transient failure does not disable NVML for the whole process.
+        if (nvml_temp_(dev_, 0, &temp) != 0)
             return QueryStatus::Failed;
-        }
         double power = 0.0;
         unsigned milliwatts = 0;
         if (nvml_power_(dev_, &milliwatts) == 0)
@@ -641,39 +625,8 @@ public:
 
         out->names.clear();
         out->unidentified = false;
-        std::size_t pos = 0;
-        while (pos < text.size()) {
-            const auto nl = text.find('\n', pos);
-            const std::string line =
-                trim(text.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos));
-            pos = nl == std::string::npos ? text.size() : nl + 1;
-            if (line.empty())
-                continue;
-            // "1234, C:\path\app.exe": the process name is everything after the
-            // first comma, because a full path contains no commas but the pid
-            // field is fixed.
-            const auto comma = line.find(',');
-            const std::string name = comma == std::string::npos ? line : trim(line.substr(comma + 1));
-            if (name.empty())
-                out->unidentified = true;
-            else
-                out->names.push_back(name);
-        }
-
-        out->in_use = false;
-        for (const auto& name : out->names) {
-            bool excluded = false;
-            for (const auto& pat : exclude) {
-                if (!pat.empty() && name.find(pat) != std::string::npos) {
-                    excluded = true;
-                    break;
-                }
-            }
-            if (!excluded) {
-                out->in_use = true;
-                break;
-            }
-        }
+        parse_smi_compute_apps(text, out);
+        out->in_use = gpu_clients_in_use(out->names, exclude);
         return QueryStatus::Ok;
     }
 
@@ -696,6 +649,10 @@ private:
     FnName nvml_name_ = nullptr;
     void* dev_ = nullptr;
     bool nvml_ok_ = false;
+    // Retry schedule after a transient NVML failure; nvidia-smi covers samples
+    // while NVML is backed off.
+    int nvml_backoff_ms_ = 0;
+    std::chrono::steady_clock::time_point nvml_retry_at_{};
     bool smi_ok_ = false;
 
     std::wstring smi_;

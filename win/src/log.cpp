@@ -3,6 +3,8 @@
 
 #include <atomic>
 #include <ctime>
+#include <fcntl.h>
+#include <io.h>
 
 namespace cfc {
 namespace {
@@ -31,17 +33,32 @@ void init_log(const std::string& path) {
         std::fclose(g_file);
         g_file = nullptr;
     }
-    if (std::FILE* f = std::fopen(path.c_str(), "rb")) {
-        std::fseek(f, 0, SEEK_END);
-        const long size = std::ftell(f);
-        std::fclose(f);
-        if (size > kMaxLogBytes) {
-            std::string bak = path + ".1";
-            std::remove(bak.c_str());
-            std::rename(path.c_str(), bak.c_str());
+    // Wide Win32 APIs: the log lives beside the exe or under %LOCALAPPDATA%,
+    // either of which can contain non-ASCII characters or exceed MAX_PATH.
+    const std::wstring wpath = win_path_utf8(path);
+    WIN32_FILE_ATTRIBUTE_DATA attr{};
+    if (::GetFileAttributesExW(wpath.c_str(), GetFileExInfoStandard, &attr)) {
+        const ULONGLONG size =
+            (static_cast<ULONGLONG>(attr.nFileSizeHigh) << 32) | attr.nFileSizeLow;
+        if (size > static_cast<ULONGLONG>(kMaxLogBytes)) {
+            const std::wstring bak = wpath + L".1";
+            ::DeleteFileW(bak.c_str());
+            ::MoveFileExW(wpath.c_str(), bak.c_str(), MOVEFILE_REPLACE_EXISTING);
         }
     }
-    g_file = std::fopen(path.c_str(), "ab");
+    HANDLE h = ::CreateFileW(wpath.c_str(), FILE_APPEND_DATA,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                             OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return;
+    const int fd = ::_open_osfhandle(reinterpret_cast<intptr_t>(h), _O_APPEND | _O_BINARY);
+    if (fd < 0) {
+        ::CloseHandle(h);
+        return;
+    }
+    g_file = ::_fdopen(fd, "ab");
+    if (!g_file)
+        ::_close(fd);
 }
 
 void set_level(Level lv) {

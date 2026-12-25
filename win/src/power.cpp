@@ -1,11 +1,16 @@
 #include "power.hpp"
 
 #include "log.hpp"
+#include "platform.hpp"
+#include "power_backup.hpp"
 
 #include <windows.h>
+#include <objbase.h>
 #include <powrprof.h>
 
-#include <cstring>
+#include <algorithm>
+#include <string>
+#include <vector>
 
 namespace cfc::power {
 namespace {
@@ -21,12 +26,9 @@ const GUID kSettingLinkStatePower = {0xee12f906,
 constexpr DWORD kMaxPowerSavings = 2;
 constexpr DWORD kOff = 0;
 
-struct Saved {
-    bool valid = false;
-    DWORD ac = kOff;
-    DWORD dc = kOff;
-};
-Saved g_saved;
+// Originals are persisted here (one entry per power plan touched) so a restart
+// while saving is enabled can still restore what was overwritten.
+std::string backup_path() { return to_utf8(data_dir() / L"power_aspm_backup.toml"); }
 
 GUID* active_scheme() {
     GUID* scheme = nullptr;
@@ -35,12 +37,40 @@ GUID* active_scheme() {
     return scheme;
 }
 
+std::string guid_to_text(const GUID& g) {
+    wchar_t buf[64] = {};
+    if (::StringFromGUID2(g, buf, 64) <= 0)
+        return {};
+    std::wstring text(buf);
+    if (text.size() >= 2 && text.front() == L'{' && text.back() == L'}')
+        text = text.substr(1, text.size() - 2);
+    return to_utf8(text);
+}
+
+bool text_to_guid(const std::string& text, GUID* out) {
+    if (text.empty() || text.size() > 64)
+        return false;
+    const std::wstring wide = L"{" + to_utf16(text) + L"}";
+    return ::CLSIDFromString(wide.c_str(), out) == S_OK;
+}
+
 bool read_index(const GUID& scheme, bool ac, DWORD* value) {
     const DWORD rc = ac ? ::PowerReadACValueIndex(nullptr, &scheme, &kSubgroupPciExpress,
                                                   &kSettingLinkStatePower, value)
                         : ::PowerReadDCValueIndex(nullptr, &scheme, &kSubgroupPciExpress,
                                                   &kSettingLinkStatePower, value);
     return rc == ERROR_SUCCESS;
+}
+
+// False only when Windows reports that the plan (or its setting) no longer
+// exists; other errors keep the backup entry for a later retry.
+bool scheme_exists(const GUID& scheme) {
+    DWORD value = 0;
+    const DWORD rc = ::PowerReadACValueIndex(nullptr, &scheme, &kSubgroupPciExpress,
+                                             &kSettingLinkStatePower, &value);
+    if (rc == ERROR_SUCCESS)
+        return true;
+    return rc != ERROR_FILE_NOT_FOUND && rc != ERROR_PATH_NOT_FOUND;
 }
 
 bool write_index(const GUID& scheme, bool ac, DWORD value) {
@@ -65,6 +95,61 @@ bool reapply(const GUID& scheme, std::string* why) {
     return true;
 }
 
+std::vector<PowerBackupEntry> load_backup() {
+    std::vector<PowerBackupEntry> entries;
+    std::string text;
+    if (!read_file_utf8(backup_path(), &text))
+        return entries;
+    if (!parse_power_backup(text, &entries))
+        log("电源计划原值备份文件包含无效条目，已忽略无法解析的部分");
+    return entries;
+}
+
+bool save_backup(const std::vector<PowerBackupEntry>& entries) {
+    if (entries.empty())
+        return remove_file_utf8(backup_path());
+    const std::string path = backup_path();
+    const std::string tmp = path + ".tmp";
+    if (!write_file_utf8(tmp, format_power_backup(entries)))
+        return false;
+    if (!move_file_replace_utf8(tmp, path)) {
+        remove_file_utf8(tmp);
+        return false;
+    }
+    return true;
+}
+
+// Writes AC and DC indexes together; if either write or the re-apply fails the
+// previous values are put back so the plan is never left half-changed. Only the
+// currently active plan is re-activated: PowerSetActiveScheme on a plan that is
+// not active would switch the user's active power plan.
+bool apply_pair(const GUID& scheme, DWORD ac, DWORD dc, bool is_active, std::string* why) {
+    DWORD prev_ac = 0;
+    DWORD prev_dc = 0;
+    if (!read_index(scheme, true, &prev_ac) || !read_index(scheme, false, &prev_dc)) {
+        if (why)
+            *why = "无法读取 PCIe 电源设置";
+        return false;
+    }
+    const bool wrote_ac = write_index(scheme, true, ac);
+    const bool wrote_dc = wrote_ac && write_index(scheme, false, dc);
+    bool applied = false;
+    if (wrote_ac && wrote_dc)
+        applied = is_active ? reapply(scheme, why) : true;
+    if (!applied) {
+        if (wrote_ac)
+            write_index(scheme, true, prev_ac);
+        if (wrote_dc)
+            write_index(scheme, false, prev_dc);
+        if (is_active)
+            reapply(scheme, nullptr);
+        if (why && why->empty())
+            *why = "无法写入 PCIe 电源设置";
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 bool pcie_saving_active() {
@@ -79,49 +164,89 @@ bool pcie_saving_active() {
 }
 
 bool set_pcie_saving(bool on, std::string* why) {
-    GUID* scheme = active_scheme();
-    if (!scheme) {
+    GUID* active = active_scheme();
+    if (!active) {
         if (why)
             *why = "无法读取当前电源计划";
         return false;
     }
+    const GUID active_guid = *active;
+    ::LocalFree(active);
 
-    DWORD ac = 0;
-    DWORD dc = 0;
-    if (!read_index(*scheme, true, &ac) || !read_index(*scheme, false, &dc)) {
-        ::LocalFree(scheme);
-        if (why)
-            *why = "无法读取 PCIe 电源设置";
-        return false;
+    if (on) {
+        std::vector<PowerBackupEntry> entries = load_backup();
+        const std::string active_text = guid_to_text(active_guid);
+        const bool known = !entries.empty() && std::any_of(
+            entries.begin(), entries.end(),
+            [&](const PowerBackupEntry& e) { return e.scheme == active_text; });
+        if (!known) {
+            DWORD ac = 0;
+            DWORD dc = 0;
+            if (!read_index(active_guid, true, &ac) || !read_index(active_guid, false, &dc)) {
+                if (why)
+                    *why = "无法读取 PCIe 电源设置";
+                return false;
+            }
+            if (ac == kMaxPowerSavings && dc == kMaxPowerSavings) {
+                log("PCIe ASPM 已是最大节能，无需改写");
+                return true;
+            }
+            entries.push_back(PowerBackupEntry{active_text, ac, dc});
+            // Persist the originals *before* touching the plan: if the file
+            // cannot be written, nothing is changed and nothing is forgotten.
+            if (!save_backup(entries)) {
+                if (why)
+                    *why = "无法保存原 PCIe 电源设置备份";
+                return false;
+            }
+        }
+        if (!apply_pair(active_guid, kMaxPowerSavings, kMaxPowerSavings, true, why))
+            return false; // backup file stays for a later restore attempt
+        logf("PCIe ASPM set to max power savings (AC/DC {})", kMaxPowerSavings);
+        return true;
     }
 
-    if (on && !g_saved.valid) {
-        g_saved.valid = true;
-        g_saved.ac = ac;
-        g_saved.dc = dc;
+    // Turning saving off: restore every plan whose originals were recorded.
+    std::vector<PowerBackupEntry> entries = load_backup();
+    if (entries.empty()) {
+        // Legacy path (e.g. first run after upgrading from a build that kept
+        // the originals only in memory): fall back to the previous behaviour.
+        if (!apply_pair(active_guid, kOff, kOff, true, why))
+            return false;
+        logf("PCIe ASPM restored to {} (no backup of original value was available)", kOff);
+        return true;
     }
 
-    const DWORD target_ac = on ? kMaxPowerSavings : (g_saved.valid ? g_saved.ac : kOff);
-    const DWORD target_dc = on ? kMaxPowerSavings : (g_saved.valid ? g_saved.dc : kOff);
-
-    const bool wrote = write_index(*scheme, true, target_ac) && write_index(*scheme, false, target_dc);
-    if (!wrote) {
-        ::LocalFree(scheme);
-        if (why)
-            *why = "无法写入 PCIe 电源设置";
-        return false;
+    std::vector<PowerBackupEntry> remaining;
+    bool ok = true;
+    for (const auto& e : entries) {
+        GUID scheme{};
+        if (!text_to_guid(e.scheme, &scheme)) {
+            logf("电源计划备份中的 GUID \"{}\" 无效，已忽略", e.scheme);
+            continue;
+        }
+        if (!scheme_exists(scheme)) {
+            logf("电源计划 {} 已不存在，跳过恢复", e.scheme);
+            continue;
+        }
+        std::string err;
+        const bool is_active = ::IsEqualGUID(scheme, active_guid) != FALSE;
+        if (!apply_pair(scheme, e.ac, e.dc, is_active, &err)) {
+            ok = false;
+            remaining.push_back(e); // keep so the next attempt can retry
+            if (why && why->empty())
+                *why = err.empty() ? "无法恢复 PCIe 电源设置" : err;
+        }
     }
-    if (!reapply(*scheme, why)) {
-        ::LocalFree(scheme);
-        return false;
+    if (ok) {
+        // Originals restored; the backup is no longer needed. A failure to
+        // delete it is harmless: the same values would just be rewritten.
+        save_backup({});
+        logf("PCIe ASPM restored for {} power plan(s)", entries.size());
+    } else if (!remaining.empty()) {
+        save_backup(remaining);
     }
-    ::LocalFree(scheme);
-
-    if (!on)
-        g_saved.valid = false;
-    logf("PCIe ASPM set to {} ({} / {})", on ? "max power savings" : "restored", target_ac,
-         target_dc);
-    return true;
+    return ok;
 }
 
 } // namespace cfc::power

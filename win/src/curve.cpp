@@ -9,26 +9,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <filesystem>
-#include <fstream>
+#include <sstream>
 
 namespace cfc {
 namespace {
 
 constexpr int kMinPoints = 2;
 constexpr int kMaxPoints = 32;
-
-std::wstring utf8_to_wide(const std::string& text) {
-    if (text.empty())
-        return {};
-    const int count = ::MultiByteToWideChar(CP_UTF8, 0, text.data(),
-                                            static_cast<int>(text.size()), nullptr, 0);
-    std::wstring result(static_cast<std::size_t>(count), L'\0');
-    if (count > 0)
-        ::MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
-                              result.data(), count);
-    return result;
-}
 
 bool validate(const FanCurve& c, std::string_view name) {
     if (static_cast<int>(c.points.size()) < kMinPoints) {
@@ -300,8 +287,7 @@ Curves default_curves() {
 }
 
 std::optional<Curves> load_curves(const std::string& path) {
-    std::error_code ec;
-    if (!std::filesystem::exists(path, ec)) {
+    if (!file_exists_utf8(path)) {
         const Curves defaults = default_curves();
         if (!save_curves(path, defaults)) {
             errorf("cannot create {}", path);
@@ -311,9 +297,14 @@ std::optional<Curves> load_curves(const std::string& path) {
         return defaults;
     }
 
+    std::string text;
+    if (!read_file_utf8(path, &text)) {
+        errorf("cannot read {}", path);
+        return std::nullopt;
+    }
     toml::table root;
     try {
-        root = toml::parse_file(path);
+        root = toml::parse(text, path);
     } catch (const toml::parse_error& e) {
         errorf("cannot parse {}: {}", path, std::string_view{e.description()});
         return std::nullopt;
@@ -403,25 +394,21 @@ std::optional<Curves> load_curves(const std::string& path) {
     if (legacy_disabled) {
         // v2.17 removes the original control law. Preserve a byte-for-byte copy
         // before rewriting an explicitly disabled legacy curve to curve-only.
-        std::filesystem::path backup = path + ".pre-v2.17.bak";
-        std::error_code backup_ec;
-        for (int n = 1; std::filesystem::exists(backup, backup_ec) && n < 100; ++n)
+        std::string backup = path + ".pre-v2.17.bak";
+        for (int n = 1; file_exists_utf8(backup) && n < 100; ++n)
             backup = path + ".pre-v2.17.bak." + std::to_string(n);
-        bool backed_up = false;
-        std::filesystem::copy_file(path, backup, std::filesystem::copy_options::none, backup_ec);
-        if (!backup_ec)
-            backed_up = true;
+        const bool backed_up = copy_file_utf8(path, backup);
         if (backed_up) {
             logf("curve.toml used removed enabled=false mode; backup saved to {} and curve-only control enabled",
-                 backup.string());
+                 backup);
             if (save_curves(path, c))
                 logf("{} migrated to curve-only control", path);
             else
                 errorf("{} could not be rewritten after curve-only migration; using migrated settings in memory",
                        path);
         } else {
-            errorf("curve.toml used removed enabled=false mode; could not write backup {}: {}",
-                   backup.string(), backup_ec.message());
+            errorf("curve.toml used removed enabled=false mode; could not write backup {}",
+                   backup);
             errorf("{} was left untouched because its backup failed; using migrated curve-only settings in memory",
                    path);
         }
@@ -429,33 +416,49 @@ std::optional<Curves> load_curves(const std::string& path) {
     return c;
 }
 
-bool save_curves(const std::string& path, const Curves& curves) {
+bool validate_curves(const Curves& curves) {
     if (!validate(curves.cpu, "cpu") || !validate(curves.gpu, "gpu"))
         return false;
-    if (curves.interval_sec < 1 || curves.interval_sec > 10)
-        return false;
-    if (curves.transition_c < 0 || curves.transition_c > 20)
-        return false;
-    if (curves.up_rate < 1 || curves.up_rate > 100 || curves.down_rate < 1 ||
-        curves.down_rate > 100)
-        return false;
-    if (curves.tick_ms < 50 || curves.tick_ms > 1000)
-        return false;
-    if (curves.pch_refresh_ms < 500 || curves.pch_refresh_ms > 60000 ||
-        curves.disk_refresh_ms < 500 || curves.disk_refresh_ms > 60000)
-        return false;
-    if (!valid_fan_assist(curves.fan_assist) || !valid_force_cooling(curves.force_cooling))
-        return false;
-
-    // Write a sibling temp file, flush and close it, then atomically replace the
-    // destination. Appending ".tmp" keeps the rename on the same volume.
-    const std::string temp_path = path + ".tmp";
-    std::ofstream out(temp_path, std::ios::binary | std::ios::trunc);
-    if (!out) {
-        errorf("cannot create temporary curve file {}", temp_path);
+    if (curves.interval_sec < 1 || curves.interval_sec > 10) {
+        logf("curve: interval {} is outside 1-10 s", curves.interval_sec);
         return false;
     }
+    if (curves.transition_c < 0 || curves.transition_c > 20) {
+        logf("curve: transition {} is outside 0-20 C", curves.transition_c);
+        return false;
+    }
+    if (curves.up_rate < 1 || curves.up_rate > 100 || curves.down_rate < 1 ||
+        curves.down_rate > 100) {
+        logf("curve: up_rate/down_rate {}/{} is outside 1-100 %/s", curves.up_rate,
+             curves.down_rate);
+        return false;
+    }
+    if (curves.tick_ms < 50 || curves.tick_ms > 1000) {
+        logf("curve: tick_ms {} is outside 50-1000 ms", curves.tick_ms);
+        return false;
+    }
+    if (curves.pch_refresh_ms < 500 || curves.pch_refresh_ms > 60000 ||
+        curves.disk_refresh_ms < 500 || curves.disk_refresh_ms > 60000) {
+        logf("curve: pch_refresh_ms/disk_refresh_ms {}/{} is outside 500-60000 ms",
+             curves.pch_refresh_ms, curves.disk_refresh_ms);
+        return false;
+    }
+    if (!valid_fan_assist(curves.fan_assist)) {
+        log("curve: [fan_assist] is invalid (check level ordering and thresholds)");
+        return false;
+    }
+    if (!valid_force_cooling(curves.force_cooling)) {
+        log("curve: [force_cooling] is invalid");
+        return false;
+    }
+    return true;
+}
 
+bool save_curves(const std::string& path, const Curves& curves) {
+    if (!validate_curves(curves))
+        return false;
+
+    std::ostringstream out;
     out << "# ClevoFanControl 风扇曲线（由界面保存，也可手动编辑）\n"
            "# points = [[温度 °C, 转速 %], ...]，温度必须严格升序；\n"
            "# 温度达到 safety_temp 时强制 100%。\n";
@@ -500,24 +503,19 @@ bool save_curves(const std::string& path, const Curves& curves) {
     out << "\n[force_cooling]\n";
     out << "enabled = " << (f.enabled ? "true" : "false") << "\n";
     out << "target_temp = " << f.target_temp << "\n";
-    out.flush();
-    const bool written = static_cast<bool>(out);
-    out.close();
-    if (!written || !out) {
-        errorf("cannot finish writing temporary curve file {}", temp_path);
-        std::error_code remove_ec;
-        std::filesystem::remove(temp_path, remove_ec);
+
+    // Write a sibling temp file (wide API, flushes), then atomically replace the
+    // destination. Appending ".tmp" keeps the rename on the same volume.
+    const std::string temp_path = path + ".tmp";
+    if (!write_file_utf8(temp_path, out.str())) {
+        errorf("cannot create temporary curve file {}", temp_path);
         return false;
     }
-    const std::wstring wide_temp = utf8_to_wide(temp_path);
-    const std::wstring wide_path = utf8_to_wide(path);
-    if (!::MoveFileExW(wide_temp.c_str(), wide_path.c_str(),
-                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    if (!move_file_replace_utf8(temp_path, path)) {
         const DWORD error = ::GetLastError();
         errorf("cannot atomically replace {} with {} (Windows error {})", path, temp_path,
                error);
-        std::error_code remove_ec;
-        std::filesystem::remove(temp_path, remove_ec);
+        remove_file_utf8(temp_path);
         return false;
     }
     return true;

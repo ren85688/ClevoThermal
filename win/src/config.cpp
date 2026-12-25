@@ -2,6 +2,7 @@
 
 #include "config_util.hpp"
 #include "log.hpp"
+#include "platform.hpp"
 
 #include <toml.hpp>
 
@@ -9,8 +10,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <filesystem>
-#include <fstream>
 
 namespace cfc {
 namespace {
@@ -26,46 +25,55 @@ const unsigned char kDefaultConfig[] = {
 };
 
 bool write_default_config(const std::string& path) {
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out)
-        return false;
-    out.write(reinterpret_cast<const char*>(kDefaultConfig),
-              static_cast<std::streamsize>(sizeof(kDefaultConfig)));
-    return static_cast<bool>(out);
+    return write_file_utf8(path, std::string_view(reinterpret_cast<const char*>(kDefaultConfig),
+                                                   sizeof(kDefaultConfig)));
 }
 
-std::optional<FanLimits> parse_limits(const toml::table& t, std::string_view name) {
-    auto max_speed = t["max_speed"].value<int64_t>();
-    if (!max_speed) {
-        logf("[{}] missing or non-integer key 'max_speed'", name);
-        return std::nullopt;
-    }
-    const auto checked = checked_int(*max_speed, 0, 100);
-    if (!checked) {
-        logf("[{}] 'max_speed' must be within 0-100", name);
-        return std::nullopt;
-    }
-    FanLimits limits;
-    limits.max_speed = *checked;
-    return limits;
-}
-
-} // namespace
-
-bool update_config_keys(const std::string& path,
-                        const std::vector<std::pair<std::string, std::string>>& values) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in)
+// All config file IO goes through the UTF-8 helpers (wide Win32 APIs) so
+// non-ASCII profile paths and long paths work; edits are written to a temp file
+// and atomically replace the original so a crash cannot truncate config.toml.
+bool read_lines_utf8(const std::string& path, std::vector<std::string>* lines) {
+    std::string text;
+    if (!read_file_utf8(path, &text))
         return false;
-
-    std::vector<std::string> lines;
-    std::string line;
-    while (std::getline(in, line)) {
+    lines->clear();
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        const std::size_t nl = text.find('\n', pos);
+        std::string line = text.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
         if (!line.empty() && line.back() == '\r')
             line.pop_back();
-        lines.push_back(line);
+        lines->push_back(std::move(line));
+        if (nl == std::string::npos)
+            break;
+        pos = nl + 1;
     }
-    in.close();
+    return true;
+}
+
+bool write_lines_utf8(const std::string& path, const std::vector<std::string>& lines) {
+    std::string data;
+    for (const auto& l : lines) {
+        data += l;
+        data += "\r\n";
+    }
+    const std::string tmp = path + ".tmp";
+    if (!write_file_utf8(tmp, data))
+        return false;
+    if (!move_file_replace_utf8(tmp, path)) {
+        remove_file_utf8(tmp);
+        return false;
+    }
+    return true;
+}
+
+// Replaces `key=...` entries inside [general] with the given raw replacement,
+// appending when absent and collapsing duplicates (invalid TOML).
+bool update_general_entries(const std::string& path,
+                            const std::vector<std::pair<std::string, std::string>>& entries) {
+    std::vector<std::string> lines;
+    if (!read_lines_utf8(path, &lines))
+        return false;
 
     int general = -1;
     for (std::size_t i = 0; i < lines.size(); i++) {
@@ -79,8 +87,7 @@ bool update_config_keys(const std::string& path,
     if (general < 0)
         return false;
 
-    for (const auto& [key, value] : values) {
-        const std::string replacement = key + "=\"" + value + "\"";
+    for (const auto& [key, replacement] : entries) {
         std::vector<std::size_t> matches;
         std::size_t insert_at = static_cast<std::size_t>(general) + 1;
         for (std::size_t i = static_cast<std::size_t>(general) + 1; i < lines.size(); i++) {
@@ -108,73 +115,38 @@ bool update_config_keys(const std::string& path,
                 lines.erase(lines.begin() + static_cast<std::ptrdiff_t>(matches[k]));
         }
     }
+    return write_lines_utf8(path, lines);
+}
 
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out)
-        return false;
-    for (const auto& l : lines)
-        out << l << "\r\n";
-    return static_cast<bool>(out);
+std::optional<FanLimits> parse_limits(const toml::table& t, std::string_view name) {
+    auto max_speed = t["max_speed"].value<int64_t>();
+    if (!max_speed) {
+        logf("[{}] missing or non-integer key 'max_speed'", name);
+        return std::nullopt;
+    }
+    const auto checked = checked_int(*max_speed, 0, 100);
+    if (!checked) {
+        logf("[{}] 'max_speed' must be within 0-100", name);
+        return std::nullopt;
+    }
+    FanLimits limits;
+    limits.max_speed = *checked;
+    return limits;
+}
+
+} // namespace
+
+bool update_config_keys(const std::string& path,
+                        const std::vector<std::pair<std::string, std::string>>& values) {
+    std::vector<std::pair<std::string, std::string>> entries;
+    entries.reserve(values.size());
+    for (const auto& [key, value] : values)
+        entries.emplace_back(key, key + "=\"" + value + "\"");
+    return update_general_entries(path, entries);
 }
 
 bool update_config_flag(const std::string& path, const std::string& key, bool value) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in)
-        return false;
-
-    std::vector<std::string> lines;
-    std::string line;
-    while (std::getline(in, line)) {
-        if (!line.empty() && line.back() == '\r')
-            line.pop_back();
-        lines.push_back(line);
-    }
-    in.close();
-
-    int general = -1;
-    for (std::size_t i = 0; i < lines.size(); i++) {
-        std::string t = lines[i];
-        t.erase(0, t.find_first_not_of(" \t"));
-        if (t == "[general]") {
-            general = static_cast<int>(i);
-            break;
-        }
-    }
-    if (general < 0)
-        return false;
-
-    const std::string replacement = key + "=" + (value ? "true" : "false");
-    std::vector<std::size_t> matches;
-    std::size_t insert_at = static_cast<std::size_t>(general) + 1;
-    for (std::size_t i = static_cast<std::size_t>(general) + 1; i < lines.size(); i++) {
-        std::string t = lines[i];
-        t.erase(0, t.find_first_not_of(" \t"));
-        if (!t.empty() && t.front() == '[')
-            break;
-        std::string code = t.substr(0, t.find('#'));
-        const auto eq = code.find('=');
-        std::string name = eq == std::string::npos ? code : code.substr(0, eq);
-        while (!name.empty() && (name.back() == ' ' || name.back() == '\t'))
-            name.pop_back();
-        if (name == key)
-            matches.push_back(i);
-        insert_at = i + 1;
-    }
-    if (matches.empty()) {
-        lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(insert_at), replacement);
-    } else {
-        lines[matches.front()] = replacement;
-        // Duplicate keys are invalid TOML; drop any that an older build left.
-        for (std::size_t k = matches.size(); k-- > 1;)
-            lines.erase(lines.begin() + static_cast<std::ptrdiff_t>(matches[k]));
-    }
-
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out)
-        return false;
-    for (const auto& l : lines)
-        out << l << "\r\n";
-    return static_cast<bool>(out);
+    return update_general_entries(path, {{key, key + "=" + (value ? "true" : "false")}});
 }
 
 std::optional<Config> load_config(const std::string& path) {
@@ -182,18 +154,23 @@ std::optional<Config> load_config(const std::string& path) {
     // Only a missing file triggers this. A file that exists but fails to parse
     // is reported instead of being overwritten, so a broken config a user edited
     // is never silently replaced.
-    std::error_code ec;
-    if (!std::filesystem::exists(path, ec) && !ec) {
+    if (!file_exists_utf8(path)) {
         if (!write_default_config(path)) {
-            logf("no config at {} and cannot create it: {}", path, std::strerror(errno));
+            logf("no config at {} and cannot create it", path);
             return std::nullopt;
         }
         logf("no config at {}, wrote the built-in default", path);
     }
 
+    std::string text;
+    if (!read_file_utf8(path, &text)) {
+        logf("cannot read {}", path);
+        return std::nullopt;
+    }
+
     toml::table root;
     try {
-        root = toml::parse_file(path);
+        root = toml::parse(text, path);
     } catch (const toml::parse_error& e) {
         logf("cannot parse {}: {}", path, std::string_view{e.description()});
         return std::nullopt;

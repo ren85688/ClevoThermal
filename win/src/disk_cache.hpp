@@ -35,6 +35,14 @@ public:
     // finds no temperature-capable device.
     void note_all_samples_failed() { force_ = true; }
 
+    // Forget all past attempts (sleep/resume, manual refresh): the next due()
+    // returns true regardless of the previous interval.
+    void reset() {
+        attempted_ = false;
+        force_ = false;
+        attempted_at_ms_ = 0;
+    }
+
 private:
     bool attempted_ = false;
     bool force_ = false;

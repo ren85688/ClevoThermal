@@ -85,9 +85,12 @@ void io_worker(std::shared_ptr<State> state) {
     struct ExitGuard {
         std::shared_ptr<State> state;
         ~ExitGuard() {
-            state->inner.reset();
+            // `inner` is read by unresponsive()/transact()/the destructor from
+            // other threads; reset it under the state lock so those reads never
+            // race with the destruction of the backend.
             {
                 std::lock_guard lock(state->mu);
+                state->inner.reset();
                 state->worker_exited = true;
             }
             state->cv.notify_all();
@@ -96,6 +99,7 @@ void io_worker(std::shared_ptr<State> state) {
 
     for (;;) {
         Request request;
+        IEc* inner = nullptr;
         {
             std::unique_lock lock(state->mu);
             state->cv.wait(lock, [&] { return state->stop || state->request_ready; });
@@ -103,8 +107,9 @@ void io_worker(std::shared_ptr<State> state) {
                 return;
             request = state->request;
             state->request_ready = false;
+            inner = state->inner.get();
         }
-        Reply reply = execute(*state->inner, request);
+        Reply reply = execute(*inner, request);
         {
             std::lock_guard lock(state->mu);
             state->reply = std::move(reply);
@@ -125,9 +130,10 @@ public:
     }
 
     ~TimedEc() override {
-        const bool inner_unresponsive = state_->inner && state_->inner->unresponsive();
+        bool inner_unresponsive = false;
         {
             std::lock_guard lock(state_->mu);
+            inner_unresponsive = state_->inner && state_->inner->unresponsive();
             state_->stop = true;
         }
         state_->cv.notify_all();
@@ -185,19 +191,20 @@ public:
     }
 
     bool unresponsive() const override {
-        return state_->unresponsive.load(std::memory_order_acquire) ||
-               (state_->inner && state_->inner->unresponsive());
+        if (state_->unresponsive.load(std::memory_order_acquire))
+            return true;
+        std::lock_guard lock(state_->mu);
+        return state_->inner && state_->inner->unresponsive();
     }
 
     const char* backend() const override { return backend_.c_str(); }
 
 private:
     bool transact(const Request& request, Reply& reply) {
-        if (state_->unresponsive.load(std::memory_order_acquire) ||
-            (state_->inner && state_->inner->unresponsive()))
+        if (state_->unresponsive.load(std::memory_order_acquire))
             return false;
         std::unique_lock lock(state_->mu);
-        if (state_->stop)
+        if (state_->stop || (state_->inner && state_->inner->unresponsive()))
             return false;
         state_->request = request;
         state_->request_ready = true;

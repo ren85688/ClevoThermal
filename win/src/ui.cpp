@@ -32,6 +32,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cwchar>
+#include <deque>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -46,7 +47,7 @@ namespace {
 constexpr wchar_t kClassName[] = L"CfcMainWnd";
 constexpr wchar_t kSimClassName[] = L"CfcMainWndSim";
 constexpr wchar_t kAppName[] = L"Clevo 风扇控制";
-constexpr wchar_t kAppVersion[] = L"2.17.5";
+constexpr wchar_t kAppVersion[] = L"2.17.7";
 constexpr wchar_t kTaskName[] = L"ClevoFanControl";
 constexpr wchar_t kMutexName[] = L"ClevoFanControl.Win.3";
 constexpr wchar_t kSimMutexName[] = L"ClevoFanControl.Win.3.Sim";
@@ -56,6 +57,7 @@ constexpr UINT WM_START_ENGINE = WM_APP + 2;
 constexpr UINT WM_SHOW_WINDOW = WM_APP + 3;
 constexpr UINT WM_SCREENSHOT = WM_APP + 4;
 constexpr UINT WM_CURVE_UPDATED = WM_APP + 5;
+constexpr UINT WM_ENGINE_DONE = WM_APP + 6;
 
 // Control IDs.
 constexpr int ID_PAUSE = 1001;
@@ -153,6 +155,31 @@ bool g_curve_update_busy = false;
 bool g_curve_update_result_ready = false;
 bool g_curve_update_result_ok = true;
 std::string g_curve_update_result_error;
+std::atomic<bool> g_curve_worker_available{false};
+
+// Engine start()/stop() can block for seconds (EC hand-back, sensor timeout,
+// nvidia-smi), so the UI thread only queues a command for this worker and gets
+// WM_ENGINE_DONE back. Commands run strictly in order; at most one is
+// outstanding (g_engine_busy) so the UI state machine stays single-flight.
+enum class EngineCommand { Start, Stop };
+struct EngineResult {
+    EngineCommand cmd = EngineCommand::Start;
+    bool ok = false;
+    std::string error;
+    bool auto_failed = false;
+    bool auto_unconfirmed = false;
+};
+std::mutex g_engine_mu;
+std::condition_variable g_engine_cv;
+std::jthread g_engine_worker;
+std::deque<EngineCommand> g_engine_queue;
+std::optional<EngineResult> g_engine_result;
+bool g_engine_busy = false;   // UI thread: command queued or executing
+bool g_stopping = false;      // UI thread: stop phase for status/button
+bool g_stop_for_fault = false;
+bool g_curve_settings_during_op = false;
+bool g_reload_after_op = false;
+std::wstring g_fault_source_text;
 
 struct Layout {
     RECT cpu;
@@ -554,7 +581,7 @@ void paint(HDC dc, const RECT& rc) {
     const cfc::Snapshot snap = g_engine.snapshot();
     const cfc::DisplaySnapshot display =
         g_display ? g_display->snapshot() : cfc::DisplaySnapshot{};
-    const bool running = g_engine.running() && !g_error && !g_starting;
+    const bool running = g_engine.running() && !g_error && !g_starting && !g_stopping;
     const bool write_error =
         running && (snap.fans[0].write_error || snap.fans[1].write_error);
     const bool forced = running && snap.policy.force_cooling;
@@ -564,6 +591,7 @@ void paint(HDC dc, const RECT& rc) {
     // Status pill. Force Cooling is intentionally visible: it explains why both
     // fans may jump to full speed despite a cool secondary heat source.
     const std::wstring status = g_starting   ? L"启动中…"
+                                : g_stopping ? L"正在暂停…"
                                 : g_error    ? L"错误"
                                 : g_paused   ? L"已暂停"
                                 : write_error ? L"控制异常"
@@ -572,7 +600,7 @@ void paint(HDC dc, const RECT& rc) {
                                              : L"运行中";
     const COLORREF pill =
         g_error || write_error ? kRed
-                               : (g_paused || g_starting) ? kMuted
+                               : (g_paused || g_starting || g_stopping) ? kMuted
                                                          : forced ? kOrange : assisted ? kAccent : kGreen;
     const int pill_w = s(88);
     RECT pill_rect{rc.right - s(20) - pill_w, s(20), rc.right - s(20), s(46)};
@@ -735,53 +763,225 @@ void show_window(HWND hwnd) {
 
 void update_pause_button(HWND hwnd) {
     if (HWND b = ::GetDlgItem(hwnd, ID_PAUSE)) {
-        ::SetWindowTextW(b, g_paused ? L"开始调速" : L"暂停调速");
-        // Nothing to pause while the engine failed to start; "重新加载配置" is the
-        // way out of that state.
-        ::EnableWindow(b, !g_error);
+        ::SetWindowTextW(b, g_starting  ? L"启动中…"
+                           : g_stopping ? L"正在暂停…"
+                           : g_paused   ? L"开始调速"
+                                        : L"暂停调速");
+        // Nothing to pause while the engine failed to start or while a
+        // start/stop command is already in flight; "重新加载配置" is the way out
+        // of the error state.
+        ::EnableWindow(b, !g_error && !g_engine_busy);
     }
 }
 
-void start_engine(HWND hwnd) {
+void apply_curve_settings(HWND hwnd, const cfc::Curves& curves);
+void sync_curve_ui_settings(HWND hwnd, const cfc::Curves& curves);
+
+// Waits until no curve hot-update is queued or in flight. Called on the engine
+// worker before a start/stop so a rule update can never interleave with the
+// lifecycle change. Safe when the curve worker was never started or was
+// already stopped (stop_curve_update_worker clears any pending request).
+void wait_curve_updates_idle() {
+    if (!g_curve_worker_available.load())
+        return;
+    std::unique_lock lock(g_curve_update_mu);
+    g_curve_update_cv.wait(lock, [] {
+        return !g_curve_update_busy && !g_curve_update_request.has_value();
+    });
+}
+
+void engine_op_worker(std::stop_token stop) {
+    for (;;) {
+        EngineCommand cmd = EngineCommand::Start;
+        {
+            std::unique_lock lock(g_engine_mu);
+            g_engine_cv.wait(lock, [&] {
+                return stop.stop_requested() || !g_engine_queue.empty();
+            });
+            if (stop.stop_requested())
+                return;
+            cmd = g_engine_queue.front();
+            g_engine_queue.pop_front();
+        }
+        wait_curve_updates_idle();
+        EngineResult result;
+        result.cmd = cmd;
+        if (cmd == EngineCommand::Start) {
+            std::string err;
+            result.ok = g_engine.start(cfc::to_utf8(g_config_path), &err);
+            result.error = err;
+        } else {
+            g_engine.stop();
+            result.ok = true;
+        }
+        result.auto_failed = g_engine.auto_restore_failed();
+        result.auto_unconfirmed = g_engine.auto_restore_unconfirmed();
+        {
+            std::lock_guard lock(g_engine_mu);
+            g_engine_result = std::move(result);
+        }
+        if (HWND hwnd = g_curve_notify_window.load())
+            ::PostMessageW(hwnd, WM_ENGINE_DONE, 0, 0);
+    }
+}
+
+void ensure_engine_worker() {
+    if (!g_engine_worker.joinable())
+        g_engine_worker = std::jthread(engine_op_worker);
+}
+
+void enqueue_engine_command(EngineCommand cmd) {
+    ensure_engine_worker();
+    {
+        std::lock_guard lock(g_engine_mu);
+        g_engine_queue.push_back(cmd);
+    }
+    g_engine_cv.notify_one();
+}
+
+// Waits for any in-flight start/stop to finish and drops queued commands. The
+// caller is responsible for the final synchronous g_engine.stop().
+void stop_engine_worker() {
+    if (!g_engine_worker.joinable())
+        return;
+    {
+        std::lock_guard lock(g_engine_mu);
+        g_engine_worker.request_stop();
+        g_engine_queue.clear();
+    }
+    g_engine_cv.notify_all();
+    g_engine_worker.join();
+}
+
+void request_engine_start(HWND hwnd) {
+    if (g_engine_busy)
+        return;
+    g_engine_busy = true;
     g_starting = true;
+    g_stopping = false;
+    g_stop_for_fault = false;
     g_error = false;
     g_error_text.clear();
-    ::InvalidateRect(hwnd, nullptr, FALSE);
-
-    std::string err;
-    if (!g_engine.start(cfc::to_utf8(g_config_path), &err)) {
-        g_error = true;
-        g_error_text = cfc::to_utf16(err);
-        cfc::errorf("start failed: {}", err);
-    } else {
-        g_paused = false;
-    }
-    g_starting = false;
-    g_show_rpm = g_engine.show_rpm();
-    g_show_power = g_engine.show_power();
-    if (auto c = cfc::load_curves(cfc::to_utf8(g_curve_path))) {
-        g_show_pch = c->show_pch;
-        g_show_disk = c->show_disk;
-        g_fan_assist_enabled = c->fan_assist.enabled;
-        g_force_cooling_enabled = c->force_cooling.enabled;
-        if (g_display)
-            g_display->configure(*c);
-    }
-
-    // Restore the PCIe power saving switch if it was on last time. Wait 10 s
-    // after the program starts so a power plan written by BIOS/Control Center at
-    // logon cannot overwrite it afterwards; the switch only touches the plan
-    // that is active at that moment.
-    if (const cfc::Config* cfg = g_engine.config(); cfg && cfg->pcie_saving)
-        g_pcie_wanted = true;
-    if (!g_pcie_restore_scheduled && g_pcie_wanted) {
-        g_pcie_restore_scheduled = true;
-        ::SetTimer(hwnd, 3, 30000, nullptr);
-        cfc::log("PCH/disk cooling scheduled 30 s after startup");
-    }
-    resize_for_mode(hwnd);
+    enqueue_engine_command(EngineCommand::Start);
     update_pause_button(hwnd);
     ::InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+void request_engine_stop(HWND hwnd, bool for_fault) {
+    if (g_engine_busy)
+        return;
+    g_engine_busy = true;
+    g_stopping = true;
+    g_stop_for_fault = for_fault;
+    enqueue_engine_command(EngineCommand::Stop);
+    update_pause_button(hwnd);
+    ::InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+// A curve hot-update result that completes while an engine start/stop is in
+// flight reflects the lifecycle transition, not a bad setting: the saved
+// curve.toml is valid. Drop it instead of showing a stale rejection dialog.
+void discard_stale_curve_result() {
+    std::lock_guard lock(g_curve_update_mu);
+    if (!g_curve_update_busy && !g_curve_update_request.has_value() &&
+        g_curve_update_done_gen == g_curve_update_request_gen)
+        g_curve_update_result_ready = false;
+}
+
+void on_engine_op_done(HWND hwnd) {
+    EngineResult res;
+    {
+        std::lock_guard lock(g_engine_mu);
+        if (!g_engine_result)
+            return;
+        res = std::move(*g_engine_result);
+        g_engine_result.reset();
+    }
+    g_engine_busy = false;
+    g_starting = false;
+    g_stopping = false;
+    if (res.cmd == EngineCommand::Start) {
+        g_stop_for_fault = false;
+        if (!res.ok) {
+            g_error = true;
+            g_error_text = cfc::to_utf16(res.error);
+            cfc::errorf("start failed: {}", res.error);
+        } else {
+            g_paused = false;
+            g_error = false;
+            g_error_text.clear();
+            sync_curve_ui_settings(hwnd, g_engine.curves());
+            // Restore the PCIe power saving switch if it was on last time. Wait
+            // 30 s after the program starts so a power plan written by BIOS or
+            // Control Center at logon cannot overwrite it afterwards; the switch
+            // only touches the plan that is active at that moment.
+            if (const cfc::Config* cfg = g_engine.config(); cfg && cfg->pcie_saving)
+                g_pcie_wanted = true;
+            if (!g_pcie_restore_scheduled && g_pcie_wanted) {
+                g_pcie_restore_scheduled = true;
+                ::SetTimer(hwnd, 3, 30000, nullptr);
+                cfc::log("PCH/disk cooling scheduled 30 s after startup");
+            }
+        }
+    } else {
+        const bool failed = res.auto_failed;
+        const bool unconfirmed = !failed && res.auto_unconfirmed;
+        if (g_stop_for_fault) {
+            if (failed)
+                g_error_text = g_fault_source_text +
+                    L"；软件调速已停止，但交还 EC 自动控制失败。请立即检查风扇状态，"
+                    L"必要时退出程序或断电重启 EC。";
+            else if (unconfirmed)
+                g_error_text = g_fault_source_text +
+                    L"；软件调速已停止，交还 EC 自动控制未确认（读回仍为手动占空比）。"
+                    L"请立即检查风扇状态，必要时退出程序或断电重启 EC。";
+            else
+                g_error_text = g_fault_source_text +
+                    L"；软件调速已停止并交还 EC 自动控制。请检查硬件后端后重新加载。";
+            g_error = true;
+            g_paused = false;
+            g_fault_source_text.clear();
+            cfc::errorf("sensor fault surfaced to UI; fan control stopped; EC auto restore {}",
+                        failed ? "FAILED" : unconfirmed ? "UNCONFIRMED" : "succeeded");
+        } else if (failed) {
+            g_paused = false;
+            g_error = true;
+            g_error_text = L"暂停时交还 EC 自动控制失败，请检查风扇状态后重新加载或退出。";
+        } else if (unconfirmed) {
+            g_paused = false;
+            g_error = true;
+            g_error_text =
+                L"暂停时交还 EC 自动控制未确认（EC 已接受指令，但读回仍是手动占空比）。"
+                L"请检查风扇状态后重新加载或退出。";
+        } else {
+            g_paused = true;
+            g_error = false;
+            g_error_text.clear();
+        }
+        g_stop_for_fault = false;
+    }
+    discard_stale_curve_result();
+    update_pause_button(hwnd);
+    ::InvalidateRect(hwnd, nullptr, FALSE);
+    tray_update(hwnd);
+    if (g_reload_after_op) {
+        // A reload was requested while a start/stop was still running; a fresh
+        // Start re-reads config.toml and curve.toml and supersedes any pending
+        // curve resync.
+        g_reload_after_op = false;
+        g_curve_settings_during_op = false;
+        request_engine_start(hwnd);
+    } else if (g_curve_settings_during_op) {
+        g_curve_settings_during_op = false;
+        if (g_error) {
+            // Saved curve.toml stays; the next successful start picks it up.
+        } else if (g_engine.running()) {
+            if (auto latest = cfc::load_curves(cfc::to_utf8(g_curve_path)))
+                apply_curve_settings(hwnd, *latest);
+        } else if (!g_paused) {
+            request_engine_start(hwnd);
+        }
+    }
 }
 
 void sync_curve_ui_settings(HWND hwnd, const cfc::Curves& curves) {
@@ -839,11 +1039,18 @@ void curve_update_worker(std::stop_token stop) {
 }
 
 void ensure_curve_update_worker() {
-    if (!g_curve_update_worker.joinable())
+    if (!g_curve_update_worker.joinable()) {
         g_curve_update_worker = std::jthread(curve_update_worker);
+        g_curve_worker_available.store(true);
+    }
 }
 
 void poll_curve_update_result(HWND hwnd) {
+    // An engine start/stop is in flight: its completion handler discards any
+    // result produced during the transition instead of reporting it as a
+    // rejected setting.
+    if (g_engine_busy)
+        return;
     bool failed = false;
     std::string why;
     {
@@ -888,41 +1095,49 @@ void stop_curve_update_worker() {
     {
         std::lock_guard lock(g_curve_update_mu);
         g_curve_update_worker.request_stop();
+        // Drop an unstarted request so wait_curve_updates_idle() can never
+        // block forever on a worker that has already exited.
+        g_curve_update_request.reset();
     }
     g_curve_update_cv.notify_all();
     g_curve_update_worker.join();
+    g_curve_worker_available.store(false);
 }
 
 void toggle_pause(HWND hwnd) {
-    finish_curve_updates(hwnd);
+    if (g_engine_busy)
+        return;
     if (g_paused) {
-        start_engine(hwnd);
+        request_engine_start(hwnd);
     } else {
-        g_engine.stop();
-        if (g_engine.auto_restore_failed()) {
-            g_paused = false;
-            g_error = true;
-            g_error_text = L"暂停时交还 EC 自动控制失败，请检查风扇状态后重新加载或退出。";
-        } else {
-            g_paused = true;
-            g_error = false;
-            g_error_text.clear();
-        }
-        update_pause_button(hwnd);
-        ::InvalidateRect(hwnd, nullptr, FALSE);
+        request_engine_stop(hwnd, false);
     }
 }
 
 void reload_config(HWND hwnd) {
-    finish_curve_updates(hwnd);
-    g_engine.stop();
-    start_engine(hwnd);
+    // Engine::start() stops an existing control first, and the worker waits for
+    // any in-flight curve update before starting, so one Start command covers
+    // the old stop()+start() reload path without blocking the UI thread.
+    if (g_engine_busy) {
+        // Remember the request and restart as soon as the running operation
+        // finishes, so a backend/menu reload is never silently dropped.
+        g_reload_after_op = true;
+        return;
+    }
+    request_engine_start(hwnd);
 }
 
 // Curve/assist/force settings only need a rules update. Keep the backend,
 // cached temperatures and current fan duties in place, and perform the join
 // that may wait on a sensor query on the worker thread rather than the UI.
 void apply_curve_settings(HWND hwnd, const cfc::Curves& curves) {
+    if (g_engine_busy) {
+        // A start/stop is in flight; remember that the saved file is newer than
+        // what the running engine may have loaded and resync on completion.
+        g_curve_settings_during_op = true;
+        sync_curve_ui_settings(hwnd, curves);
+        return;
+    }
     if (!g_engine.running()) {
         reload_config(hwnd);
         return;
@@ -980,7 +1195,7 @@ void persist_finished_force_cooling(HWND hwnd) {
 // failure. Join its already-finished workers here and stay in a persistent UI
 // error state; only an explicit reload/reconnect may start software control again.
 void poll_control_fault(HWND hwnd) {
-    if (g_error || g_starting || !g_engine.running())
+    if (g_error || g_starting || g_stopping || g_engine_busy || !g_engine.running())
         return;
     const auto snap = g_engine.snapshot();
     const bool cpu_fault = snap.cpu_temp_fault;
@@ -989,28 +1204,15 @@ void poll_control_fault(HWND hwnd) {
     const bool sensor_fault = snap.sensor_unresponsive;
     if (!cpu_fault && !gpu_fault && !ec_fault && !sensor_fault)
         return;
-    finish_curve_updates(hwnd);
-    g_engine.stop();
-    g_error = true;
-    const std::wstring source =
+    // Stop off the UI thread (the worker first drains any curve hot-update);
+    // the resulting error state and EC hand-back outcome are applied in
+    // on_engine_op_done() so the window keeps repainting meanwhile.
+    g_fault_source_text =
         ec_fault ? L"EC 底层操作超时，硬件状态不确定"
                  : (sensor_fault ? L"传感器底层调用超时（MSR/PawnIO/NVML），硬件状态可能不确定"
                                  : (cpu_fault ? L"CPU 温度连续读取失败"
                                               : L"GPU 温度连续读取失败"));
-    if (g_engine.auto_restore_failed()) {
-        g_error_text = source +
-            std::wstring(L"；软件调速已停止，但交还 EC 自动控制失败。请立即检查风扇状态，"
-                         L"必要时退出程序或断电重启 EC。");
-    } else {
-        g_error_text = source +
-            std::wstring(L"；软件调速已停止并交还 EC 自动控制。请检查硬件后端后重新加载。");
-    }
-    g_paused = false;
-    cfc::errorf("sensor fault surfaced to UI; fan control stopped; EC auto restore {}",
-                g_engine.auto_restore_failed() ? "FAILED" : "succeeded");
-    update_pause_button(hwnd);
-    ::InvalidateRect(hwnd, nullptr, FALSE);
-    tray_update(hwnd);
+    request_engine_stop(hwnd, true);
 }
 
 // Southbridge / SSD cooling: switch the active power plan's PCIe link state
@@ -1098,6 +1300,7 @@ void toggle_autostart(HWND hwnd, bool on) {
 void shutdown_app(HWND hwnd) {
     finish_curve_updates(hwnd);
     stop_curve_update_worker();
+    stop_engine_worker();
     g_engine.stop();
     tray_remove(hwnd);
     ::DestroyWindow(hwnd);
@@ -1115,6 +1318,10 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     if (msg == WM_CURVE_UPDATED) {
         poll_curve_update_result(hwnd);
+        return 0;
+    }
+    if (msg == WM_ENGINE_DONE) {
+        on_engine_op_done(hwnd);
         return 0;
     }
 
@@ -1200,8 +1407,21 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     case WM_START_ENGINE:
-        start_engine(hwnd);
+        request_engine_start(hwnd);
         return 0;
+
+    case WM_POWERBROADCAST:
+        if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND ||
+            wp == PBT_APMRESUMECRITICAL) {
+            // Drive letters, USB bridges and NVMe namespaces can move or come
+            // back with stale cached temperatures after sleep; drop the disk
+            // enumeration cache and make the display sensors re-sample now.
+            cfc::disk::invalidate_cache();
+            if (g_display)
+                g_display->refresh_now();
+            cfc::log("resumed from sleep: disk cache invalidated and display sensors refreshed");
+        }
+        return TRUE;
 
     case WM_SHOW_WINDOW:
         show_window(hwnd);
@@ -1451,6 +1671,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp) { // system is really shutting down: hand the fans back
             finish_curve_updates(hwnd);
             stop_curve_update_worker();
+            stop_engine_worker();
             g_engine.stop();
         }
         return 0;
@@ -1530,13 +1751,20 @@ int run_probe() {
     }
     line(L"[通过] 驱动/EC：" + cfc::to_utf16(ec->backend()));
     const auto restore_probe_auto = [&] {
-        const bool ok1 = ec->set_auto(1) == 0;
-        const bool ok2 = ec->set_auto(2) == 0;
-        if (!ok1 || !ok2)
-            line(L"[失败] 探测后恢复 EC 自动控制失败，请立即检查风扇");
-        else
+        const int r1 = ec->set_auto(1);
+        const int r2 = ec->set_auto(2);
+        if (r1 == 0 && r2 == 0) {
             line(L"[信息] 已恢复 EC 自动控制");
-        return ok1 && ok2;
+            return true;
+        }
+        const auto accepted = [](int r) { return r == 0 || r == cfc::kEcAutoUnconfirmed; };
+        if (accepted(r1) && accepted(r2)) {
+            line(L"[警告] 探测后 EC 已接受自动控制指令，但读回仍是手动占空比，"
+                 L"未能确认已恢复自动；请检查风扇转速/噪音");
+            return false;
+        }
+        line(L"[失败] 探测后恢复 EC 自动控制失败，请立即检查风扇");
+        return false;
     };
 
     auto sensors = cfc::simulation_mode() ? cfc::make_sim_sensors()
@@ -1715,6 +1943,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     }
 
     stop_curve_update_worker();
+    stop_engine_worker();
     g_engine.stop();
     if (g_display)
         g_display->stop();

@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -96,6 +97,10 @@ struct Cache {
 
 std::mutex g_mu;
 Cache g_cache;
+// Set by invalidate_cache() and consumed by the next native read while it holds
+// g_mu. A plain atomic flag keeps the UI thread from ever blocking on g_mu,
+// which a hung storage ioctl may hold for the whole timed-out call.
+std::atomic<bool> g_invalidate_requested{false};
 
 std::wstring model_of(HANDLE h) {
     Query q{};
@@ -202,14 +207,33 @@ int system_disk() {
                              nullptr);
     if (v == INVALID_HANDLE_VALUE)
         return -1;
-    VOLUME_DISK_EXTENTS ext{};
-    DWORD ret = 0;
-    const bool ok = ::DeviceIoControl(v, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, nullptr, 0, &ext,
-                                      sizeof(ext), &ret, nullptr) != FALSE;
+    // A single DISK_EXTENT buffer fails with ERROR_MORE_DATA on volumes that
+    // span several disks (spanned/dynamic volumes). Start with room for 16
+    // extents and grow if Windows asks for more.
+    std::vector<unsigned char> buffer(sizeof(VOLUME_DISK_EXTENTS) +
+                                      sizeof(DISK_EXTENT) * 15);
+    int disk = -1;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        DWORD ret = 0;
+        if (::DeviceIoControl(v, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, nullptr, 0, buffer.data(),
+                              static_cast<DWORD>(buffer.size()), &ret, nullptr)) {
+            if (ret >= sizeof(VOLUME_DISK_EXTENTS)) {
+                const auto* ext = reinterpret_cast<const VOLUME_DISK_EXTENTS*>(buffer.data());
+                if (ext->NumberOfDiskExtents > 0)
+                    disk = static_cast<int>(ext->Extents[0].DiskNumber);
+            }
+            break;
+        }
+        if (::GetLastError() != ERROR_MORE_DATA)
+            break;
+        const DWORD needed =
+            ret > buffer.size() && ret < 1024 * 1024 ? ret : static_cast<DWORD>(buffer.size() * 2);
+        if (needed <= buffer.size())
+            break;
+        buffer.resize(needed);
+    }
     ::CloseHandle(v);
-    if (!ok || ext.NumberOfDiskExtents == 0)
-        return -1;
-    return static_cast<int>(ext.Extents[0].DiskNumber);
+    return disk;
 }
 
 bool read_disk(int number, DiskTemp* out) {
@@ -252,6 +276,13 @@ TimedExecutor& executor() {
 
 bool read_all_native(std::vector<DiskTemp>* out, std::string* why, unsigned cache_ms) {
     std::lock_guard lock(g_mu);
+    if (g_invalidate_requested.exchange(false, std::memory_order_acq_rel)) {
+        g_cache.at = 0;
+        g_cache.devices.clear();
+        g_cache.disks.clear();
+        g_cache.why.clear();
+        g_cache.enumeration.reset();
+    }
     const ULONGLONG now = ::GetTickCount64();
     const unsigned cache = cache_ms < 500 ? 500 : cache_ms;
     if (g_cache.at && now >= g_cache.at && now - g_cache.at < cache) {
@@ -263,18 +294,18 @@ bool read_all_native(std::vector<DiskTemp>* out, std::string* why, unsigned cach
     }
     g_cache.disks.clear();
 
-    // Opening PhysicalDrive0..15, querying model strings and probing SMART are
-    // enumeration work. The policy times enumeration separately from temperature
-    // sampling: an empty result (e.g. drives that do not expose temperature) is
-    // retried only every kEmptyRetryMs, never once per refresh/fallback query.
+    // Opening PhysicalDrive0..31, querying model strings and probing SMART are
+    // enumeration work. 32 slots cover machines with many NVMe/SATA drives while
+    // missing slots still fail fast (the device does not exist).
+    constexpr int kMaxPhysicalDrives = 32;
     const bool have_devices = !g_cache.devices.empty();
     if (g_cache.enumeration.due(now, have_devices)) {
         g_cache.devices.clear();
         std::vector<int> order;
         const int sys = system_disk();
-        if (sys >= 0)
+        if (sys >= 0 && sys < kMaxPhysicalDrives)
             order.push_back(sys);
-        for (int i = 0; i < 16; i++) {
+        for (int i = 0; i < kMaxPhysicalDrives; i++) {
             if (i != sys)
                 order.push_back(i);
         }
@@ -335,5 +366,12 @@ bool read_all(std::vector<DiskTemp>* out, std::string* why, unsigned cache_ms) {
 }
 
 bool unresponsive() { return executor().unresponsive(); }
+
+void invalidate_cache() {
+    // Non-blocking: the next read_all_native() call (on the timed executor
+    // thread) drops the cache before sampling. Taking g_mu here could freeze
+    // the caller behind a hung storage ioctl.
+    g_invalidate_requested.store(true, std::memory_order_release);
+}
 
 } // namespace cfc::disk

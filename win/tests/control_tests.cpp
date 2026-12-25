@@ -517,7 +517,9 @@ void test_force_cooling_overrides_rate_limit() {
     sensors.cpu_temp = 70;
     const bool released = wait_until(
         [&] { return !control.snapshot().policy.force_cooling; }, 2500ms);
-    const bool dropping = wait_until([&] { return ec.speed(1) < 100; }, 800ms);
+    // down_rate is 1 %/s with a 200 ms tick: the first whole percent is emitted
+    // after ~1 s (the old integer rounding dropped 1% on every single tick).
+    const bool dropping = wait_until([&] { return ec.speed(1) < 100; }, 2500ms);
     check(released && control.snapshot().policy.force_cooling_finished && dropping &&
               ec.speed(1) > 90,
           "automatic Force Cooling release returns to the normal slew-limited curve");

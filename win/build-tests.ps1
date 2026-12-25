@@ -9,7 +9,17 @@ $gpp = Join-Path $Mingw 'bin\g++.exe'
 $build = Join-Path $win 'build'
 New-Item -ItemType Directory -Force $build | Out-Null
 if (-not (Test-Path (Join-Path $build 'default_config.inc'))) {
-    throw "run build.ps1 first: default_config.inc is generated there"
+    # Same generation as build.ps1 so the tests can be built without a prior
+    # full build (e.g. on a fresh CI checkout).
+    $configBytes = [System.IO.File]::ReadAllBytes((Join-Path $win 'config.toml'))
+    $sb = New-Object System.Text.StringBuilder
+    for ($i = 0; $i -lt $configBytes.Length; $i++) {
+        if (($i % 16) -eq 0) { [void]$sb.Append('    ') }
+        [void]$sb.Append(('0x{0:X2}' -f $configBytes[$i]))
+        if ($i -lt $configBytes.Length - 1) { [void]$sb.Append(',') }
+        if (($i % 16) -eq 15 -or $i -eq $configBytes.Length - 1) { [void]$sb.Append("`n") }
+    }
+    Set-Content -Path (Join-Path $build 'default_config.inc') -Value $sb.ToString() -Encoding ascii
 }
 
 $src = @(
@@ -36,7 +46,8 @@ $controlSrc = @(
     (Join-Path $win 'src\timed_executor.cpp'),
     (Join-Path $win 'src\sensors_timeout.cpp'),
     (Join-Path $win 'src\fan_policy.cpp'),
-    (Join-Path $win 'src\log.cpp')
+    (Join-Path $win 'src\log.cpp'),
+    (Join-Path $win 'src\platform.cpp')
 )
 
 & $gpp -std=c++23 -O1 -g -Wall -Wextra -Wno-deprecated-literal-operator -Werror=misleading-indentation -mconsole `

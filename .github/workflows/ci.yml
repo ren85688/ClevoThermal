@@ -1,0 +1,33 @@
+name: Windows build and tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up MSYS2 with UCRT64 GCC
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: mingw-w64-ucrt-x86_64-gcc
+
+      - name: Build cfc.exe
+        run: |
+          MINGW_WIN=$(cygpath -w /ucrt64)
+          powershell -NoProfile -ExecutionPolicy Bypass -File win/build.ps1 -Mingw "$MINGW_WIN"
+
+      - name: Build and run unit and control tests
+        run: |
+          MINGW_WIN=$(cygpath -w /ucrt64)
+          powershell -NoProfile -ExecutionPolicy Bypass -File win/build-tests.ps1 -Mingw "$MINGW_WIN"

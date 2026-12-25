@@ -34,6 +34,9 @@ public:
     // it only updates state and wakes the worker.
     void configure(const Curves& curves);
     void set_visible(bool visible);
+    // Makes every enabled source due immediately (used after sleep/resume so
+    // stale values from before the suspend are replaced as soon as possible).
+    void refresh_now();
     DisplaySnapshot snapshot() const;
     std::uint64_t revision() const;
     void stop();
