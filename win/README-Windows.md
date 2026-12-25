@@ -1,6 +1,6 @@
-# ClevoFanControl Windows 版 v2.9.2
+# ClevoFanControl Windows 版 v2.9.3
 
-> 当前发布版本为 **v2.9.2**。最新功能、安装和配置以
+> 当前发布版本为 **v2.9.3**。最新功能、安装和配置以
 > [项目 README](https://github.com/ren85688/ClevoThermal/blob/main/README.md)
 > 与 [CHANGELOG-Windows.md](./CHANGELOG-Windows.md) 为准；
 > 本文件保留早期 Windows 移植的架构与协议说明，其中“v1.9”等小标题是当时的历史记录。

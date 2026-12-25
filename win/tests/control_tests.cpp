@@ -1029,24 +1029,32 @@ void test_stale_gpu_meter_cannot_enter_idle_pause() {
     FakeSensors sensors;
     sensors.gpu_is_present = true;
     sensors.gpu_temp = 50;
-    sensors.gpu_util = 0;
+    sensors.gpu_util = 30;
     sensors.gpu_clients_in_use = false;
-    sensors.gpu_meter_timeout = true;
     cfc::Control control(settings, ec, sensors, &curves);
-    cfc::Snapshot previous{};
-    previous.gpu_mode = true;
-    previous.fans[0].temp = 55;
-    previous.fans[1].temp = 50;
-    control.seed_snapshot(previous);
     std::string err;
     check(control.probe(&err), "probe for stale GPU idle-pause case");
     control.start(true);
+    const bool gpu_ready = wait_until(
+        [&] {
+            const auto s = control.snapshot();
+            return s.gpu_mode && s.fans[1].temp == 50;
+        },
+        1500ms);
+    check(gpu_ready && sensors.gpu_meter_calls.load() == 1,
+          "stale GPU idle-pause case establishes one real GPU reading first");
+
+    const int calls_after_first = sensors.gpu_meter_calls.load();
+    sensors.gpu_meter_timeout = true;
     const bool timed_out_twice = wait_until(
-        [&] { return sensors.gpu_meter_calls.load() >= 2; }, 2200ms);
+        [&] { return sensors.gpu_meter_calls.load() >= calls_after_first + 2; }, 2500ms);
     std::this_thread::sleep_for(80ms);
-    check(timed_out_twice && control.snapshot().gpu_mode &&
-              sensors.gpu_client_reads.load() == 0 && !ec.is_auto(1),
-          "timed-out GPU meter readings never enter idle pause or trigger a process query");
+    const auto snap = control.snapshot();
+    check(timed_out_twice && snap.gpu_mode && snap.fans[1].temp == 50 &&
+              !snap.fans[1].conservative_full && sensors.gpu_client_reads.load() == 0 &&
+              !ec.is_auto(1),
+          "timed-out GPU meter readings keep the last good reading and never enter idle pause or "
+          "trigger a process query");
     control.stop();
 }
 
@@ -1574,6 +1582,38 @@ void test_nvml_raw_return_code_mapping() {
           "raw NVML handle success reaches Present");
 }
 
+// P2 regression: ERROR_MOD_NOT_FOUND from LoadLibraryEx can mean a dependency
+// is missing while nvml.dll itself exists. Only a confirmed absent target file
+// may become NoLibrary/Absent; present or inconclusive checks stay Unknown.
+// nvmlShutdown is part of the required export contract.
+void test_nvml_load_failure_and_required_exports() {
+    using cfc::GpuPresence;
+    using cfc::NvmlProbe;
+    check(cfc::classify_nvml_load_failure(true, true) == NvmlProbe::Failed,
+          "nvml.dll present in System32 + load failure is Failed, not NoLibrary");
+    check(cfc::classify_gpu_detection(cfc::classify_nvml_load_failure(true, true), false, false,
+                                      false) == GpuPresence::Unknown,
+          "present nvml.dll with a missing dependency stays Unknown (never CPU-only)");
+    check(cfc::classify_nvml_load_failure(false, true) == NvmlProbe::NoLibrary &&
+              cfc::classify_gpu_detection(NvmlProbe::NoLibrary, false, false, false) ==
+                  GpuPresence::Absent,
+          "only a confirmed absent nvml.dll without nvidia-smi becomes NoLibrary/Absent");
+    check(cfc::classify_nvml_load_failure(false, false) == NvmlProbe::Failed &&
+              cfc::classify_gpu_detection(cfc::classify_nvml_load_failure(false, false), false,
+                                          false, false) == GpuPresence::Unknown,
+          "inconclusive nvml.dll file check stays Failed/Unknown, not CPU-only");
+    check(cfc::nvml_required_exports_present(true, true, true, true, true, true),
+          "all required NVML exports (including nvmlShutdown) pass");
+    check(!cfc::nvml_required_exports_present(true, false, true, true, true, true),
+          "missing nvmlShutdown rejects NVML initialization");
+    check(!cfc::nvml_required_exports_present(false, true, true, true, true, true) &&
+              !cfc::nvml_required_exports_present(true, true, false, true, true, true) &&
+              !cfc::nvml_required_exports_present(true, true, true, false, true, true) &&
+              !cfc::nvml_required_exports_present(true, true, true, true, false, true) &&
+              !cfc::nvml_required_exports_present(true, true, true, true, true, false),
+          "every required NVML export is enforced");
+}
+
 // P1 regression: fan 2 GPU state matrix, verified through the real EC fan
 // commands (and fan 1 unchanged) rather than only a snapshot boolean.
 
@@ -1675,6 +1715,127 @@ void test_gpu_state_matrix_present_first_read_failure_guards_then_halts() {
     const auto fan1_after = ec.history(1);
     check(std::all_of(fan1_after.begin(), fan1_after.end(), [](int v) { return v == 20; }),
           "fan 1 never receives a guard or fault duty on the Present-GPU path");
+    control.stop();
+}
+
+// P1 regression: a full reload seeds the old Snapshot for display/duty
+// continuity, but the old GPU temperature must not count as a reading in the
+// new Control lifecycle. If the first post-reload GPU read fails, fan 2 must
+// enter the 100% conservative guard instead of following the GPU curve with
+// the stale 45 C value, and then recover onto the real GPU curve.
+void test_reload_seeded_gpu_cache_does_not_bypass_guard() {
+    const auto cfg = make_config(200);
+    cfc::Config limited = cfg;
+    limited.cpu.max_speed = 100;
+    limited.gpu.max_speed = 50;
+    limited.gpu_cpu_only.max_speed = 50;
+    auto curves = cfc::default_curves();
+    curves.interval_sec = 1;
+    curves.rate_limit = false;
+    curves.show_rpm = false;
+    curves.show_power = false;
+    curves.cpu.points = {{0, 20}, {100, 20}};
+    curves.gpu.points = {{0, 30}, {100, 30}};
+
+    cfc::Snapshot previous{};
+    previous.gpu_mode = true;
+    previous.gpu_presence = cfc::GpuPresence::Present;
+    previous.fans[0].temp = 45;
+    previous.fans[1].temp = 45;
+    previous.fans[0].speed = 20;
+    previous.fans[1].speed = 20;
+
+    FakeEc ec;
+    FakeSensors sensors;
+    sensors.gpu_is_present = true;
+    sensors.gpu_meter_fail = true; // first GPU read in the new lifecycle fails
+    sensors.cpu_temp = 45;
+    cfc::Control control(limited, ec, sensors, &curves);
+    std::string err;
+    check(control.probe(&err), "probe for reloaded GPU cache guard case");
+    control.seed_snapshot(previous);
+    const auto seeded = control.snapshot();
+    check(seeded.gpu_mode && seeded.fans[1].temp == 45,
+          "full reload keeps old GPU mode/temperature in the initial display snapshot");
+    control.start(true);
+
+    const bool guarded = wait_until(
+        [&] {
+            const auto s = control.snapshot();
+            return s.gpu_presence == cfc::GpuPresence::Present && !s.gpu_mode &&
+                   s.fans[1].conservative_full && s.fans[1].temp == 0;
+        },
+        1500ms);
+    check(guarded && control.snapshot().fans[1].curve_target == 100,
+          "seeded GPU cache is display-only: failed first read still marks the 100% guard");
+    check(ec.wait_for_speed(2, 100, 1500ms),
+          "failed first GPU read after reload forces fan 2 to 100% despite old cache and 50% cap");
+    check(ec.wait_for_speed(1, 20, 1500ms) && ec.speed(1) == 20,
+          "reloaded GPU guard leaves fan 1 on its CPU curve");
+    check(ec.history(2) == std::vector<int>({20, 100}),
+          "fan 2 never receives the stale GPU curve duty (30%) after reload");
+
+    sensors.gpu_temp = 70;
+    sensors.gpu_util = 30;
+    sensors.gpu_meter_fail = false;
+    const bool recovered = wait_until(
+        [&] {
+            const auto s = control.snapshot();
+            return s.gpu_mode && s.fans[1].temp == 70 && !s.fans[1].conservative_full;
+        },
+        2500ms);
+    check(recovered && ec.wait_for_speed(2, 30, 1500ms),
+          "a real GPU reading after reload releases the guard and uses the GPU curve");
+    check(ec.speed(1) == 20, "fan 1 stays on its CPU curve while the reloaded GPU path recovers");
+    control.stop();
+}
+
+// P1/P2 regression: probe() already read the current CPU temperature (85 C)
+// before seed_snapshot(). The old Snapshot (45 C) may stay for initial UI
+// display, but the first formal sample failure must keep using the fresh 85 C
+// probe reading rather than the stale snapshot value.
+void test_reload_seeded_cpu_cache_keeps_probe_reading() {
+    const auto cfg = make_config(200);
+    auto curves = cfc::default_curves();
+    curves.interval_sec = 1;
+    curves.rate_limit = false;
+    curves.show_rpm = false;
+    curves.show_power = false;
+    curves.cpu.points = {{0, 30}, {45, 30}, {85, 70}, {100, 90}};
+    curves.gpu.points = {{0, 20}, {100, 20}};
+
+    cfc::Snapshot previous{};
+    previous.gpu_mode = false;
+    previous.gpu_presence = cfc::GpuPresence::Absent;
+    previous.fans[0].temp = 45;
+    previous.fans[1].temp = 45;
+    previous.fans[0].speed = 20;
+    previous.fans[1].speed = 20;
+
+    FakeEc ec;
+    FakeSensors sensors;
+    sensors.gpu_is_present = false;
+    sensors.cpu_temp = 85;
+    cfc::Control control(cfg, ec, sensors, &curves);
+    std::string err;
+    check(control.probe(&err), "probe reads 85 C for the reloaded CPU cache case");
+    control.seed_snapshot(previous);
+    sensors.cpu_temp_fail = true; // first formal sample fails
+    control.start(true);
+
+    const bool kept_probe = wait_until(
+        [&] {
+            const auto s = control.snapshot();
+            return s.fans[0].temp == 85 && !s.cpu_temp_fault;
+        },
+        1200ms);
+    const auto snap = control.snapshot();
+    check(kept_probe && snap.fans[0].curve_target == 70 && snap.fans[1].temp == 85,
+          "seeded CPU cache does not overwrite probe's 85 C control baseline");
+    check(ec.wait_for_speed(1, 70, 1200ms),
+          "fan 1 follows the curve for probe's 85 C, not the stale 45 C snapshot");
+    check(ec.history(1) == std::vector<int>({20, 70}),
+          "fan 1 never receives the stale 45 C curve target (30%)");
     control.stop();
 }
 
@@ -2318,6 +2479,71 @@ BOOL WINAPI exit_code_fail_hook(HANDLE, LPDWORD) {
     return FALSE;
 }
 
+std::atomic<int> g_peek_fail_calls{0};
+
+BOOL WINAPI peek_access_denied_hook(HANDLE, LPVOID, DWORD, LPDWORD, LPDWORD, LPDWORD) {
+    g_peek_fail_calls.fetch_add(1);
+    ::SetLastError(ERROR_ACCESS_DENIED);
+    return FALSE;
+}
+
+BOOL WINAPI peek_broken_pipe_hook(HANDLE, LPVOID, DWORD, LPDWORD, LPDWORD, LPDWORD) {
+    ::SetLastError(ERROR_BROKEN_PIPE);
+    return FALSE;
+}
+
+std::atomic<int> g_read_fail_calls{0};
+
+BOOL WINAPI read_access_denied_hook(HANDLE, LPVOID, DWORD, LPDWORD, LPOVERLAPPED) {
+    g_read_fail_calls.fetch_add(1);
+    ::SetLastError(ERROR_ACCESS_DENIED);
+    return FALSE;
+}
+
+BOOL WINAPI read_broken_pipe_hook(HANDLE handle, LPVOID buffer, DWORD want, LPDWORD got,
+                                  LPOVERLAPPED overlapped) {
+    g_read_fail_calls.fetch_add(1);
+    if (g_read_fail_calls.load() == 1) {
+        ::SetLastError(ERROR_BROKEN_PIPE);
+        return FALSE;
+    }
+    return ::ReadFile(handle, buffer, want, got, overlapped);
+}
+
+BOOL WINAPI read_zero_bytes_hook(HANDLE handle, LPVOID buffer, DWORD want, LPDWORD got,
+                                 LPOVERLAPPED overlapped) {
+    g_read_fail_calls.fetch_add(1);
+    if (g_read_fail_calls.load() == 1) {
+        if (got)
+            *got = 0;
+        ::SetLastError(ERROR_SUCCESS);
+        return TRUE;
+    }
+    return ::ReadFile(handle, buffer, want, got, overlapped);
+}
+
+HANDLE g_inherit_probe_read = nullptr;
+HANDLE g_inherit_probe_write = nullptr;
+bool g_inherit_probe_called = false;
+DWORD g_inherit_probe_error = 0;
+
+void inherit_scope_probe_created(HANDLE) {
+    // The child already exists (suspended) and has inherited its handles.
+    // Close the parent's copy of an unrelated inheritable pipe write end: if
+    // the child also inherited it, the pipe stays open; if inheritance was
+    // restricted to stdin/stdout, PeekNamedPipe reports ERROR_BROKEN_PIPE.
+    if (g_inherit_probe_write) {
+        ::CloseHandle(g_inherit_probe_write);
+        g_inherit_probe_write = nullptr;
+    }
+    DWORD available = 0;
+    g_inherit_probe_called = true;
+    g_inherit_probe_error =
+        ::PeekNamedPipe(g_inherit_probe_read, nullptr, 0, nullptr, &available, nullptr)
+            ? 0
+            : ::GetLastError();
+}
+
 } // namespace
 
 // P3 regression: run_process_capture() must check TerminateProcess() and
@@ -2359,7 +2585,6 @@ void test_process_capture_reap_confirmation_and_fault_injection() {
         return true;
     };
     const std::wstring ping_long = L"\"" + ping_copy.wstring() + L"\" -n 20 127.0.0.1";
-    const std::wstring ping_short = L"\"" + ping_copy.wstring() + L"\" -n 3 127.0.0.1";
     const std::wstring overflow_cmd =
         L"\"" + cmd_copy.wstring() +
         L"\" /d /s /c \"for /l %i in (1,1,30000) do @echo 0123456789abcdef0123456789abcdef0123456789\"";
@@ -2392,23 +2617,25 @@ void test_process_capture_reap_confirmation_and_fault_injection() {
 
     const cfc::ProcessCaptureHooks real_hooks{};
 
-    // 3. TerminateProcess fails and the child stays alive past the grace
-    // window: must be ReapFailed, never a normal Timeout.
+    // 3. TerminateProcess fails and a long-running child stays alive past the
+    // grace window: must be ReapFailed, never a normal Timeout, and the
+    // kill-on-close job must terminate it even though TerminateProcess failed.
     cfc::ProcessCaptureHooks hooks{};
     hooks.terminate_process = terminate_fail_hook;
     cfc::set_process_capture_hooks(hooks);
     out.assign("stale");
     t0 = std::chrono::steady_clock::now();
-    st = cfc::run_process_capture(ping_short, 250ms, &out);
+    st = cfc::run_process_capture(ping_long, 250ms, &out);
     const auto termfail_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                  std::chrono::steady_clock::now() - t0)
                                  .count();
-    const bool still_running = process_name_running(ping_name);
     cfc::set_process_capture_hooks(real_hooks);
+    // ping -n 20 runs for ~19 s on its own, so disappearing within 1 s proves
+    // the kill-on-close job terminated it after TerminateProcess was denied.
     check(st == cfc::ProcessStatus::ReapFailed && termfail_ms < 1500,
           "failed TerminateProcess is reported as ReapFailed, not a normal Timeout");
-    check(still_running && wait_gone(ping_name, 4000),
-          "the still-running child from the injected TerminateProcess failure exits by itself (no orphan)");
+    check(wait_gone(ping_name, 1000),
+          "the long-running ReapFailed child is terminated by the kill-on-close job (no orphan)");
 
     // 4. WaitForSingleObject fails with WAIT_FAILED: terminate still runs, but
     // the unconfirmed exit must surface as ReapFailed, not Timeout/Failed/Ok.
@@ -2455,6 +2682,117 @@ void test_process_capture_reap_confirmation_and_fault_injection() {
           "exit-code failure path still closes and reaps the confirmed-exited child");
 
     std::filesystem::remove_all(dir, ec);
+}
+
+// P2/P3 regressions for run_process_capture():
+// - non-EOF PeekNamedPipe/ReadFile failures (and a zero-byte successful read)
+//   mark the capture Failed instead of trusting the child's exit code;
+// - ERROR_BROKEN_PIPE from either API is accepted as normal pipe EOF;
+// - only NUL stdin and the stdout/stderr pipe write end are inherited, not
+//   every inheritable handle in the parent.
+void test_process_capture_pipe_errors_and_handle_scope() {
+    wchar_t sys[MAX_PATH]{};
+    const UINT n = ::GetSystemDirectoryW(sys, MAX_PATH);
+    const std::wstring sysdir = n ? std::wstring(sys, n) : std::wstring();
+    const std::wstring cmd_exe = sysdir + L"\\cmd.exe";
+    const std::wstring echo_cmd =
+        L"\"" + cmd_exe + L"\" /d /s /c \"echo pipe-marker & exit /b 0\"";
+    const std::wstring silent_cmd = L"\"" + cmd_exe + L"\" /d /s /c \"exit /b 0\"";
+    const cfc::ProcessCaptureHooks real_hooks{};
+    std::string out;
+    cfc::ProcessStatus st = cfc::ProcessStatus::Ok;
+
+    // 1. PeekNamedPipe failure other than ERROR_BROKEN_PIPE -> Failed.
+    g_peek_fail_calls.store(0);
+    cfc::ProcessCaptureHooks hooks{};
+    hooks.peek_named_pipe = peek_access_denied_hook;
+    cfc::set_process_capture_hooks(hooks);
+    out.assign("stale");
+    st = cfc::run_process_capture(silent_cmd, 3000ms, &out);
+    cfc::set_process_capture_hooks(real_hooks);
+    check(st == cfc::ProcessStatus::Failed && g_peek_fail_calls.load() >= 1 &&
+              out.find("stale") == std::string::npos,
+          "PeekNamedPipe failure other than ERROR_BROKEN_PIPE marks capture Failed");
+
+    // 2. A normal closed anonymous pipe reported by PeekNamedPipe is EOF.
+    hooks = {};
+    hooks.peek_named_pipe = peek_broken_pipe_hook;
+    cfc::set_process_capture_hooks(hooks);
+    out.assign("stale");
+    st = cfc::run_process_capture(silent_cmd, 3000ms, &out);
+    cfc::set_process_capture_hooks(real_hooks);
+    check(st == cfc::ProcessStatus::Ok && out.find("stale") == std::string::npos,
+          "PeekNamedPipe ERROR_BROKEN_PIPE is accepted as normal pipe EOF");
+
+    // 3. ReadFile failure other than ERROR_BROKEN_PIPE -> Failed even though
+    // the child itself exits 0.
+    g_read_fail_calls.store(0);
+    hooks = {};
+    hooks.read_file = read_access_denied_hook;
+    cfc::set_process_capture_hooks(hooks);
+    out.assign("stale");
+    st = cfc::run_process_capture(echo_cmd, 3000ms, &out);
+    cfc::set_process_capture_hooks(real_hooks);
+    check(st == cfc::ProcessStatus::Failed && g_read_fail_calls.load() >= 1 &&
+              out.find("stale") == std::string::npos,
+          "ReadFile failure other than ERROR_BROKEN_PIPE marks capture Failed despite exit 0");
+
+    // 4. ERROR_BROKEN_PIPE from ReadFile is normal EOF, not a capture error.
+    g_read_fail_calls.store(0);
+    hooks = {};
+    hooks.read_file = read_broken_pipe_hook;
+    cfc::set_process_capture_hooks(hooks);
+    out.assign("stale");
+    st = cfc::run_process_capture(echo_cmd, 3000ms, &out);
+    cfc::set_process_capture_hooks(real_hooks);
+    check(st == cfc::ProcessStatus::Ok && g_read_fail_calls.load() >= 1 &&
+              out.find("stale") == std::string::npos,
+          "ReadFile ERROR_BROKEN_PIPE is accepted as normal pipe EOF");
+
+    // 5. A successful ReadFile that returns 0 bytes is not pipe EOF.
+    g_read_fail_calls.store(0);
+    hooks = {};
+    hooks.read_file = read_zero_bytes_hook;
+    cfc::set_process_capture_hooks(hooks);
+    out.assign("stale");
+    st = cfc::run_process_capture(echo_cmd, 3000ms, &out);
+    cfc::set_process_capture_hooks(real_hooks);
+    check(st == cfc::ProcessStatus::Failed && g_read_fail_calls.load() >= 1 &&
+              out.find("stale") == std::string::npos,
+          "ReadFile returning 0 bytes marks capture Failed instead of normal EOF");
+
+    // 6. Handle inheritance scope: an unrelated inheritable pipe write end
+    // must not leak into the child. The hook closes the parent's copy right
+    // after CreateProcessW (while the child is suspended) and peeks the pipe.
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE extra_rd = nullptr;
+    HANDLE extra_wr = nullptr;
+    const BOOL pipe_created = ::CreatePipe(&extra_rd, &extra_wr, &sa, 0) != 0;
+    check(pipe_created, "inheritance scope test creates an inheritable extra pipe");
+    if (pipe_created) {
+        ::SetHandleInformation(extra_rd, HANDLE_FLAG_INHERIT, 0);
+        g_inherit_probe_read = extra_rd;
+        g_inherit_probe_write = extra_wr;
+        g_inherit_probe_called = false;
+        g_inherit_probe_error = 0;
+        hooks = {};
+        hooks.process_created = inherit_scope_probe_created;
+        cfc::set_process_capture_hooks(hooks);
+        out.clear();
+        st = cfc::run_process_capture(silent_cmd, 3000ms, &out);
+        cfc::set_process_capture_hooks(real_hooks);
+        check(st == cfc::ProcessStatus::Ok && g_inherit_probe_called &&
+                  g_inherit_probe_error == ERROR_BROKEN_PIPE,
+              "child inherits only the stdin/stdout handles, not other inheritable handles");
+        if (g_inherit_probe_write) {
+            ::CloseHandle(g_inherit_probe_write);
+            g_inherit_probe_write = nullptr;
+        }
+        ::CloseHandle(extra_rd);
+        g_inherit_probe_read = nullptr;
+    }
 }
 
 void test_engine_config_copy_and_concurrent_reload() {
@@ -2581,6 +2919,9 @@ int main() {
     test_screenshot_capture_and_failure_paths();
     test_gpu_detection_classification();
     test_nvml_raw_return_code_mapping();
+    test_nvml_load_failure_and_required_exports();
+    test_reload_seeded_gpu_cache_does_not_bypass_guard();
+    test_reload_seeded_cpu_cache_keeps_probe_reading();
     test_gpu_state_matrix_absent_stays_cpu_only();
     test_gpu_state_matrix_present_first_read_failure_guards_then_halts();
     test_gpu_state_matrix_present_first_read_failure_recovers();
@@ -2601,6 +2942,7 @@ int main() {
     test_cpu_topology_cache_helper();
     test_process_capture_helper();
     test_process_capture_reap_confirmation_and_fault_injection();
+    test_process_capture_pipe_errors_and_handle_scope();
     test_timed_ec_turns_exceptions_into_failed_replies();
     test_safety_temperature_bypasses_max_speed();
 

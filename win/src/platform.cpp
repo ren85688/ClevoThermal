@@ -36,6 +36,39 @@ BOOL capture_exit_code(HANDLE process, LPDWORD code) {
                : ::GetExitCodeProcess(process, code);
 }
 
+BOOL capture_peek(HANDLE pipe, LPVOID buffer, DWORD to_read, LPDWORD read, LPDWORD available,
+                  LPDWORD left) {
+    return g_capture_hooks.peek_named_pipe
+               ? g_capture_hooks.peek_named_pipe(pipe, buffer, to_read, read, available, left)
+               : ::PeekNamedPipe(pipe, buffer, to_read, read, available, left);
+}
+
+BOOL capture_read(HANDLE pipe, LPVOID buffer, DWORD to_read, LPDWORD read_total,
+                  LPOVERLAPPED overlapped) {
+    return g_capture_hooks.read_file
+               ? g_capture_hooks.read_file(pipe, buffer, to_read, read_total, overlapped)
+               : ::ReadFile(pipe, buffer, to_read, read_total, overlapped);
+}
+
+enum class DrainResult { Continue, Eof, Overflow, Error };
+
+struct ScopedHandle {
+    explicit ScopedHandle(HANDLE handle = nullptr) : h(handle) {}
+    ~ScopedHandle() { reset(); }
+    ScopedHandle(const ScopedHandle&) = delete;
+    ScopedHandle& operator=(const ScopedHandle&) = delete;
+
+    void reset(HANDLE next = nullptr) {
+        if (h)
+            ::CloseHandle(h);
+        h = next;
+    }
+    HANDLE get() const { return h; }
+    explicit operator bool() const { return h != nullptr; }
+
+    HANDLE h = nullptr;
+};
+
 } // namespace
 
 void set_process_capture_hooks(const ProcessCaptureHooks& hooks) { g_capture_hooks = hooks; }
@@ -142,35 +175,115 @@ ProcessStatus run_process_capture(const std::wstring& cmdline,
     HANDLE wr = nullptr;
     if (!::CreatePipe(&rd, &wr, &sa, 64 * 1024))
         return ProcessStatus::Failed;
+    ScopedHandle rd_guard(rd);
+    ScopedHandle wr_guard(wr);
     ::SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
 
     // A child with STARTF_USESTDHANDLES needs a real stdin handle; NUL keeps
     // GUI-targeted helpers from touching the parent's console handles.
     HANDLE nul = ::CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
                                OPEN_EXISTING, 0, nullptr);
-    if (nul == INVALID_HANDLE_VALUE) {
-        ::CloseHandle(wr);
-        ::CloseHandle(rd);
+    if (nul == INVALID_HANDLE_VALUE)
+        return ProcessStatus::Failed;
+    ScopedHandle nul_guard(nul);
+
+    // Restrict inheritance to the two handles the child actually needs instead
+    // of bInheritHandles=TRUE inheriting every inheritable handle in cfc.exe.
+    SIZE_T attr_size = 0;
+    ::InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+    if (attr_size == 0) {
+        errorf("run_process_capture: InitializeProcThreadAttributeList size query failed "
+               "(error {})",
+               ::GetLastError());
+        return ProcessStatus::Failed;
+    }
+    std::vector<unsigned char> attr_storage(attr_size);
+    auto* attr_list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_storage.data());
+    if (!::InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size)) {
+        errorf("run_process_capture: InitializeProcThreadAttributeList failed (error {})",
+               ::GetLastError());
+        return ProcessStatus::Failed;
+    }
+    struct AttrListCleanup {
+        LPPROC_THREAD_ATTRIBUTE_LIST list;
+        ~AttrListCleanup() { ::DeleteProcThreadAttributeList(list); }
+    } attr_cleanup{attr_list};
+    HANDLE inherited_handles[2] = {nul, wr};
+    if (!::UpdateProcThreadAttribute(attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                     inherited_handles, sizeof(inherited_handles), nullptr,
+                                     nullptr)) {
+        errorf("run_process_capture: UpdateProcThreadAttribute(HANDLE_LIST) failed (error {})",
+               ::GetLastError());
         return ProcessStatus::Failed;
     }
 
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    si.hStdInput = nul;
-    si.hStdOutput = wr;
-    si.hStdError = wr; // merged: diagnostics are captured with stdout
+    STARTUPINFOEXW si{};
+    si.StartupInfo.cb = sizeof(si);
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.StartupInfo.wShowWindow = SW_HIDE;
+    si.StartupInfo.hStdInput = nul;
+    si.StartupInfo.hStdOutput = wr;
+    si.StartupInfo.hStdError = wr; // merged: diagnostics are captured with stdout
+    si.lpAttributeList = attr_list;
+
+    // Kill-on-close job: closing this handle terminates the child (and any
+    // descendants kept in the job) even when TerminateProcess failed or the
+    // child outlived the exit grace window.
+    ScopedHandle job_guard(::CreateJobObjectW(nullptr, nullptr));
+    if (!job_guard) {
+        errorf("run_process_capture: CreateJobObjectW failed (error {}); continuing without "
+               "kill-on-close containment",
+               ::GetLastError());
+    } else {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!::SetInformationJobObject(job_guard.get(), JobObjectExtendedLimitInformation, &limits,
+                                       sizeof(limits))) {
+            errorf("run_process_capture: SetInformationJobObject failed (error {}); continuing "
+                   "without kill-on-close containment",
+                   ::GetLastError());
+            job_guard.reset();
+        }
+    }
 
     PROCESS_INFORMATION pi{};
     std::wstring cmd = cmdline; // CreateProcessW may modify the buffer
-    const BOOL created =
-        ::CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
-                         nullptr, &si, &pi);
-    ::CloseHandle(wr);
-    ::CloseHandle(nul);
+    const BOOL created = ::CreateProcessW(
+        nullptr, cmd.data(), nullptr, nullptr, TRUE,
+        EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr,
+        &si.StartupInfo, &pi);
+    const DWORD create_error = created ? 0 : ::GetLastError();
+    wr_guard.reset();
+    nul_guard.reset();
     if (!created) {
-        ::CloseHandle(rd);
+        errorf("run_process_capture: CreateProcessW failed (error {})", create_error);
+        return ProcessStatus::Failed;
+    }
+    ScopedHandle thread_guard(pi.hThread);
+    ScopedHandle process_guard(pi.hProcess);
+
+    if (job_guard) {
+        if (!::AssignProcessToJobObject(job_guard.get(), pi.hProcess)) {
+            const DWORD assign_error = ::GetLastError();
+            errorf("run_process_capture: AssignProcessToJobObject failed (error {}); continuing "
+                   "without kill-on-close containment",
+                   assign_error);
+            job_guard.reset();
+        }
+    }
+    // Test hook: runs after process creation while the child is still
+    // suspended, so handle inheritance scope can be observed deterministically.
+    if (g_capture_hooks.process_created)
+        g_capture_hooks.process_created(pi.hProcess);
+    if (::ResumeThread(pi.hThread) == static_cast<DWORD>(-1)) {
+        const DWORD resume_error = ::GetLastError();
+        errorf("run_process_capture: ResumeThread failed (error {}); terminating child",
+               resume_error);
+        capture_terminate(pi.hProcess, 1);
+        // Closing the job kills the suspended child even if TerminateProcess
+        // was denied; the short wait lets the kernel finish that cleanup.
+        job_guard.reset();
+        capture_wait(pi.hProcess, 100);
         return ProcessStatus::Failed;
     }
 
@@ -179,20 +292,64 @@ ProcessStatus run_process_capture(const std::wstring& cmdline,
     char buf[4096];
     constexpr std::size_t kMaxCaptureBytes = 1024 * 1024;
     bool capture_ok = true;
-    const auto drain_available = [&]() -> bool {
+    bool pipe_eof = false;
+    DWORD pipe_error = 0;
+    const auto drain_available = [&]() -> DrainResult {
         for (;;) {
             DWORD available = 0;
-            if (!::PeekNamedPipe(rd, nullptr, 0, nullptr, &available, nullptr) || available == 0)
-                return true;
+            if (!capture_peek(rd, nullptr, 0, nullptr, &available, nullptr)) {
+                const DWORD err = ::GetLastError();
+                if (err == ERROR_BROKEN_PIPE)
+                    return DrainResult::Eof;
+                pipe_error = err;
+                return DrainResult::Error;
+            }
+            if (available == 0)
+                return DrainResult::Continue;
             const DWORD want =
                 available < sizeof(buf) ? available : static_cast<DWORD>(sizeof(buf));
             DWORD got = 0;
-            if (!::ReadFile(rd, buf, want, &got, nullptr) || got == 0)
-                return true;
+            if (!capture_read(rd, buf, want, &got, nullptr)) {
+                const DWORD err = ::GetLastError();
+                if (err == ERROR_BROKEN_PIPE)
+                    return DrainResult::Eof;
+                pipe_error = err;
+                return DrainResult::Error;
+            }
+            if (got == 0) {
+                // A zero-byte successful read is not pipe EOF (it can follow a
+                // zero-byte write); treat it as a real capture failure.
+                pipe_error = ERROR_NO_DATA;
+                return DrainResult::Error;
+            }
+            if (got > want) {
+                pipe_error = ERROR_INVALID_DATA;
+                return DrainResult::Error;
+            }
             if (raw.size() + got > kMaxCaptureBytes)
-                return false;
+                return DrainResult::Overflow;
             raw.append(buf, got);
         }
+    };
+    const auto drain_into_capture = [&]() -> bool {
+        if (pipe_eof)
+            return true;
+        switch (drain_available()) {
+        case DrainResult::Continue:
+            return true;
+        case DrainResult::Eof:
+            pipe_eof = true;
+            return true;
+        case DrainResult::Overflow:
+            capture_ok = false;
+            return false;
+        case DrainResult::Error:
+            capture_ok = false;
+            errorf("run_process_capture: pipe read failed (winerr {}); capture marked failed",
+                   pipe_error);
+            return false;
+        }
+        return false;
     };
 
     // Drain stdout/stderr while the child runs. Waiting for exit first can
@@ -202,10 +359,8 @@ ProcessStatus run_process_capture(const std::wstring& cmdline,
     bool wait_failed = false;
     DWORD last_reap_error = 0;
     for (;;) {
-        if (!drain_available()) {
-            capture_ok = false;
+        if (!drain_into_capture())
             break;
-        }
         const DWORD wait = capture_wait(pi.hProcess, 0);
         if (wait == WAIT_OBJECT_0) {
             process_exited = true;
@@ -240,8 +395,8 @@ ProcessStatus run_process_capture(const std::wstring& cmdline,
         }
     }
     if (process_exited && capture_ok)
-        capture_ok = drain_available();
-    ::CloseHandle(rd);
+        capture_ok = drain_into_capture();
+    rd_guard.reset();
 
     if (wait_failed)
         errorf("run_process_capture: WaitForSingleObject failed while polling child (error {}); "
@@ -250,8 +405,9 @@ ProcessStatus run_process_capture(const std::wstring& cmdline,
 
     if (!process_exited) {
         // The child is still running: the timeout deadline passed, the output
-        // cap was hit, or the wait itself failed. Terminate it, then require a
-        // positive WAIT_OBJECT_0 confirmation before reading the exit code.
+        // cap was hit, the pipe failed, or the wait itself failed. Terminate it,
+        // then require a positive WAIT_OBJECT_0 confirmation before reading the
+        // exit code.
         if (!capture_terminate(pi.hProcess, 1)) {
             last_reap_error = ::GetLastError();
             errorf("run_process_capture: TerminateProcess failed (error {}); waiting for the "
@@ -280,10 +436,8 @@ ProcessStatus run_process_capture(const std::wstring& cmdline,
 
     if (!process_exited) {
         errorf("run_process_capture: child exit could not be confirmed after termination; "
-               "returning ReapFailed (last error {})",
-               last_reap_error);
-        ::CloseHandle(pi.hThread);
-        ::CloseHandle(pi.hProcess);
+               "returning ReapFailed (last error {}; kill-on-close job {})",
+               last_reap_error, job_guard ? "active" : "unavailable");
         if (output)
             *output = std::move(raw);
         return ProcessStatus::ReapFailed;
@@ -296,14 +450,10 @@ ProcessStatus run_process_capture(const std::wstring& cmdline,
         errorf("run_process_capture: GetExitCodeProcess failed after confirmed exit (error {}); "
                "returning ReapFailed",
                last_reap_error);
-        ::CloseHandle(pi.hThread);
-        ::CloseHandle(pi.hProcess);
         if (output)
             *output = std::move(raw);
         return ProcessStatus::ReapFailed;
     }
-    ::CloseHandle(pi.hThread);
-    ::CloseHandle(pi.hProcess);
     if (output)
         *output = std::move(raw);
     if (timed_out)

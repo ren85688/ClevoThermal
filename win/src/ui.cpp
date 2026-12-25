@@ -50,7 +50,7 @@ namespace {
 constexpr wchar_t kClassName[] = L"CfcMainWnd";
 constexpr wchar_t kSimClassName[] = L"CfcMainWndSim";
 constexpr wchar_t kAppName[] = L"Clevo 风扇控制";
-constexpr wchar_t kAppVersion[] = L"2.9.2";
+constexpr wchar_t kAppVersion[] = L"2.9.3";
 constexpr wchar_t kTaskName[] = L"ClevoFanControl";
 // Global\ makes the lock span logon sessions (RDP / fast user switching), so two
 // sessions cannot both drive the same physical EC. If a standard-user token

@@ -53,6 +53,12 @@ enum class ProcessStatus { Ok, Timeout, Failed, ReapFailed };
 // the deadline so TerminateProcess can be awaited without exceeding timeout.
 // Every failure path checks TerminateProcess()/WaitForSingleObject() and only
 // reads the exit code after the exit is confirmed.
+// The child inherits only the NUL stdin handle and the stdout/stderr pipe write
+// handle through STARTUPINFOEX/PROC_THREAD_ATTRIBUTE_HANDLE_LIST and is placed
+// in a kill-on-close Job Object, so an unconfirmed exit cannot leave the child
+// behind after this function's handles are closed. Pipe reads distinguish "no
+// data yet" from normal EOF (ERROR_BROKEN_PIPE); any other PeekNamedPipe or
+// ReadFile failure fails the capture instead of trusting the exit code alone.
 // Captured bytes (up to 1 MiB; at most the prefix before an overrun) are
 // stored in *output (cleared first) even on failure or timeout.
 ProcessStatus run_process_capture(const std::wstring& cmdline,
@@ -61,11 +67,15 @@ ProcessStatus run_process_capture(const std::wstring& cmdline,
 
 // Test-only fault injection for run_process_capture(): each non-null hook
 // replaces one Win32 call (a hook that wants the real API can call it
-// directly). The application never sets these hooks.
+// directly). process_created runs after CreateProcessW succeeds and before the
+// suspended child is resumed. The application never sets these hooks.
 struct ProcessCaptureHooks {
     BOOL(WINAPI* terminate_process)(HANDLE, UINT) = nullptr;
     DWORD(WINAPI* wait_for_single_object)(HANDLE, DWORD) = nullptr;
     BOOL(WINAPI* get_exit_code_process)(HANDLE, LPDWORD) = nullptr;
+    BOOL(WINAPI* peek_named_pipe)(HANDLE, LPVOID, DWORD, LPDWORD, LPDWORD, LPDWORD) = nullptr;
+    BOOL(WINAPI* read_file)(HANDLE, LPVOID, DWORD, LPDWORD, LPOVERLAPPED) = nullptr;
+    void (*process_created)(HANDLE) = nullptr;
 };
 void set_process_capture_hooks(const ProcessCaptureHooks& hooks);
 

@@ -1,6 +1,29 @@
 # ClevoFanControl Windows 更新记录
 
-当前版本：**v2.9.2**。
+当前版本：**v2.9.3**。
+
+## v2.9.3（2026-12-25）
+
+按第三轮复核报告修复完整重载温度基准、NVML 加载失败分类与子进程捕获/回收问题：
+
+- **完整重载温度基准**：`Control::seed_snapshot()` 仍把旧 Snapshot 作为新实例的初始 UI 显示与
+  占空比继承来源，但不再把它当作控制用温度：不再用旧 CPU 温度覆盖 `probe()` 已读取的当前值
+  与采样时间；清空 `have_gpu_`、`last_gpu_good_`、`last_gpu_temp_`、`last_gpu_power_`，
+  新实例首次 GPU 读取失败时直接进入 100% 保守保护，不再凭旧缓存绕过。
+- **NVML 加载与导出表**：`LoadLibraryEx` 返回 `ERROR_MOD_NOT_FOUND` 不再直接判为 `NoLibrary`；
+  新增 System32 下 `nvml.dll` 文件探测，只有确认目标文件本身不存在才归为 `NoLibrary`，
+  文件存在（如依赖缺失）或文件状态无法判断均归为 `Failed`/`Unknown`；`nvmlShutdown` 加入
+  必需导出，缺失时拒绝初始化并卸载 DLL。
+- **子进程捕获与回收**：`run_process_capture()` 区分“暂无数据”、正常 EOF（仅
+  `ERROR_BROKEN_PIPE`）与真实管道错误，其他 `PeekNamedPipe`/`ReadFile` 失败及 0 字节读取
+  都会标记捕获失败并记录 Win32 错误码；子进程改用 `STARTUPINFOEXW` +
+  `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 仅继承 `NUL` 与 stdout/stderr 管道写端；子进程挂入
+  `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object 后再恢复，`ReapFailed` 路径关闭 Job 时会
+  终止遗留子进程。
+- **测试**：新增重载 GPU/CPU 温度基准、NVML 加载失败分类与必需导出、管道 EOF/错误/0 字节读取、
+  句柄继承范围及长运行 `ReapFailed` 子进程清理用例；`cfc_tests` 255 + `control_tests` 274
+  共 529 项断言全部通过（0 失败），MinGW-w64 GCC 16.2 主程序构建通过。本轮未进行真机 EC/独显
+  调速验证。
 
 ## v2.9.2（2026-12-25）
 

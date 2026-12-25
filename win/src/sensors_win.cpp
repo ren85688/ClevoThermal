@@ -73,6 +73,31 @@ std::wstring find_nvidia_smi() {
     return {};
 }
 
+enum class System32FileState { Missing, Present, Unknown };
+
+// LoadLibraryEx(L"nvml.dll", ..., LOAD_LIBRARY_SEARCH_SYSTEM32) searches
+// System32. Probe that exact target file so ERROR_MOD_NOT_FOUND from a missing
+// dependency is not mistaken for "nvml.dll is not installed".
+System32FileState nvml_file_in_system32() {
+    wchar_t sys[MAX_PATH]{};
+    const UINT n = ::GetSystemDirectoryW(sys, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH)
+        return System32FileState::Unknown;
+    std::wstring path(sys, n);
+    if (path.empty() || path.back() != L'\\')
+        path.push_back(L'\\');
+    path += L"nvml.dll";
+    const DWORD attr = ::GetFileAttributesW(path.c_str());
+    if (attr != INVALID_FILE_ATTRIBUTES) {
+        return (attr & FILE_ATTRIBUTE_DIRECTORY) != 0 ? System32FileState::Unknown
+                                                      : System32FileState::Present;
+    }
+    const DWORD err = ::GetLastError();
+    if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)
+        return System32FileState::Missing;
+    return System32FileState::Unknown;
+}
+
 // Runs a command with a hard timeout and captures its stdout+stderr. The
 // shared platform helper drains the pipe while the child runs, terminates on
 // timeout and reaps the child inside the timeout budget.
@@ -592,11 +617,19 @@ public:
         HMODULE mod = ::LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!mod) {
             const DWORD load_error = ::GetLastError();
-            if (load_error == ERROR_MOD_NOT_FOUND)
-                return NvmlProbe::NoLibrary;
-            logf("nvml.dll load failed (winerr {}); GPU state will be treated as unknown",
-                 load_error);
-            return NvmlProbe::Failed;
+            const System32FileState file = nvml_file_in_system32();
+            const NvmlProbe probe = classify_nvml_load_failure(
+                file == System32FileState::Present, file != System32FileState::Unknown);
+            if (probe == NvmlProbe::NoLibrary) {
+                logf("nvml.dll is absent from System32 (load error {}); NVML is not installed",
+                     load_error);
+                return probe;
+            }
+            logf("nvml.dll load failed (winerr {}; System32 file {}); GPU state will be treated as "
+                 "unknown",
+                 load_error,
+                 file == System32FileState::Present ? "exists" : "presence unknown");
+            return probe;
         }
 
         nvml_init_ = nvml_symbol<FnInit>(mod, "nvmlInit_v2");
@@ -607,8 +640,12 @@ public:
         nvml_util_ = nvml_symbol<FnUtil>(mod, "nvmlDeviceGetUtilizationRates");
         nvml_name_ = nvml_symbol<FnName>(mod, "nvmlDeviceGetName");
 
-        if (!nvml_init_ || !nvml_handle_ || !nvml_temp_ || !nvml_power_ || !nvml_util_) {
-            log("nvml.dll is missing required exports; GPU state will be treated as unknown");
+        const bool exports_ok = nvml_required_exports_present(
+            nvml_init_ != nullptr, nvml_shutdown_ != nullptr, nvml_handle_ != nullptr,
+            nvml_temp_ != nullptr, nvml_power_ != nullptr, nvml_util_ != nullptr);
+        if (!exports_ok) {
+            log("nvml.dll is missing required exports (nvmlShutdown included); GPU state will be "
+                "treated as unknown");
             clear_nvml_symbols_locked();
             ::FreeLibrary(mod);
             return NvmlProbe::Failed;

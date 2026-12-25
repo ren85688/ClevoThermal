@@ -102,9 +102,10 @@ pcie_saving=false    # PCH 硬盘降温开关状态，启动时自动恢复
 
 ## 更新记录
 
-当前版本 **v2.9.2**：修复 NVML 返回码映射（5=ALREADY_INITIALIZED、6=NOT_FOUND）、
-GPU 已确认存在但首次温度读取失败时 GPU 风扇的 100% 保守保护、子进程终止后的退出确认，
-并补齐 GPU 状态矩阵与子进程回收测试（自动化 502 项断言全部通过，并在本机真机验证）。
+当前版本 **v2.9.3**：修复完整重载时旧温度缓存越过新 Control 温度基准（GPU 首读失败直接进入
+100% 保守保护、CPU 保留 `probe()` 新鲜读数）、NVML `ERROR_MOD_NOT_FOUND` 误判无库与
+`nvmlShutdown` 必需导出、`run_process_capture()` 管道错误误判正常 EOF、子进程句柄继承范围过宽
+及 `ReapFailed` 遗留子进程；补齐对应回归测试（自动化 529 项断言全部通过）。
 完整改动历史见 [win/CHANGELOG-Windows.md](win/CHANGELOG-Windows.md)。
 
 ## 从源码构建
@@ -146,7 +147,7 @@ WMI 方法号与返回格式依 BIOS 版本而变，其他机型请先跑 `/prob
 
 ## 作者
 
-**浮生如梦三千** — Windows 移植与维护（WMI 后端、界面、PCH / 硬盘温度功能）。当前版本 **v2.9.2**。
+**浮生如梦三千** — Windows 移植与维护（WMI 后端、界面、PCH / 硬盘温度功能）。当前版本 **v2.9.3**。
 
 ## 致谢与许可证
 

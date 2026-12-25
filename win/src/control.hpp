@@ -63,8 +63,10 @@ public:
     // Opens the CPU sensors. Called before any worker starts; false is fatal.
     bool probe(std::string* err);
 
-    // Carry cached display values and last applied duties across a hot config
-    // update. Call only while stopped and before start().
+    // Carry cached display values and last applied duties across a full reload
+    // or hot update. Call only while stopped and before start(). Temperatures in
+    // the seeded Snapshot are display-only for the new instance: GPU readings
+    // must succeed again, and CPU control keeps the fresh reading from probe().
     void seed_snapshot(const Snapshot& previous);
     // Keep readings/history/duties and preserve Force Cooling when it is still
     // enabled. Only rule families whose configuration changed are reset.

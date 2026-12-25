@@ -22,10 +22,12 @@ inline constexpr int kNotFound = 6;
 //   Present   : nvmlInit_v2 succeeded and device 0 was found.
 //   NoDevice  : nvmlInit_v2 succeeded but device 0 does not exist (driver
 //               answered authoritatively that there is no GPU).
-//   NoLibrary : nvml.dll itself is not installed (LoadLibraryEx reports file
-//               not found).
-//   Failed    : the DLL exists but failed to load, missed exports, nvmlInit
-//               failed, or device 0 query failed for a non-absence reason.
+//   NoLibrary : nvml.dll itself is confirmed absent from System32. A
+//               LoadLibraryEx ERROR_MOD_NOT_FOUND alone is not enough: the DLL
+//               may exist while one of its dependencies is missing.
+//   Failed    : the DLL exists but failed to load (including missing
+//               dependencies), missed exports, nvmlInit failed, or device 0
+//               query failed for a non-absence reason.
 enum class NvmlProbe { Present, NoDevice, NoLibrary, Failed };
 
 // Raw nvmlInit_v2 return code: only NVML_SUCCESS (0) means NVML is usable.
@@ -66,6 +68,26 @@ inline GpuPresence classify_gpu_detection(NvmlProbe nvml, bool smi_found, bool s
     if (!smi_found && nvml == NvmlProbe::NoLibrary)
         return GpuPresence::Absent;
     return GpuPresence::Unknown;
+}
+
+// Classify a failed LoadLibraryEx("nvml.dll", ..., LOAD_LIBRARY_SEARCH_SYSTEM32).
+// nvml_file_present/file_state_known describe an independent probe of
+// System32\nvml.dll. Only a confirmed missing target file is NoLibrary; a
+// present file (for example, ERROR_MOD_NOT_FOUND because a dependency is
+// missing) or an inconclusive filesystem check is Failed so callers keep the
+// GPU state Unknown instead of switching fan 2 to the CPU-only curve.
+inline NvmlProbe classify_nvml_load_failure(bool nvml_file_present, bool file_state_known) {
+    if (file_state_known && !nvml_file_present)
+        return NvmlProbe::NoLibrary;
+    return NvmlProbe::Failed;
+}
+
+// Exports that must exist before nvmlInit_v2 is called. nvmlShutdown is
+// required so a successful init always has a matching shutdown path.
+// nvmlDeviceGetName remains optional.
+inline bool nvml_required_exports_present(bool init, bool shutdown, bool handle, bool temp,
+                                          bool power, bool util) {
+    return init && shutdown && handle && temp && power && util;
 }
 
 } // namespace cfc

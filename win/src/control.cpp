@@ -91,9 +91,21 @@ void Control::seed_snapshot(const Snapshot& previous) {
         fan.curve_target = -1;
         fan.conservative_full = false;
     }
-    last_cpu_temp_ = snap_.fans[0].temp;
-    last_gpu_temp_ = snap_.fans[1].temp;
-    have_gpu_ = snap_.gpu_mode;
+    // Keep snap_.fans[0].temp / fans[1].temp as the initial UI display cache,
+    // but never turn the old snapshot into this instance's control-time
+    // temperature source:
+    // - probe() already read the current CPU temperature and stamped it with
+    //   last_cpu_good_; overwriting those fields with the old Snapshot would
+    //   pair a stale reading with probe()'s fresh timestamp.
+    // - No GPU meter read has succeeded in this lifecycle yet. Leave have_gpu_
+    //   and last_gpu_good_ empty so a failed first GPU read enters the 100%
+    //   conservative guard instead of steering fan 2 from the old reading.
+    last_gpu_temp_ = 0;
+    last_gpu_power_ = 0.0;
+    have_gpu_ = false;
+    last_gpu_good_ = {};
+    consecutive_cpu_temp_failures_ = 0;
+    consecutive_gpu_temp_failures_ = 0;
     seeded_ = true;
 }
 
