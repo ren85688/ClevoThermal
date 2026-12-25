@@ -54,6 +54,12 @@ HANDLE open_bridge() {
 
     DWORD needed = 0;
     ::SetupDiGetDeviceInterfaceDetailW(info, &iface, nullptr, 0, &needed, nullptr);
+    // A failed size query can leave `needed` at 0; an empty buffer would make
+    // the cbSize store below write through a null pointer.
+    if (needed < sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W)) {
+        ::SetupDiDestroyDeviceInfoList(info);
+        return INVALID_HANDLE_VALUE;
+    }
     std::vector<unsigned char> detail(needed);
     auto* d = reinterpret_cast<PSP_DEVICE_INTERFACE_DETAIL_DATA_W>(detail.data());
     d->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);

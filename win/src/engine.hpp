@@ -50,6 +50,10 @@ public:
     bool show_power() const { return curves_.show_power; }
 
 private:
+    // Hands both fans back to EC auto, retrying each fan up to 3 times. Updates
+    // auto_restore_failed_ and logs the outcome.
+    bool hand_back_auto();
+
     Config cfg_{};
     Curves curves_{};
     bool cfg_loaded_ = false;

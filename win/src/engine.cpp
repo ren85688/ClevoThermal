@@ -69,13 +69,8 @@ bool Engine::start(const std::string& config_path, std::string* err) {
         if (err)
             *err = why;
         control_.reset();
-        const bool restored1 = ec_->set_auto(1) == 0;
-        const bool restored2 = ec_->set_auto(2) == 0;
-        auto_restore_failed_ = !restored1 || !restored2;
-        if (!restored1 || !restored2) {
-            errorf("failed to restore EC auto control after probe failure (fan1={}, fan2={})",
-                   restored1 ? "ok" : "FAILED", restored2 ? "ok" : "FAILED");
-        }
+        if (!hand_back_auto() && err)
+            *err += "；交还 EC 自动控制失败，请立即检查风扇状态";
         ec_.reset();
         sensors_.reset();
         return false;
@@ -127,28 +122,32 @@ void Engine::stop() {
         // Only a backend that completed init/start may be handed back to auto.
         // Calling set_auto on a half-initialised PawnIO backend would dereference
         // a null execute entry point.
-        if (running_) {
-            bool ok1 = false;
-            bool ok2 = false;
-            for (int attempt = 1; attempt <= 3 && !(ok1 && ok2); ++attempt) {
-                if (!ok1)
-                    ok1 = ec_->set_auto(1) == 0;
-                if (!ok2)
-                    ok2 = ec_->set_auto(2) == 0;
-                if (!(ok1 && ok2) && attempt < 3)
-                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            }
-            auto_restore_failed_ = !(ok1 && ok2);
-            if (auto_restore_failed_)
-                errorf("failed to hand both fans back to EC auto after 3 attempts (fan1 {}, fan2 {})",
-                       ok1 ? "auto" : "FAILED", ok2 ? "auto" : "FAILED");
-            else
-                log("fans restored to EC auto");
-        }
+        if (running_)
+            hand_back_auto();
         ec_.reset();
     }
     sensors_.reset();
     running_ = false;
+}
+
+bool Engine::hand_back_auto() {
+    bool ok1 = false;
+    bool ok2 = false;
+    for (int attempt = 1; attempt <= 3 && !(ok1 && ok2); ++attempt) {
+        if (!ok1)
+            ok1 = ec_->set_auto(1) == 0;
+        if (!ok2)
+            ok2 = ec_->set_auto(2) == 0;
+        if (!(ok1 && ok2) && attempt < 3)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    auto_restore_failed_ = !(ok1 && ok2);
+    if (auto_restore_failed_)
+        errorf("failed to hand both fans back to EC auto after 3 attempts (fan1 {}, fan2 {})",
+               ok1 ? "auto" : "FAILED", ok2 ? "auto" : "FAILED");
+    else
+        log("fans restored to EC auto");
+    return !auto_restore_failed_;
 }
 
 Snapshot Engine::snapshot() const {

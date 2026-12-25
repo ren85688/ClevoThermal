@@ -50,7 +50,7 @@ $sources = @(
 
 $flags = @(
     '-std=c++23', '-O2', '-DNDEBUG',
-    '-Wall', '-Wextra', '-Wno-deprecated-literal-operator',
+    '-Wall', '-Wextra', '-Wno-deprecated-literal-operator', '-Werror=misleading-indentation',
     '-municode', '-mwindows',
     '-static', '-static-libgcc', '-static-libstdc++', '-s',
     '-DUNICODE', '-D_UNICODE', '-DWIN32_LEAN_AND_MEAN', '-DNOMINMAX', '-D_WIN32_WINNT=0x0A00',

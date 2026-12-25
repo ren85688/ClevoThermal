@@ -219,6 +219,45 @@ void test_config(const std::filesystem::path& dir) {
                         "gpu_temp_huge");
 }
 
+void test_config_updates(const std::filesystem::path& dir) {
+    const auto path = dir / L"update_keys.toml";
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    check(cfc::load_config(path.string()).has_value(), "config for update test is created");
+
+    std::string text;
+    {
+        std::ifstream in(path, std::ios::binary);
+        text.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    const auto add_spaces = [&text](const std::string& from, const std::string& to) {
+        const auto at = text.find(from);
+        if (at != std::string::npos)
+            text.replace(at, from.size(), to);
+    };
+    add_spaces("ec_backend=\"auto\"", "ec_backend = \"auto\"");
+    add_spaces("temp_source=\"auto\"", "temp_source = \"auto\"");
+    write_file(path, text);
+    check(cfc::load_config(path.string()).has_value(),
+          "a hand-edited config with spaces around = still loads");
+
+    const bool updated = cfc::update_config_keys(path.string(), {{"ec_backend", "wmi"}});
+    auto reloaded = cfc::load_config(path.string());
+    check(updated && reloaded && reloaded->ec_backend == "wmi" && reloaded->temp_source == "auto",
+          "update_config_keys replaces a spaced key in place without adding a duplicate");
+
+    // A duplicate key from an older build must be collapsed into one entry.
+    const std::string dup_line = "temp_source=\"auto\"";
+    const auto at = text.find("\n" + dup_line);
+    if (at != std::string::npos)
+        text.insert(at + 1, "temp_source = \"wmi\"\r\n");
+    write_file(path, text);
+    const bool collapsed = cfc::update_config_keys(path.string(), {{"temp_source", "pawnio"}});
+    auto after = cfc::load_config(path.string());
+    check(collapsed && after && after->temp_source == "pawnio",
+          "update_config_keys leaves a single valid key when the file had duplicates");
+}
+
 void test_curves(const std::filesystem::path& dir) {
     const cfc::Curves defaults = cfc::default_curves();
     check(defaults.up_rate == 10 && defaults.down_rate == 10, "default slew rates");
@@ -728,6 +767,7 @@ int main() {
     test_law();
     test_configuration_boundaries();
     test_config(dir);
+    test_config_updates(dir);
     test_curves(dir);
     test_fan_policy();
     test_dts();

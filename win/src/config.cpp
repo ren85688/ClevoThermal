@@ -80,27 +80,33 @@ bool update_config_keys(const std::string& path,
         return false;
 
     for (const auto& [key, value] : values) {
-        const std::string prefix = key + "=";
         const std::string replacement = key + "=\"" + value + "\"";
-        bool replaced = false;
+        std::vector<std::size_t> matches;
         std::size_t insert_at = static_cast<std::size_t>(general) + 1;
         for (std::size_t i = static_cast<std::size_t>(general) + 1; i < lines.size(); i++) {
             std::string t = lines[i];
             t.erase(0, t.find_first_not_of(" \t"));
             if (!t.empty() && t.front() == '[')
                 break;
-            std::string code = t.substr(0, t.find('#'));
-            while (!code.empty() && (code.back() == ' ' || code.back() == '\t'))
-                code.pop_back();
-            if (code.rfind(prefix, 0) == 0) {
-                lines[i] = replacement;
-                replaced = true;
-                break;
-            }
+            std::string code = t.substr(0, t.find('#')); // comment stripped
+            // Match on the key name so hand-edited forms such as `key = "x"` are
+            // replaced instead of silently gaining a duplicate (invalid TOML) key.
+            const auto eq = code.find('=');
+            std::string name = eq == std::string::npos ? code : code.substr(0, eq);
+            while (!name.empty() && (name.back() == ' ' || name.back() == '\t'))
+                name.pop_back();
+            if (name == key)
+                matches.push_back(i);
             insert_at = i + 1;
         }
-        if (!replaced)
+        if (matches.empty()) {
             lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(insert_at), replacement);
+        } else {
+            lines[matches.front()] = replacement;
+            // Duplicate keys are invalid TOML; drop any that an older build left.
+            for (std::size_t k = matches.size(); k-- > 1;)
+                lines.erase(lines.begin() + static_cast<std::ptrdiff_t>(matches[k]));
+        }
     }
 
     std::ofstream out(path, std::ios::binary | std::ios::trunc);

@@ -23,6 +23,8 @@ bool capture_screen_to_clipboard() {
     HBITMAP bmp = ::CreateCompatibleBitmap(screen, w, h);
     HGDIOBJ old = ::SelectObject(mem, bmp);
     const BOOL blt = ::BitBlt(mem, 0, 0, w, h, screen, x, y, SRCCOPY);
+    // GetDIBits requires the bitmap not to be selected into a device context.
+    ::SelectObject(mem, old);
 
     BITMAPINFO bi{};
     bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -39,7 +41,7 @@ bool capture_screen_to_clipboard() {
         void* bits = ::GlobalLock(handle);
         if (bits) {
             std::memcpy(bits, &bi.bmiHeader, sizeof(BITMAPINFOHEADER));
-            const int lines = ::GetDIBits(mem, bmp, 0, static_cast<UINT>(h),
+            const int lines = ::GetDIBits(nullptr, bmp, 0, static_cast<UINT>(h),
                                           static_cast<BYTE*>(bits) + sizeof(BITMAPINFOHEADER),
                                           &bi, DIB_RGB_COLORS);
             ok = blt && lines == h;
@@ -59,7 +61,6 @@ bool capture_screen_to_clipboard() {
     if (!ok && handle)
         ::GlobalFree(handle);
 
-    ::SelectObject(mem, old);
     ::DeleteObject(bmp);
     ::DeleteDC(mem);
     ::DeleteDC(screen);

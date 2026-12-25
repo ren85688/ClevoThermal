@@ -76,6 +76,11 @@ void Control::seed_snapshot(const Snapshot& previous) {
         if (fan.params->max_speed >= 0 && fan.speed > fan.params->max_speed)
             fan.speed = fan.params->max_speed;
         fan.base_target = fan.speed;
+        // Fan-write failure and curve selection belong to the old lifecycle; the
+        // fan threads clear/repopulate them on their first cycle.
+        fan.write_error = false;
+        fan.curve = nullptr;
+        fan.curve_target = -1;
     }
     last_cpu_temp_ = snap_.fans[0].temp;
     last_gpu_temp_ = snap_.fans[1].temp;

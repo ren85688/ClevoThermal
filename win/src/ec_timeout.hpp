@@ -8,11 +8,12 @@
 
 namespace cfc {
 
-// Slightly longer than the WMI layer's own 3000 ms deadline so a WMI timeout is
-// reported by wmi::unresponsive() before the outer IEc call's deadline.
-// Covers a full composite WMI operation (open + two fan probes, or a watchdog
-// readback already holding WmiEc::mu_) while each native WMI call is <= 3000ms.
-inline constexpr std::chrono::milliseconds kDefaultEcTimeout{12000};
+// Covers the longest legitimate composite WMI operation while staying clear of
+// it: init runs open + two fan probes (3 x 3000 ms = 9000 ms), and a watchdog
+// readback holding WmiEc::mu_ can run two fan probes plus a set_auto (9000 ms)
+// before the queued caller's own 3000 ms call starts. 15000 leaves 3000 ms of
+// headroom so a slow-but-bounded call never trips the outer deadline early.
+inline constexpr std::chrono::milliseconds kDefaultEcTimeout{15000};
 
 // All calls are executed by one dedicated I/O thread. A caller waits only for
 // its deadline; if the native backend call hangs, the wrapper returns kEcTimeout

@@ -17,4 +17,8 @@ std::unique_ptr<ISensors> make_timed_sensors(
     std::chrono::milliseconds timeout = kDefaultSensorTimeout,
     bool process_lifetime_latch = true);
 
+// Test hook: clears the process-lifetime "sensor backend timed out" latch that
+// make_timed_sensors() consults. Never call from production code.
+void reset_sensor_timeout_latch_for_testing();
+
 } // namespace cfc

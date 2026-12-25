@@ -107,9 +107,10 @@ public:
         const auto inner = inner_;
         if (!executor_.run([inner, result] {
                 result->status = inner->gpu_meter(&result->meter);
-            }))
+            })) {
             latch_process();
             return QueryStatus::Timeout;
+        }
         if (result->status == QueryStatus::Ok && out)
             *out = result->meter;
         return result->status;
@@ -125,9 +126,10 @@ public:
         const auto inner = inner_;
         if (!executor_.run([inner, result, exclude] {
                 result->status = inner->gpu_clients(exclude, &result->list);
-            }))
+            })) {
             latch_process();
             return QueryStatus::Timeout;
+        }
         if (result->status == QueryStatus::Ok && out)
             *out = std::move(result->list);
         return result->status;
@@ -159,6 +161,10 @@ std::unique_ptr<ISensors> make_timed_sensors(std::unique_ptr<ISensors> inner,
         g_sensor_backend_poisoned.load(std::memory_order_acquire))
         return std::make_unique<UnavailableSensors>();
     return std::make_unique<TimedSensors>(std::move(inner), timeout, process_lifetime_latch);
+}
+
+void reset_sensor_timeout_latch_for_testing() {
+    g_sensor_backend_poisoned.store(false, std::memory_order_release);
 }
 
 } // namespace cfc

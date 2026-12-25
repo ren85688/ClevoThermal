@@ -227,6 +227,46 @@ private:
     std::shared_ptr<BlockingEc::Shared> shared_;
 };
 
+// Non-blocking sensors whose GPU answers are configurable, used to check that
+// the bounded wrapper forwards successful readings instead of timing them out.
+class OkSensors final : public cfc::ISensors {
+public:
+    bool open(std::string* err) override {
+        if (fail_open) {
+            if (err)
+                *err = "ok-sensors open refused";
+            return false;
+        }
+        return true;
+    }
+    std::optional<int> cpu_temp_c() override { return 52; }
+    std::optional<std::uint64_t> cpu_energy_uj() override { return 123456; }
+    bool gpu_present() const override { return true; }
+    cfc::QueryStatus gpu_meter(cfc::GpuMeter* out) override {
+        if (fail_gpu)
+            return cfc::QueryStatus::Failed;
+        out->temp_c = 63;
+        out->power_w = 41.5;
+        out->util_pct = 35;
+        out->util_valid = util_valid;
+        return cfc::QueryStatus::Ok;
+    }
+    cfc::QueryStatus gpu_clients(const std::vector<std::string>&,
+                                 cfc::GpuProcList* out) override {
+        if (fail_gpu)
+            return cfc::QueryStatus::Failed;
+        out->names = {"render.exe", "compute.exe"};
+        out->unidentified = false;
+        out->in_use = true;
+        return cfc::QueryStatus::Ok;
+    }
+    std::string temp_source_name() const override { return "ok-sensor"; }
+
+    bool fail_open = false;
+    bool fail_gpu = false;
+    bool util_valid = true;
+};
+
 class FakeSensors final : public cfc::ISensors {
 public:
     bool open(std::string*) override { return true; }
@@ -254,7 +294,7 @@ public:
         out->temp_c = gpu_temp.load();
         out->power_w = gpu_power.load();
         out->util_pct = gpu_util.load();
-        out->util_valid = true;
+        out->util_valid = gpu_util_valid.load();
         return cfc::QueryStatus::Ok;
     }
 
@@ -274,6 +314,7 @@ public:
     std::atomic<bool> gpu_is_present{false};
     std::atomic<int> gpu_temp{50};
     std::atomic<int> gpu_util{0};
+    std::atomic<bool> gpu_util_valid{true};
     std::atomic<bool> gpu_clients_in_use{true};
     std::atomic<int> cpu_reads{0};
     std::atomic<int> gpu_client_reads{0};
@@ -546,6 +587,27 @@ void test_curve_hot_update_keeps_snapshot_and_duties() {
     check(seeded.fans[0].temp == 55 && seeded.fans[1].temp == 55 &&
               seeded.fans[0].speed == 60 && seeded.fans[1].speed == 45,
           "new Control seeds cached temperatures and duties across a full reload");
+
+    // Fault latches and the last write error belong to the old lifecycle.
+    cfc::Snapshot stale = before;
+    stale.cpu_temp_fault = true;
+    stale.gpu_temp_fault = true;
+    stale.ec_unresponsive = true;
+    stale.sensor_unresponsive = true;
+    stale.auto_restore_failed = true;
+    stale.fans[0].write_error = true;
+    stale.fans[1].curve = &curves.gpu;
+    stale.fans[1].curve_target = 45;
+    FakeEc ec3;
+    FakeSensors sensors3;
+    cfc::Control reloaded_after_fault(cfg, ec3, sensors3, &curves);
+    reloaded_after_fault.seed_snapshot(stale);
+    const auto cleaned = reloaded_after_fault.snapshot();
+    check(!cleaned.cpu_temp_fault && !cleaned.gpu_temp_fault && !cleaned.ec_unresponsive &&
+              !cleaned.sensor_unresponsive && !cleaned.auto_restore_failed &&
+              !cleaned.fans[0].write_error && cleaned.fans[1].curve == nullptr &&
+              cleaned.fans[1].curve_target == -1 && cleaned.fans[0].speed == 60,
+          "seeding after a fault clears every stale fault/error latch but keeps cached readings");
 }
 
 void test_hot_update_preserves_active_force_cooling() {
@@ -1206,6 +1268,109 @@ void test_display_configure_ignores_non_display_changes() {
     display.stop();
 }
 
+// Regression for v2.17.5: an unbraced `if` made TimedSensors::gpu_meter and
+// gpu_clients always return Timeout, even when the inner sensors answered Ok.
+void test_timed_sensors_forward_gpu_readings() {
+    auto timed = cfc::make_timed_sensors(std::make_unique<OkSensors>(),
+                                         std::chrono::milliseconds(500), false);
+    std::string err;
+    check(timed->open(&err) && timed->gpu_present() && timed->cpu_temp_c() == 52,
+          "timed sensors answer open and plain readings successfully");
+    cfc::GpuMeter meter{};
+    const auto meter_status = timed->gpu_meter(&meter);
+    check(meter_status == cfc::QueryStatus::Ok && meter.temp_c == 63 &&
+              meter.power_w == 41.5 && meter.util_pct == 35 && meter.util_valid,
+          "timed sensors forward a successful GPU meter reading instead of timing out");
+    cfc::GpuProcList procs{};
+    const auto clients_status = timed->gpu_clients({"self.exe"}, &procs);
+    check(clients_status == cfc::QueryStatus::Ok && procs.in_use && procs.names.size() == 2 &&
+              procs.names[0] == "render.exe" && !timed->unresponsive(),
+          "timed sensors forward a successful GPU process query");
+
+    // Unknown utilization must survive the wrapper untouched.
+    auto unknown = std::make_unique<OkSensors>();
+    unknown->util_valid = false;
+    auto timed_unknown = cfc::make_timed_sensors(std::move(unknown),
+                                                 std::chrono::milliseconds(500), false);
+    check(timed_unknown->open(&err), "unknown-util timed sensors open");
+    cfc::GpuMeter unknown_meter{};
+    check(timed_unknown->gpu_meter(&unknown_meter) == cfc::QueryStatus::Ok &&
+              !unknown_meter.util_valid && unknown_meter.temp_c == 63,
+          "timed sensors preserve an unknown-utilization meter reading");
+
+    // A failed (not hung) GPU answer passes through as Failed, not Timeout.
+    auto failing = std::make_unique<OkSensors>();
+    failing->fail_gpu = true;
+    auto timed_fail = cfc::make_timed_sensors(std::move(failing),
+                                              std::chrono::milliseconds(500), false);
+    check(timed_fail->open(&err), "failing-GPU timed sensors open");
+    cfc::GpuMeter failed_meter{};
+    cfc::GpuProcList failed_procs{};
+    check(timed_fail->gpu_meter(&failed_meter) == cfc::QueryStatus::Failed &&
+              timed_fail->gpu_clients({}, &failed_procs) == cfc::QueryStatus::Failed,
+          "timed sensors pass a Failed GPU answer through as Failed, not Timeout");
+}
+
+void test_sensor_timeout_latch_blocks_later_reloads() {
+    cfc::reset_sensor_timeout_latch_for_testing();
+    auto shared = std::make_shared<BlockingEc::Shared>();
+    auto timed = cfc::make_timed_sensors(
+        std::make_unique<BlockingSensors>(shared), std::chrono::milliseconds(80), true);
+    std::string err;
+    check(timed->open(&err), "process-lifetime latch case opens before the timeout");
+    const auto temperature = timed->cpu_temp_c();
+    const bool latched_timeout = !temperature && timed->unresponsive();
+
+    // With the default process_lifetime_latch=true a later reload must get the
+    // unavailable backend instead of constructing a new worker.
+    auto later = cfc::make_timed_sensors(std::make_unique<OkSensors>(),
+                                         std::chrono::milliseconds(500));
+    err.clear();
+    const bool refused = !later->open(&err) && err.find("重启") != std::string::npos &&
+                         later->unresponsive();
+    // Clear the latch before asserting so a failure can never leak into other tests.
+    cfc::reset_sensor_timeout_latch_for_testing();
+    auto recovered = cfc::make_timed_sensors(std::make_unique<OkSensors>(),
+                                             std::chrono::milliseconds(500));
+    err.clear();
+    const bool recovered_ok = recovered->open(&err);
+    check(latched_timeout && refused && recovered_ok,
+          "a real sensor timeout poisons the process-lifetime latch and later reloads are refused until reset");
+    shared->release = true;
+    shared->cv.notify_all();
+    timed.reset();
+}
+
+void test_unknown_gpu_utilization_is_not_treated_as_idle() {
+    const auto cfg = make_config(200);
+    auto settings = cfg;
+    settings.gpu_detect.enabled = true;
+    settings.gpu_detect.sleep_temp = 60;
+    settings.gpu_detect.delay_ms = 30000;
+    auto curves = cfc::default_curves();
+    curves.interval_sec = 1;
+    curves.show_rpm = false;
+    curves.show_power = false;
+    FakeEc ec;
+    FakeSensors sensors;
+    sensors.gpu_is_present = true;
+    sensors.gpu_temp = 50;
+    sensors.gpu_util = 0;
+    sensors.gpu_util_valid = false;
+    sensors.gpu_clients_in_use = false;
+    cfc::Control control(settings, ec, sensors, &curves);
+    std::string err;
+    check(control.probe(&err), "probe for unknown GPU utilization case");
+    control.start(true);
+    const bool sampled = wait_until([&] { return sensors.gpu_meter_calls.load() >= 1; }, 1200ms);
+    std::this_thread::sleep_for(1150ms);
+    const auto snap = control.snapshot();
+    check(sampled && snap.gpu_mode && sensors.gpu_client_reads.load() == 0 &&
+              sensors.gpu_meter_calls.load() >= 2 && !snap.gpu_temp_fault && !ec.is_auto(1),
+          "unknown GPU utilization is not treated as idle: no pause, no client query, no fault");
+    control.stop();
+}
+
 } // namespace
 
 int main() {
@@ -1235,6 +1400,9 @@ int main() {
     test_timed_ec_bounds_blocked_calls();
     test_control_latches_ec_timeout_without_hanging();
     test_timed_sensors_bounds_hung_msr_or_nvml_call();
+    test_timed_sensors_forward_gpu_readings();
+    test_sensor_timeout_latch_blocks_later_reloads();
+    test_unknown_gpu_utilization_is_not_treated_as_idle();
     test_control_latches_hung_sensor_without_hanging();
     test_fan_assist_raises_auxiliary_fan_only();
     test_display_worker_is_visible_only();

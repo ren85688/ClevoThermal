@@ -285,8 +285,12 @@ std::wstring xml_escape(const std::wstring& in) {
 
 bool autostart_set(bool on) {
     if (!on) {
-        run_hidden(L"schtasks.exe /Delete /TN \"" + std::wstring(kTaskName) + L"\" /F", 5000);
-        return true;
+        // Nothing to remove is a success; a failed delete must not be reported
+        // as "off" (the task would silently come back at next logon).
+        if (!autostart_query())
+            return true;
+        return run_hidden(L"schtasks.exe /Delete /TN \"" + std::wstring(kTaskName) + L"\" /F",
+                          5000);
     }
 
     // Run as the current user with the highest available level: an administrator
@@ -1278,17 +1282,8 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_ERASEBKGND:
         return 1;
 
-    case WM_CTLCOLORBTN: {
-        const int id = ::GetDlgCtrlID(reinterpret_cast<HWND>(lp));
-        if (false) {
-            HDC dc = reinterpret_cast<HDC>(wp);
-            ::SetBkColor(dc, kBg);
-            ::SetTextColor(dc, kText);
-            static HBRUSH brush = ::CreateSolidBrush(kBg);
-            return reinterpret_cast<LRESULT>(brush);
-        }
+    case WM_CTLCOLORBTN:
         break;
-    }
 
     case WM_LBUTTONDOWN: {
         const POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
@@ -1500,7 +1495,8 @@ bool has_arg(const wchar_t* arg) {
 // /probe: read every sensor once and report, without touching fan duty. This is
 // the safe first run on a machine whose EC differs from the one the project was
 // verified on: it proves the driver loads, the EC answers and the MSRs read, and
-// it deliberately writes nothing.
+// it never writes a duty value (after init it explicitly hands both fans back to
+// EC auto, because some backends switch the EC into a manual fan mode on init).
 int run_probe() {
     cfc::init_log(cfc::to_utf8(cfc::data_dir() / L"cfc.log"));
     cfc::logf("probe: {} mode", cfc::simulation_mode() ? "simulation" : "hardware");
@@ -1591,10 +1587,17 @@ int run_probe() {
         line(L"CPU 功耗：不可用");
 
     cfc::GpuMeter meter{};
-    if (sensors->gpu_present() && sensors->gpu_meter(&meter) == cfc::QueryStatus::Ok)
-        line(wfmt(L"GPU：%d °C / %.1f W / %d%%", meter.temp_c, meter.power_w, meter.util_pct));
-    else
+    if (!sensors->gpu_present()) {
         line(L"GPU：未检测到（风扇 2 将使用 [gpu_cpu_only] 曲线）");
+    } else {
+        const auto gpu_status = sensors->gpu_meter(&meter);
+        if (gpu_status == cfc::QueryStatus::Ok)
+            line(wfmt(L"GPU：%d °C / %.1f W / %d%%", meter.temp_c, meter.power_w, meter.util_pct));
+        else if (gpu_status == cfc::QueryStatus::Timeout)
+            line(L"[失败] GPU：读数超时（底层驱动调用可能卡死）");
+        else
+            line(L"[失败] GPU：读数失败");
+    }
 
     int rpm1 = -1;
     int rpm2 = -1;
@@ -1602,13 +1605,13 @@ int run_probe() {
         line(wfmt(L"风扇转速：1 = %d RPM，2 = %d RPM", rpm1, rpm2));
     else
         line(L"风扇转速：读取失败");
-    line(L"自检不写入风扇，程序即将退出。");
+    line(L"自检不写入风扇占空比，程序即将退出。");
 
-    restore_probe_auto();
+    const bool restored = restore_probe_auto();
     ::MessageBoxW(nullptr, report.c_str(), kAppName, MB_ICONINFORMATION | MB_OK);
     cfc::pch::shutdown();
     cfc::shutdown_log();
-    return 0;
+    return restored ? 0 : 1;
 }
 
 } // namespace

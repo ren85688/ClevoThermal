@@ -2,6 +2,29 @@
 
 当前版本：**v2.17.5**。
 
+## 未发布（v2.17.5 之后的工作区修复）
+
+- 修复 v2.17.5 阻断级回归：`TimedSensors::gpu_meter` / `gpu_clients` 的提前返回少了花括号，导致
+  真实后端每次都返回 `Timeout`，带独显的机器启动几秒后就会报 GPU 温度故障并停掉软件调速。
+  补上花括号并新增成功/失败/未知利用率转发断言；`build.ps1` 与 `build-tests.ps1` 加入
+  `-Werror=misleading-indentation`，同类错误不再只是一条警告。
+- 传感器进程级熔断补测试钩子（`reset_sensor_timeout_latch_for_testing`）与用例；`Control` 未知
+  利用率不入空闲分支的用例。
+- WMI 外层期限 12000 → 15000 ms：watchdog 持 `mu_` 最坏 9000 ms 后再加调用方自己的 3000 ms
+  正好等于 12000 ms，没有余量；现在留 3000 ms 余量，注释同步修正。
+- `Engine::start()` 探测失败的交还改走与 `stop()` 相同的“每风扇 3 次重试”助手
+  `hand_back_auto()`；交还失败时把提示追加进返回的 `err`，UI 能看到而不再只进日志。
+- `/probe`：GPU 查询区分“未检测到”与“超时/失败”；`restore_probe_auto()` 失败时退出码为 1；
+  报告文案改为“不写入风扇占空比”。
+- `Control::seed_snapshot` 另外清掉上一生命周期的 `write_error`、`curve`、`curve_target`。
+- `update_config_keys` 按关键名匹配（支持手写的 `key = "value"` 空格形式），并把重复键折叠成
+  一条，避免追加出非法 TOML。
+- `HybridEc` 的 AcpiBridge 打开路径：`SetupDiGetDeviceInterfaceDetailW` 尺寸查询失败（`needed==0`）
+  时不再对空缓冲区写 `cbSize`。
+- 截图：`GetDIBits` 前先把位图从内存 DC 选出（`hdc=nullptr`），符合 API 要求。
+- 关闭自启动时先查询任务是否存在，再检查 `schtasks /Delete` 的真实结果。
+- 删除 `WM_CTLCOLORBTN` 里的死代码（未使用变量警告）。
+
 ## v2.17.5（2026-12-23）
 
 按 v2.17.4 代码审查先处理高优先级安全性问题（其余条目保留待后续逐项验证）：
@@ -15,7 +38,7 @@
   进入可能卡死的 MSR/PawnIO `g_mu`，而是返回明确的 `UnavailableSensors`（需重启进程）。测试用
   `process_lifetime_latch=false` 隔离。
 - `/probe` 在 EC 初始化后所有后续退出路径（传感器失败及正常完成）都会分别调用两个风扇 `set_auto`，
-  失败在报告中明确提示；不再留下初始化阶段设置的 Custom 模式。
+  失败在报告中明确提示；不再留下 EC 手动态的占空比覆盖（DCHU FanMode 是否随之恢复仍需真机验证）。
 - `Engine::start()` 在 `Control::probe` 失败后检查两个 `set_auto` 返回值，记录失败并设置
   `auto_restore_failed_`。
 - nvidia-smi meter 改用严格整数/浮点解析：拒绝 N/A、Not Supported、带尾随垃圾、越界/非有限值；
