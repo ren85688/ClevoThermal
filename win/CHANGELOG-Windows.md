@@ -1,6 +1,35 @@
 # ClevoFanControl Windows 更新记录
 
-当前版本：**v2.9.3**。
+当前版本：**v2.9.4**。
+
+## v2.9.4（2026-12-26）
+
+修复“总是显示 EC 底层操作超时，实际并没有超时，且故障后不会自动恢复”的问题：
+
+- **WMI 回读校验误判（根因）**：`WmiEc` 的 watchdog 原来取 450 ms 之前的最新写入样本作为
+  `want`，而曲线限速爬坡时每个 `tick_ms`（默认 200 ms）都会写一次（10 %/s ≈ 25.5 raw/s），
+  检查时的最新回读已领先旧样本 10–15 raw，超过 `kDutyTolerance=8`，连续两次即 `latch_failed`
+  ——日志里全是 `WMI duty readback mismatch`，从未出现任何真实的超时记录。现在改为：
+  写入静止 `apply_delay`（450 ms）后才把回读与**最新写入的 duty** 比较，任何新的 `set_speed`
+  都会顺延校验时间；首次不符 500 ms 后重试，第二次仍不符则原样重发一次 `set_duty` 再验证，
+  仍不符才锁存。
+- **故障原因拆分**：新增 `EcFault`（`Timeout`/`VerifyMismatch`/`ReadbackFailed`/`WriteFailed`）
+  与 `IEc::fault_kind()`；`WmiEc::unresponsive()` 仍保持兼容，原因通过 `fault_kind()` 暴露，
+  `TimedEc` 透传内层原因（只有自身预算到期才是 `Timeout`），`Control::Snapshot` 新增
+  `ec_fault_reason`。`latch_ec_unresponsive()` 按原因写日志与快照，UI 只在真正的超时显示
+  “EC 底层操作超时”，其余情况分别提示回读不一致 / 回读连续失败 / 写占空比被拒绝。
+- **自动重试接管**：EC 故障停机且 `Engine::stop()` 确认已交还 EC 自动控制时，UI 不再直接进入
+  红色终态，而是按 3/6/12/30/30 秒退避自动重新 `Start`（最多 5 次，状态胶囊显示“重试中…”）；
+  人工“重新加载”、暂停、成功运行 60 秒都会结束当前重试轮次；5 次都失败才显示红色错误。
+  重新 `Start` 会重建后端，因此回读校验锁存立刻解除，真超时的 WMI 会话锁存在卡住的底层调用
+  返回后由 `try_recover_session()` 顺带恢复。交还自动控制失败或未确认时不自动重试。
+- **测试缝与回归测试**：新增 `win/src/ec_wmi.hpp`（`WmiEcIo`/`WmiEcTiming`/
+  `make_wmi_ec_with_io`），生产路径默认仍走真实 `wmi::*`；`control_tests` 新增 5 组共 29 项
+  断言：51 次 20 ms 间隔爬坡不误锁存、忽略写入时以 `VerifyMismatch` 锁存并先重发一次且交还
+  全部风扇、延迟生效与单次错误回读不锁存、回读失败/写失败分别以 `ReadbackFailed`/`WriteFailed`
+  锁存、`TimedEc` 与 `Control` 快照正确携带内层原因且真超时仍为 `Timeout`。
+  `cfc_tests` 255 + `control_tests` 303 共 558 项断言全部通过（0 失败），MinGW-w64 GCC 16.2
+  主程序构建通过。本轮未进行真机 EC 调速验证。
 
 ## v2.9.3（2026-12-25）
 

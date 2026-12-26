@@ -251,6 +251,15 @@ public:
         return state_->inner && state_->inner->unresponsive();
     }
 
+    // Only this wrapper's own expired deadline is a timeout; an inner backend
+    // latch (for example a WMI duty readback mismatch) keeps its real cause.
+    EcFault fault_kind() const override {
+        if (state_->unresponsive.load(std::memory_order_acquire))
+            return EcFault::Timeout;
+        std::lock_guard lock(state_->mu);
+        return state_->inner ? state_->inner->fault_kind() : EcFault::None;
+    }
+
     const char* backend() const override { return backend_.c_str(); }
 
 private:

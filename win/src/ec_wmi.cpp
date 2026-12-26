@@ -1,6 +1,7 @@
 // Fan control through the BIOS WMI method interface (no third-party driver).
 #include "ec.hpp"
 #include "ec_timeout.hpp"
+#include "ec_wmi.hpp"
 
 #include "log.hpp"
 #include "wmi_acpi.hpp"
@@ -11,7 +12,6 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdlib>
-#include <deque>
 #include <mutex>
 #include <thread>
 
@@ -36,22 +36,17 @@ constexpr int kDutyTolerance = 8;
 // set_auto budget.
 constexpr auto kSetAutoBudget = std::chrono::milliseconds(8000);
 
-// Verification cadence while manual duty is applied. The first write of a
-// batch schedules a check 1.5 s out and later writes never push it further, so
-// a continuous ramp is still verified at a bounded interval.
-constexpr auto kVerifyInterval = std::chrono::milliseconds(1500);
-// A readback is compared against the duty written at least this long ago: the
-// EC applies a new duty lazily, so comparing with the very latest write would
-// produce false mismatches during a fast ramp.
-constexpr auto kApplyDelay = std::chrono::milliseconds(450);
-constexpr auto kRetryDelay = std::chrono::milliseconds(500);
-
 // A single set_duty failure is retried on the next control cycle; two in a row
 // mean the BIOS is refusing the write and the fans must be handed back.
 constexpr int kMaxWriteFailures = 2;
 
 class WmiEc final : public IEc {
 public:
+    WmiEc(WmiEcIo io, WmiEcTiming timing)
+        : io_(io),
+          apply_delay_(timing.apply_delay),
+          retry_delay_(timing.retry_delay) {}
+
     ~WmiEc() override { stop(); }
 
     bool init(std::string* err) override {
@@ -60,14 +55,14 @@ public:
             return true;
 
         std::string why;
-        if (!wmi::open(&why)) {
+        if (!io_.open(&why)) {
             if (err)
                 *err = why;
             return false;
         }
         for (int fan = 1; fan <= 2; fan++) {
             wmi::FanInfo info;
-            if (!wmi::read_fan_info(fan, &info) || info.duty < 0) {
+            if (!io_.read_fan_info(fan, &info) || info.duty < 0) {
                 if (err)
                     *err = "WMI 风扇接口无响应（BIOS 没有 WMBB 方法或方法号不匹配）";
                 return false;
@@ -99,29 +94,24 @@ public:
         if (next[0] < 0 || next[1] < 0)
             return -1;
         const auto now = clock::now();
-        if (!wmi::set_duty(next[0], next[1])) {
+        if (!io_.set_duty(next[0], next[1])) {
             note_write_failure("set duty");
             return -1;
         }
         write_failures_ = 0;
         duty_[0] = next[0];
         duty_[1] = next[1];
-        expect_[0] = duty_[0];
-        expect_[1] = duty_[1];
         manual_touched_[0] = true;
         manual_touched_[1] = true;
         read_failures_ = 0;
-        if (!wrote_) {
-            // First unverified write of a batch: arm the verification timer now
-            // and never postpone it on subsequent writes.
-            wrote_ = true;
-            history_.clear();
-            next_check_at_ = now + kVerifyInterval;
-        }
-        last_write_at_ = now;
-        history_.push_back(DutySample{now, {duty_[0], duty_[1]}});
-        while (history_.size() > 32)
-            history_.pop_front();
+        wrote_ = true;
+        strikes_ = 0;
+        repair_attempted_ = false;
+        // A newer write always pushes the verification out: the readback is
+        // only compared with the latest duty once no write has happened for
+        // apply_delay_ (see watchdog()). That keeps a slew-limited ramp, which
+        // writes every tick, from being compared against a stale duty.
+        next_check_at_ = now + apply_delay_;
         wake_cv_.notify_all();
         return 0;
     }
@@ -140,7 +130,7 @@ public:
             errorf("WMI set_auto(fan {}): budget exhausted before the write", fan);
             return -1;
         }
-        const bool ok = wmi::set_auto(fan == 1 ? 0x1u : 0x2u);
+        const bool ok = io_.set_auto(fan == 1 ? 0x1u : 0x2u);
         if (!ok) {
             wake_cv_.notify_all();
             return -1;
@@ -158,12 +148,12 @@ public:
             bool confirmed = false;
             for (int attempt = 0; attempt < 5 && clock::now() < deadline; ++attempt) {
                 wmi::FanInfo info;
-                if (wmi::read_fan_info(fan, &info)) {
+                if (io_.read_fan_info(fan, &info)) {
                     if (info.duty >= 0 && std::abs(info.duty - manual_duty) > kDutyTolerance) {
                         confirmed = true;
                         break;
                     }
-                } else if (wmi::unresponsive()) {
+                } else if (io_.unresponsive && io_.unresponsive()) {
                     break;
                 }
                 const auto remain = deadline - clock::now();
@@ -179,13 +169,13 @@ public:
             auto_mode_[fan - 1] = true;
             duty_[fan - 1] = -1;
             wrote_ = false;
-            history_.clear();
             write_failures_ = 0;
             read_failures_ = 0;
             strikes_ = 0;
+            repair_attempted_ = false;
             if (!confirmed) {
                 wake_cv_.notify_all();
-                if (wmi::unresponsive()) {
+                if (io_.unresponsive && io_.unresponsive()) {
                     errorf("WMI set_auto(fan {}) accepted but the timeout latch prevented readback "
                            "confirmation", fan);
                     return -1;
@@ -199,9 +189,9 @@ public:
         auto_mode_[fan - 1] = true;
         duty_[fan - 1] = -1;
         wrote_ = false;
-        history_.clear();
         read_failures_ = 0;
         strikes_ = 0;
+        repair_attempted_ = false;
         write_failures_ = 0;
         wake_cv_.notify_all();
         return 0;
@@ -213,7 +203,7 @@ public:
         *fan1_rpm = -1;
         *fan2_rpm = -1;
         std::uint8_t buf[256] = {};
-        const bool ok = wmi::read_device(buf, sizeof(buf));
+        const bool ok = io_.read_device(buf, sizeof(buf));
         if (!ok)
             return false;
         const auto rpm_from_count = [](int count) {
@@ -228,15 +218,18 @@ public:
 
     const char* backend() const override { return "WMI"; }
     bool unresponsive() const override {
-        return wmi::unresponsive() || failed_latched_.load(std::memory_order_acquire);
+        return (io_.unresponsive && io_.unresponsive()) ||
+               failed_latched_.load(std::memory_order_acquire);
+    }
+    EcFault fault_kind() const override {
+        if (failed_latched_.load(std::memory_order_acquire))
+            return failed_reason_.load(std::memory_order_acquire);
+        if (io_.unresponsive && io_.unresponsive())
+            return EcFault::Timeout;
+        return EcFault::None;
     }
 
 private:
-    struct DutySample {
-        clock::time_point at;
-        int duty[2];
-    };
-
     void stop() {
         {
             std::lock_guard lock(mu_);
@@ -249,13 +242,18 @@ private:
         inited_ = false;
     }
 
-    void latch_failed(const char* why) {
-        failed_ = true;
+    void latch_failed(const char* why, EcFault kind) {
+        // Reason first: a reader that observes failed_latched_ (release/acquire)
+        // must also see the reason that caused it.
+        failed_reason_.store(kind, std::memory_order_release);
         failed_latched_.store(true, std::memory_order_release);
+        failed_ = true;
         wrote_ = false;
-        history_.clear();
+        strikes_ = 0;
+        repair_attempted_ = false;
         errorf("WMI fan backend latched failed ({}); restoring EC auto", why);
-        wmi::set_auto(0x0F);
+        if (io_.set_auto)
+            io_.set_auto(0x0F);
         wake_cv_.notify_all();
     }
 
@@ -269,13 +267,18 @@ private:
             return;
         }
         write_failures_ = 0;
-        latch_failed(what);
+        latch_failed(what, EcFault::WriteFailed);
     }
 
     // The BIOS returns the method id even when it skipped the write (ECOK=0),
-    // so a write is only trusted after a readback matches. Checks run at a fixed
-    // cadence from the first unverified write (never postponed by newer writes)
-    // and compare against the duty written at least kApplyDelay ago.
+    // so a write is only trusted after a readback matches. The EC applies a new
+    // duty promptly, so the readback must be compared with the MOST RECENT
+    // written duty - and only after the write stream has been quiet for
+    // apply_delay_. A slew-limited ramp writes every tick; comparing the
+    // readback against a sample older than a fixed delay (the previous design)
+    // compared the newest applied duty against a 450-650 ms old one, which at
+    // 10 %/s differs by 10-17 raw steps (tolerance 8) and latched the backend
+    // on every ramp ("EC backend is unresponsive after an operation timeout").
     void watchdog() {
         std::unique_lock<std::timed_mutex> lock(mu_);
         while (running_) {
@@ -290,55 +293,60 @@ private:
                 wake_cv_.wait_until(lock, next_check_at_);
                 continue;
             }
-            const DutySample* target = nullptr;
-            for (const auto& sample : history_) {
-                if (sample.at <= now - kApplyDelay)
-                    target = &sample;
-                else
-                    break;
-            }
-            if (!target) {
-                next_check_at_ = now + std::chrono::milliseconds(100);
+            if (duty_[0] < 0 || duty_[1] < 0) {
+                // A fan was handed back to auto while a write was pending:
+                // there is no manual duty left to verify.
+                wrote_ = false;
                 continue;
             }
-            const int want1 = target->duty[0];
-            const int want2 = target->duty[1];
+            const int want1 = duty_[0];
+            const int want2 = duty_[1];
             wmi::FanInfo i1, i2;
-            if (!wmi::read_fan_info(1, &i1) || !wmi::read_fan_info(2, &i2)) {
+            if (!io_.read_fan_info(1, &i1) || !io_.read_fan_info(2, &i2)) {
                 if (++read_failures_ >= 2) {
                     read_failures_ = 0;
-                    latch_failed("duty readback failed twice");
+                    latch_failed("duty readback failed twice", EcFault::ReadbackFailed);
                 } else {
-                    next_check_at_ = clock::now() + kRetryDelay;
+                    next_check_at_ = clock::now() + retry_delay_;
                 }
                 continue;
             }
             read_failures_ = 0;
-            const bool ok1 = std::abs(i1.duty - want1) <= kDutyTolerance;
-            const bool ok2 = std::abs(i2.duty - want2) <= kDutyTolerance;
+            const bool ok1 = i1.duty >= 0 && std::abs(i1.duty - want1) <= kDutyTolerance;
+            const bool ok2 = i2.duty >= 0 && std::abs(i2.duty - want2) <= kDutyTolerance;
             const auto checked_at = clock::now();
             if (ok1 && ok2) {
+                // The latest write has been applied. Any later set_speed arms
+                // a fresh verification window.
                 strikes_ = 0;
-                if (checked_at - last_write_at_ >= kApplyDelay) {
-                    // No newer write is pending: every applied duty is verified.
-                    wrote_ = false;
-                    history_.clear();
-                } else {
-                    next_check_at_ = checked_at + kVerifyInterval;
-                }
+                repair_attempted_ = false;
+                wrote_ = false;
                 continue;
             }
             if (++strikes_ < 2) {
-                next_check_at_ = checked_at + kRetryDelay;
+                next_check_at_ = checked_at + retry_delay_;
                 continue;
             }
             strikes_ = 0;
+            if (!repair_attempted_) {
+                // Before latching, re-send the same duty once: a single dropped
+                // write looks identical to a fan that refuses manual control.
+                repair_attempted_ = true;
+                if (io_.set_duty(want1, want2))
+                    next_check_at_ = clock::now() + apply_delay_;
+                else
+                    next_check_at_ = checked_at + retry_delay_;
+                continue;
+            }
             errorf("WMI duty readback mismatch (want {}/{}, got {}/{}); restoring EC auto",
                    want1, want2, i1.duty, i2.duty);
-            latch_failed("duty readback mismatch");
+            latch_failed("duty readback mismatch", EcFault::VerifyMismatch);
         }
     }
 
+    WmiEcIo io_;
+    std::chrono::milliseconds apply_delay_;
+    std::chrono::milliseconds retry_delay_;
     std::timed_mutex mu_;
     std::condition_variable_any wake_cv_;
     std::thread worker_;
@@ -347,6 +355,7 @@ private:
     bool failed_ = false;
     bool wrote_ = false;
     int strikes_ = 0;
+    bool repair_attempted_ = false;
     int read_failures_ = 0;
     int write_failures_ = 0;
     bool auto_mode_[2] = {false, false};
@@ -354,15 +363,21 @@ private:
     // a readback confirmation for fans that were actually taken over.
     bool manual_touched_[2] = {false, false};
     std::atomic<bool> failed_latched_{false};
+    std::atomic<EcFault> failed_reason_{EcFault::None};
     int duty_[2] = {-1, -1};
-    int expect_[2] = {-1, -1};
     clock::time_point next_check_at_{};
-    clock::time_point last_write_at_{};
-    std::deque<DutySample> history_;
 };
 
 } // namespace
 
-std::unique_ptr<IEc> make_wmi_ec() { return std::make_unique<WmiEc>(); }
+std::unique_ptr<IEc> make_wmi_ec() {
+    WmiEcIo io{&wmi::open,       &wmi::read_fan_info, &wmi::read_device,
+               &wmi::set_duty,  &wmi::set_auto,       &wmi::unresponsive};
+    return make_wmi_ec_with_io(io, WmiEcTiming{});
+}
+
+std::unique_ptr<IEc> make_wmi_ec_with_io(WmiEcIo io, WmiEcTiming timing) {
+    return std::make_unique<WmiEc>(io, timing);
+}
 
 } // namespace cfc

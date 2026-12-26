@@ -76,6 +76,7 @@ void Control::seed_snapshot(const Snapshot& previous) {
     snap_.cpu_temp_fault = false;
     snap_.gpu_temp_fault = false;
     snap_.ec_unresponsive = false;
+    snap_.ec_fault_reason = EcFault::None;
     snap_.sensor_unresponsive = false;
     snap_.auto_restore_failed = false;
     snap_.fans[0].params = &cfg_.cpu;
@@ -256,17 +257,42 @@ void Control::halt_for_sensor_fault(bool cpu, const char* sensor, int failures) 
 }
 
 void Control::latch_ec_unresponsive() {
+    // The reason must come from the backend, not be assumed: a WMI duty
+    // readback mismatch or a rejected write is not an EC timeout.
+    const EcFault kind = ec_.fault_kind();
     const bool first = !ec_fault_.exchange(true, std::memory_order_acq_rel);
     {
         std::lock_guard lock(mu_);
         snap_.ec_unresponsive = true;
+        snap_.ec_fault_reason = kind;
         snap_.policy = {};
         ++snapshot_seq_;
     }
     data_cv_.notify_all();
-    if (first)
+    if (!first)
+        return;
+    switch (kind) {
+    case EcFault::Timeout:
         errorf("EC backend is unresponsive after an operation timeout; software control halted, "
                "hardware state is uncertain");
+        break;
+    case EcFault::VerifyMismatch:
+        errorf("EC backend did not follow the written fan duty (duty readback mismatch); "
+               "software control halted, handing fans back to EC auto");
+        break;
+    case EcFault::ReadbackFailed:
+        errorf("EC fan duty readback failed repeatedly; software control halted, "
+               "handing fans back to EC auto");
+        break;
+    case EcFault::WriteFailed:
+        errorf("EC rejected fan duty writes repeatedly; software control halted, "
+               "handing fans back to EC auto");
+        break;
+    case EcFault::None:
+    default:
+        errorf("EC backend is unresponsive; software control halted, hardware state is uncertain");
+        break;
+    }
 }
 
 void Control::latch_sensor_unresponsive() {

@@ -4,6 +4,7 @@
 #include "cpu_topology.hpp"
 #include "display_sensors.hpp"
 #include "ec_timeout.hpp"
+#include "ec_wmi.hpp"
 #include "engine.hpp"
 #include "gpu_detect.hpp"
 #include "log.hpp"
@@ -2885,6 +2886,336 @@ void test_engine_config_copy_and_concurrent_reload() {
     std::filesystem::remove_all(base, ec);
 }
 
+// ---- WMI duty readback verification (deterministic fake WMI I/O) -----------
+//
+// The fake EC applies a written duty immediately (or after apply_delay), holds
+// a raw report[2] and records auto hand-backs. It drives the real WmiEc code
+// through make_wmi_ec_with_io(), so the watchdog runs unmodified.
+
+struct FakeWmiIo {
+    mutable std::mutex mu;
+    int report[2] = {40, 40};
+    int last_written[2] = {40, 40};
+    bool pending = false;
+    Clock::time_point apply_at{};
+    std::chrono::milliseconds apply_delay{0};
+    bool ignore_writes = false;
+    int stale_reads = 0;
+    std::atomic<bool> fail_reads{false};
+    std::atomic<bool> fail_writes{false};
+    std::atomic<bool> timeout_latch{false};
+    std::atomic<int> set_duty_calls{0};
+    std::atomic<int> read_calls{0};
+    std::atomic<int> auto_calls{0};
+    std::atomic<unsigned> auto_mask{0};
+
+    static FakeWmiIo*& current() {
+        static FakeWmiIo* io = nullptr;
+        return io;
+    }
+
+    int report_of(int fan) const {
+        std::lock_guard lock(mu);
+        return report[fan - 1];
+    }
+};
+
+bool fake_wmi_open(std::string*) { return FakeWmiIo::current() != nullptr; }
+
+bool fake_wmi_read_fan_info(int fan, cfc::wmi::FanInfo* out) {
+    FakeWmiIo* fake = FakeWmiIo::current();
+    if (!fake || !out || fan < 1 || fan > 2)
+        return false;
+    std::lock_guard lock(fake->mu);
+    ++fake->read_calls;
+    if (fake->fail_reads.load())
+        return false;
+    if (fake->stale_reads > 0) {
+        --fake->stale_reads; // one corrupt read: report the pre-write duty
+    } else if (fake->pending && Clock::now() >= fake->apply_at) {
+        fake->report[0] = fake->last_written[0];
+        fake->report[1] = fake->last_written[1];
+        fake->pending = false;
+    }
+    out->duty = fake->report[fan - 1];
+    out->local_c = 45;
+    out->remote_c = 45;
+    return true;
+}
+
+bool fake_wmi_read_device(std::uint8_t* out, std::size_t size) {
+    if (!out)
+        return false;
+    std::memset(out, 0, size);
+    return true;
+}
+
+bool fake_wmi_set_duty(int d1, int d2) {
+    FakeWmiIo* fake = FakeWmiIo::current();
+    if (!fake)
+        return false;
+    std::lock_guard lock(fake->mu);
+    ++fake->set_duty_calls;
+    if (fake->fail_writes.load())
+        return false;
+    if (fake->ignore_writes)
+        return true; // accepted by the BIOS, but the fan never follows
+    fake->last_written[0] = d1;
+    fake->last_written[1] = d2;
+    if (fake->apply_delay.count() <= 0) {
+        fake->report[0] = d1;
+        fake->report[1] = d2;
+        fake->pending = false;
+    } else {
+        fake->pending = true;
+        fake->apply_at = Clock::now() + fake->apply_delay;
+    }
+    return true;
+}
+
+bool fake_wmi_set_auto(unsigned mask) {
+    FakeWmiIo* fake = FakeWmiIo::current();
+    if (!fake)
+        return false;
+    ++fake->auto_calls;
+    fake->auto_mask.fetch_or(mask);
+    return true;
+}
+
+bool fake_wmi_unresponsive() {
+    FakeWmiIo* fake = FakeWmiIo::current();
+    return fake && fake->timeout_latch.load();
+}
+
+cfc::WmiEcIo fake_wmi_io() {
+    return cfc::WmiEcIo{&fake_wmi_open,      &fake_wmi_read_fan_info, &fake_wmi_read_device,
+                        &fake_wmi_set_duty,  &fake_wmi_set_auto,      &fake_wmi_unresponsive};
+}
+
+// A slew-limited ramp writes a new duty every control tick. The readback
+// always equals the MOST RECENT write; the old watchdog compared it with a
+// 450-650 ms old sample and latched a bogus "EC backend is unresponsive after an
+// operation timeout" in the middle of every ramp.
+void test_wmi_ec_ramp_follows_latest_write_without_latch() {
+    FakeWmiIo fake;
+    FakeWmiIo::current() = &fake;
+    auto ec = cfc::make_wmi_ec_with_io(fake_wmi_io(), {60ms, 50ms});
+    std::string err;
+    check(ec->init(&err), "wmi ramp: fake WMI backend opens");
+    int writes = 0;
+    for (int step = 0; step <= 50; ++step) {
+        if (ec->set_speed(1, 30 + step) != 0)
+            break;
+        ++writes;
+        std::this_thread::sleep_for(20ms);
+    }
+    check(writes == 51, "wmi ramp: 51 slew-limited writes are accepted");
+    std::this_thread::sleep_for(250ms);
+    check(!ec->unresponsive() && ec->fault_kind() == cfc::EcFault::None &&
+              fake.auto_calls.load() == 0 && fake.set_duty_calls.load() == 51,
+          "wmi ramp: a fan that follows the latest write never latches a fault or hands back to auto");
+    check(fake.report_of(1) == 80 * 255 / 100 && fake.report_of(2) == 40,
+          "wmi ramp: readback matches the final duty of the ramp");
+    ec.reset();
+    FakeWmiIo::current() = nullptr;
+}
+
+// A fan that ignores manual writes must still latch - but as a readback
+// mismatch, with one repair re-send first, and never as an EC timeout.
+void test_wmi_ec_ignored_write_latches_verify_mismatch() {
+    FakeWmiIo fake;
+    fake.ignore_writes = true;
+    FakeWmiIo::current() = &fake;
+    auto ec = cfc::make_wmi_ec_with_io(fake_wmi_io(), {30ms, 20ms});
+    std::string err;
+    check(ec->init(&err), "wmi mismatch: fake WMI backend opens");
+    check(ec->set_speed(1, 80) == 0, "wmi mismatch: first write is accepted by the BIOS");
+    const bool latched = wait_until([&] { return ec->unresponsive(); }, 2000ms);
+    check(latched, "wmi mismatch: a fan that ignores writes latches the backend");
+    check(ec->fault_kind() == cfc::EcFault::VerifyMismatch,
+          "wmi mismatch: reason is duty readback mismatch, not timeout");
+    check((fake.auto_mask.load() & 0x0Fu) == 0x0Fu ||
+              wait_until([&] { return (fake.auto_mask.load() & 0x0Fu) == 0x0Fu; }, 500ms),
+          "wmi mismatch: latching restores EC auto on all four fans");
+    check(fake.set_duty_calls.load() >= 2,
+          "wmi mismatch: the same duty is re-sent once before latching");
+    check(ec->set_speed(1, 50) == -1, "wmi mismatch: latched backend rejects further writes");
+
+    // The same latch behind the timed wrapper keeps its reason: only a real
+    // deadline expiry may surface as EcFault::Timeout.
+    FakeWmiIo timed_fake;
+    timed_fake.ignore_writes = true;
+    FakeWmiIo::current() = &timed_fake;
+    auto timed = cfc::make_timed_ec(
+        cfc::make_wmi_ec_with_io(fake_wmi_io(), {30ms, 20ms}), 2000ms);
+    check(timed->init(&err) && timed->set_speed(1, 80) == 0,
+          "timed wmi mismatch: wrapped backend accepts the first write");
+    const bool timed_latched = wait_until([&] { return timed->unresponsive(); }, 2000ms);
+    check(timed_latched && timed->fault_kind() == cfc::EcFault::VerifyMismatch,
+          "timed wmi mismatch: TimedEc forwards the inner VerifyMismatch reason");
+    timed.reset();
+    ec.reset();
+    FakeWmiIo::current() = nullptr;
+}
+
+// A slow EC (readback lags behind the write) and a single corrupt readback are
+// transient and must not latch the backend.
+void test_wmi_ec_delayed_apply_and_transient_readback_do_not_latch() {
+    {
+        FakeWmiIo fake;
+        fake.apply_delay = 80ms;
+        FakeWmiIo::current() = &fake;
+        auto ec = cfc::make_wmi_ec_with_io(fake_wmi_io(), {60ms, 50ms});
+        std::string err;
+        check(ec->init(&err) && ec->set_speed(1, 80) == 0,
+              "wmi delayed: write accepted by a slow EC");
+        const bool read_twice = wait_until([&] { return fake.read_calls.load() >= 2; }, 1500ms);
+        std::this_thread::sleep_for(250ms);
+        check(read_twice && !ec->unresponsive() &&
+                  ec->fault_kind() == cfc::EcFault::None && fake.auto_calls.load() == 0 &&
+                  fake.report_of(1) == 80 * 255 / 100,
+              "wmi delayed: readback that lands after the first check does not latch after the retry");
+        ec.reset();
+    }
+    {
+        FakeWmiIo fake;
+        fake.stale_reads = 1;
+        FakeWmiIo::current() = &fake;
+        auto ec = cfc::make_wmi_ec_with_io(fake_wmi_io(), {30ms, 20ms});
+        std::string err;
+        check(ec->init(&err) && ec->set_speed(1, 80) == 0,
+              "wmi transient: write accepted before a corrupt readback");
+        const bool read_twice = wait_until([&] { return fake.read_calls.load() >= 3; }, 1500ms);
+        std::this_thread::sleep_for(200ms);
+        check(read_twice && !ec->unresponsive() &&
+                  ec->fault_kind() == cfc::EcFault::None && fake.auto_calls.load() == 0,
+              "wmi transient: one wrong readback followed by a good one does not latch");
+        ec.reset();
+    }
+    FakeWmiIo::current() = nullptr;
+}
+
+// A failing readback query and rejected writes latch with their own reasons
+// (ReadbackFailed / WriteFailed), not as a readback mismatch or timeout.
+void test_wmi_ec_readback_and_write_failures_latch_their_reason() {
+    {
+        FakeWmiIo fake;
+        FakeWmiIo::current() = &fake;
+        auto ec = cfc::make_wmi_ec_with_io(fake_wmi_io(), {20ms, 10ms});
+        std::string err;
+        check(ec->init(&err), "wmi readback-fail: fake WMI backend opens");
+        fake.fail_reads.store(true);
+        check(ec->set_speed(1, 50) == 0, "wmi readback-fail: write accepted");
+        const bool latched = wait_until([&] { return ec->unresponsive(); }, 1500ms);
+        check(latched, "wmi readback-fail: two failed duty readbacks latch the backend");
+        check(latched && ec->fault_kind() == cfc::EcFault::ReadbackFailed,
+              "wmi readback-fail: reason is ReadbackFailed, not a mismatch or timeout");
+        check((fake.auto_mask.load() & 0x0Fu) == 0x0Fu ||
+                  wait_until([&] { return (fake.auto_mask.load() & 0x0Fu) == 0x0Fu; }, 500ms),
+              "wmi readback-fail: latching restores EC auto on all four fans");
+        ec.reset();
+    }
+    {
+        FakeWmiIo fake;
+        FakeWmiIo::current() = &fake;
+        auto ec = cfc::make_wmi_ec_with_io(fake_wmi_io(), {20ms, 10ms});
+        std::string err;
+        check(ec->init(&err), "wmi write-fail: fake WMI backend opens");
+        fake.fail_writes.store(true);
+        const int first = ec->set_speed(1, 70);
+        check(first == -1 && !ec->unresponsive(),
+              "wmi write-fail: a single rejected write is retried, not latched");
+        const int second = ec->set_speed(1, 70);
+        check(second == -1 && ec->unresponsive() &&
+                  ec->fault_kind() == cfc::EcFault::WriteFailed &&
+                  (fake.auto_mask.load() & 0x0Fu) == 0x0Fu,
+              "wmi write-fail: two rejected writes latch as WriteFailed and restore EC auto");
+        ec.reset();
+    }
+    FakeWmiIo::current() = nullptr;
+}
+
+class FaultReasonEc final : public cfc::IEc {
+public:
+    bool init(std::string*) override { return true; }
+    int set_speed(int, int) override { return 0; }
+    int set_auto(int) override {
+        auto_calls.fetch_add(1);
+        return 0;
+    }
+    bool unresponsive() const override { return latched.load(); }
+    cfc::EcFault fault_kind() const override {
+        return latched.load() ? reason.load() : cfc::EcFault::None;
+    }
+    bool read_rpms(int* fan1_rpm, int* fan2_rpm) override {
+        if (!fan1_rpm || !fan2_rpm)
+            return false;
+        *fan1_rpm = 1000;
+        *fan2_rpm = 1100;
+        return true;
+    }
+    const char* backend() const override { return "fault-reason-fake"; }
+    std::atomic<bool> latched{false};
+    std::atomic<cfc::EcFault> reason{cfc::EcFault::VerifyMismatch};
+    std::atomic<int> auto_calls{0};
+};
+
+// Control must publish the backend's own fault reason in Snapshot so the UI
+// does not label every EC latch as "EC 底层操作超时".
+void test_control_snapshot_carries_ec_fault_reason() {
+    const auto cfg = make_config(200);
+    {
+        auto curves = cfc::default_curves();
+        curves.interval_sec = 1;
+        curves.show_rpm = false;
+        curves.show_power = false;
+        FaultReasonEc ec;
+        FakeSensors sensors;
+        cfc::Control control(cfg, ec, sensors, &curves);
+        std::string err;
+        check(control.probe(&err), "fault reason: control probe succeeds");
+        control.start(true);
+        std::this_thread::sleep_for(60ms);
+        ec.reason.store(cfc::EcFault::VerifyMismatch);
+        ec.latched.store(true);
+        const bool seen = wait_until(
+            [&] {
+                const auto snap = control.snapshot();
+                return snap.ec_unresponsive && snap.ec_fault_reason == cfc::EcFault::VerifyMismatch;
+            },
+            1500ms);
+        check(seen, "fault reason: Control snapshot reports VerifyMismatch, not a timeout");
+        control.stop();
+    }
+    {
+        auto curves = cfc::default_curves();
+        curves.interval_sec = 1;
+        curves.show_rpm = false;
+        curves.show_power = false;
+        auto shared = std::make_shared<BlockingEc::Shared>();
+        auto timed = cfc::make_timed_ec(std::make_unique<BlockingEc>(shared), 80ms);
+        FakeSensors sensors;
+        cfc::Control control(cfg, *timed, sensors, &curves);
+        std::string err;
+        check(control.probe(&err), "fault reason timeout: control probe succeeds");
+        control.start(true);
+        const bool seen = wait_until(
+            [&] {
+                const auto snap = control.snapshot();
+                return snap.ec_unresponsive && snap.ec_fault_reason == cfc::EcFault::Timeout;
+            },
+            1500ms);
+        check(seen && timed->fault_kind() == cfc::EcFault::Timeout,
+              "fault reason timeout: a real deadline expiry still reports Timeout");
+        control.stop();
+        shared->release = true;
+        shared->cv.notify_all();
+        std::weak_ptr<BlockingEc::Shared> observed = shared;
+        shared.reset();
+        wait_until([&] { return observed.expired(); }, 1800ms);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2945,6 +3276,11 @@ int main() {
     test_process_capture_pipe_errors_and_handle_scope();
     test_timed_ec_turns_exceptions_into_failed_replies();
     test_safety_temperature_bypasses_max_speed();
+    test_wmi_ec_ramp_follows_latest_write_without_latch();
+    test_wmi_ec_ignored_write_latches_verify_mismatch();
+    test_wmi_ec_delayed_apply_and_transient_readback_do_not_latch();
+    test_wmi_ec_readback_and_write_failures_latch_their_reason();
+    test_control_snapshot_carries_ec_fault_reason();
 
     std::printf("\n%s (%d failure%s)\n", g_failures == 0 ? "PASS" : "FAIL", g_failures,
                 g_failures == 1 ? "" : "s");

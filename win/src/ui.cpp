@@ -50,7 +50,7 @@ namespace {
 constexpr wchar_t kClassName[] = L"CfcMainWnd";
 constexpr wchar_t kSimClassName[] = L"CfcMainWndSim";
 constexpr wchar_t kAppName[] = L"Clevo 风扇控制";
-constexpr wchar_t kAppVersion[] = L"2.9.3";
+constexpr wchar_t kAppVersion[] = L"2.9.4";
 constexpr wchar_t kTaskName[] = L"ClevoFanControl";
 // Global\ makes the lock span logon sessions (RDP / fast user switching), so two
 // sessions cannot both drive the same physical EC. If a standard-user token
@@ -268,6 +268,24 @@ bool g_stop_for_fault = false;
 bool g_curve_settings_during_op = false;
 bool g_reload_after_op = false;
 std::wstring g_fault_source_text;
+bool g_fault_recoverable = false;
+
+// Automatic re-takeover after a recoverable EC fault. Once the engine stopped
+// for the fault and confirmed the hand-back to EC auto, the normal Start path
+// is retried with backoff. A fresh Start builds a new backend, so a WMI verify
+// latch clears immediately and a WMI session timeout latch clears as soon as
+// its stuck native call has returned (try_recover_session()).
+constexpr UINT kAutoRetryTimerId = 5;
+constexpr int kAutoRetryMaxAttempts = 5;
+constexpr int kAutoRetryDelaysMs[kAutoRetryMaxAttempts] = {3000, 6000, 12000, 30000, 30000};
+constexpr int kAutoRetryStableTicks = 60; // 1 s UI ticks with a healthy engine
+int g_auto_retry_attempt = 0;      // retries started since the last stable run
+bool g_auto_retry_waiting = false; // backoff timer armed
+int g_auto_retry_delay_ms = 0;
+int g_auto_retry_stable_ticks = 0;
+bool g_notice_is_auto_retry = false;
+std::wstring g_auto_retry_reason;
+std::wstring g_auto_retry_last_error;
 
 struct Layout {
     RECT cpu;
@@ -785,6 +803,7 @@ void paint(HDC dc, const RECT& rc) {
     const std::wstring status = g_starting   ? L"启动中…"
                                 : g_stopping ? L"正在暂停…"
                                 : g_error    ? L"错误"
+                                : g_auto_retry_waiting ? L"重试中…"
                                 : g_paused   ? L"已暂停"
                                 : write_error ? L"控制异常"
                                 : forced     ? L"强制冷却"
@@ -792,7 +811,8 @@ void paint(HDC dc, const RECT& rc) {
                                              : L"运行中";
     const COLORREF pill =
         g_error || write_error ? kRed
-                               : (g_paused || g_starting || g_stopping) ? kMuted
+        : g_auto_retry_waiting ? kOrange
+        : (g_paused || g_starting || g_stopping) ? kMuted
                                                          : forced ? kOrange : assisted ? kAccent : kGreen;
     const int pill_w = s(88);
     RECT pill_rect{rc.right - s(20) - pill_w, s(20), rc.right - s(20), s(46)};
@@ -919,6 +939,8 @@ void tray_update(HWND hwnd) {
     std::wstring tip;
     if (g_error)
         tip = g_error_text.empty() ? L"Clevo 风扇控制：错误" : L"Clevo 风扇控制：" + g_error_text;
+    else if (g_auto_retry_waiting)
+        tip = L"Clevo 风扇控制：EC 故障，已交还自动控制，正在自动重试接管";
     else if (g_paused || !g_engine.running())
         tip = L"Clevo 风扇控制：已暂停";
     else {
@@ -961,12 +983,13 @@ void update_pause_button(HWND hwnd) {
     if (HWND b = ::GetDlgItem(hwnd, ID_PAUSE)) {
         ::SetWindowTextW(b, g_starting  ? L"启动中…"
                            : g_stopping ? L"正在暂停…"
+                           : g_auto_retry_waiting ? L"重试中…"
                            : g_paused   ? L"开始调速"
                                         : L"暂停调速");
-        // Nothing to pause while the engine failed to start or while a
-        // start/stop command is already in flight; "重新加载配置" is the way out
-        // of the error state.
-        ::EnableWindow(b, !g_error && !g_engine_busy);
+        // Nothing to pause while the engine failed to start, while a start/stop
+        // command is already in flight, or while an automatic re-takeover is
+        // waiting; "重新加载配置" is the way out of the error state.
+        ::EnableWindow(b, !g_error && !g_engine_busy && !g_auto_retry_waiting);
     }
 }
 
@@ -1074,6 +1097,48 @@ void request_engine_stop(HWND hwnd, bool for_fault) {
     ::InvalidateRect(hwnd, nullptr, FALSE);
 }
 
+// ---- automatic re-takeover after recoverable EC faults ---------------------
+
+void auto_retry_update_notice() {
+    std::wstring notice = g_auto_retry_reason + L"，已交还 EC 自动控制；";
+    notice += wfmt(L"%d 秒后自动重试接管（第 %d/%d 次）", (g_auto_retry_delay_ms + 999) / 1000,
+                   std::min(g_auto_retry_attempt + 1, kAutoRetryMaxAttempts), kAutoRetryMaxAttempts);
+    if (!g_auto_retry_last_error.empty())
+        notice += L"。上次失败：" + g_auto_retry_last_error;
+    g_notice_text = std::move(notice);
+    g_notice_is_auto_retry = true;
+}
+
+void schedule_auto_retry(HWND hwnd) {
+    const int index = std::min(g_auto_retry_attempt, kAutoRetryMaxAttempts - 1);
+    g_auto_retry_delay_ms = kAutoRetryDelaysMs[index];
+    g_auto_retry_waiting = true;
+    auto_retry_update_notice();
+    ::SetTimer(hwnd, kAutoRetryTimerId, static_cast<UINT>(g_auto_retry_delay_ms), nullptr);
+    cfc::logf("EC fault: fans handed back to EC auto; automatic re-takeover scheduled in {} ms "
+              "(attempt {}/{})",
+              g_auto_retry_delay_ms, g_auto_retry_attempt + 1, kAutoRetryMaxAttempts);
+    update_pause_button(hwnd);
+    ::InvalidateRect(hwnd, nullptr, FALSE);
+    tray_update(hwnd);
+}
+
+// Cancels a pending automatic re-takeover and forgets the retry history. Called
+// by a manual reload and when a fresh Start supersedes a pending retry.
+void reset_auto_retry(HWND hwnd, bool clear_notice) {
+    ::KillTimer(hwnd, kAutoRetryTimerId);
+    if (clear_notice && g_notice_is_auto_retry) {
+        g_notice_text.clear();
+        g_notice_is_auto_retry = false;
+    }
+    g_auto_retry_waiting = false;
+    g_auto_retry_attempt = 0;
+    g_auto_retry_delay_ms = 0;
+    g_auto_retry_stable_ticks = 0;
+    g_auto_retry_reason.clear();
+    g_auto_retry_last_error.clear();
+}
+
 // A curve hot-update result that completes while an engine start/stop is in
 // flight reflects the lifecycle transition, not a bad setting: the saved
 // curve.toml is valid. Drop it instead of showing a stale rejection dialog.
@@ -1099,14 +1164,42 @@ void on_engine_op_done(HWND hwnd) {
     if (res.cmd == EngineCommand::Start) {
         g_stop_for_fault = false;
         if (!res.ok) {
-            g_error = true;
-            g_error_text = cfc::to_utf16(res.error);
             cfc::errorf("start failed: {}", res.error);
+            const std::wstring werr = cfc::to_utf16(res.error);
+            if (g_auto_retry_attempt > 0 && g_auto_retry_attempt < kAutoRetryMaxAttempts) {
+                // Automatic re-takeover failed (for example a WMI session latch
+                // still waits for its stuck native call to return): back off and
+                // try again instead of showing a terminal error.
+                g_auto_retry_last_error = werr;
+                g_error = false;
+                g_error_text.clear();
+                schedule_auto_retry(hwnd);
+            } else if (g_auto_retry_attempt >= kAutoRetryMaxAttempts) {
+                g_auto_retry_waiting = false;
+                if (g_notice_is_auto_retry) {
+                    g_notice_text.clear();
+                    g_notice_is_auto_retry = false;
+                }
+                g_error = true;
+                g_error_text = g_auto_retry_reason +
+                    wfmt(L"，已交还 EC 自动控制；自动重试接管 %d 次均失败（", kAutoRetryMaxAttempts) +
+                    werr + L"）。请检查硬件后端后重新加载。";
+                cfc::errorf("automatic re-takeover gave up after {} attempts: {}",
+                            kAutoRetryMaxAttempts, res.error);
+            } else {
+                g_error = true;
+                g_error_text = werr;
+            }
         } else {
             g_paused = false;
             g_error = false;
             g_error_text.clear();
             g_notice_text.clear();
+            g_notice_is_auto_retry = false;
+            if (g_auto_retry_attempt > 0)
+                cfc::logf("automatic re-takeover succeeded (attempt {}/{})", g_auto_retry_attempt,
+                          kAutoRetryMaxAttempts);
+            g_auto_retry_stable_ticks = 0;
             sync_curve_ui_settings(hwnd, g_engine.curves());
             const std::string curve_warning = g_engine.curve_warning();
             if (!curve_warning.empty()) {
@@ -1130,22 +1223,41 @@ void on_engine_op_done(HWND hwnd) {
         const bool failed = res.auto_failed;
         const bool unconfirmed = !failed && res.auto_unconfirmed;
         if (g_stop_for_fault) {
-            if (failed)
+            const bool recoverable = g_fault_recoverable && !failed && !unconfirmed;
+            if (failed) {
                 g_error_text = g_fault_source_text +
                     L"；软件调速已停止，但交还 EC 自动控制失败。请立即检查风扇状态，"
                     L"必要时退出程序或断电重启 EC。";
-            else if (unconfirmed)
+                cfc::errorf("sensor fault surfaced to UI; fan control stopped; EC auto restore FAILED");
+            } else if (unconfirmed) {
                 g_error_text = g_fault_source_text +
                     L"；软件调速已停止，交还 EC 自动控制未确认（读回仍为手动占空比）。"
                     L"请立即检查风扇状态，必要时退出程序或断电重启 EC。";
-            else
+                cfc::errorf("sensor fault surfaced to UI; fan control stopped; EC auto restore UNCONFIRMED");
+            } else if (recoverable && !g_reload_after_op) {
+                // Recoverable EC fault with a confirmed hand-back to EC auto:
+                // retry the normal Start path with backoff instead of leaving a
+                // terminal red error that needs a manual reload.
+                g_paused = false;
+                g_error = false;
+                g_error_text.clear();
+                g_auto_retry_reason = g_fault_source_text;
+                g_auto_retry_last_error.clear();
+                g_auto_retry_stable_ticks = 0;
+                cfc::errorf("EC fault surfaced to UI; fan control stopped; EC auto restore succeeded; "
+                            "automatic re-takeover scheduled");
+                schedule_auto_retry(hwnd);
+            } else {
                 g_error_text = g_fault_source_text +
                     L"；软件调速已停止并交还 EC 自动控制。请检查硬件后端后重新加载。";
-            g_error = true;
-            g_paused = false;
+                cfc::errorf("sensor fault surfaced to UI; fan control stopped; EC auto restore succeeded");
+            }
+            if (!recoverable || g_reload_after_op) {
+                g_error = true;
+                g_paused = false;
+            }
             g_fault_source_text.clear();
-            cfc::errorf("sensor fault surfaced to UI; fan control stopped; EC auto restore {}",
-                        failed ? "FAILED" : unconfirmed ? "UNCONFIRMED" : "succeeded");
+            g_fault_recoverable = false;
         } else if (failed) {
             g_paused = false;
             g_error = true;
@@ -1161,11 +1273,13 @@ void on_engine_op_done(HWND hwnd) {
             g_notice_text =
                 L"已暂停；交还 EC 自动控制未确认（EC 已接受指令，但读回仍是手动占空比）。"
                 L"请检查风扇状态，必要时重新加载或退出。";
+            g_notice_is_auto_retry = false;
         } else {
             g_paused = true;
             g_error = false;
             g_error_text.clear();
             g_notice_text.clear();
+            g_notice_is_auto_retry = false;
         }
         g_stop_for_fault = false;
     }
@@ -1176,9 +1290,10 @@ void on_engine_op_done(HWND hwnd) {
     if (g_reload_after_op) {
         // A reload was requested while a start/stop was still running; a fresh
         // Start re-reads config.toml and curve.toml and supersedes any pending
-        // curve resync.
+        // curve resync or automatic re-takeover.
         g_reload_after_op = false;
         g_curve_settings_during_op = false;
+        reset_auto_retry(hwnd, true);
         request_engine_start(hwnd);
     } else if (g_curve_settings_during_op) {
         g_curve_settings_during_op = false;
@@ -1316,16 +1431,21 @@ void stop_curve_update_worker() {
 }
 
 void toggle_pause(HWND hwnd) {
-    if (g_engine_busy)
+    if (g_engine_busy || g_auto_retry_waiting)
         return;
     if (g_paused) {
         request_engine_start(hwnd);
     } else {
+        // A deliberate user pause ends any running retry episode.
+        reset_auto_retry(hwnd, true);
         request_engine_stop(hwnd, false);
     }
 }
 
 void reload_config(HWND hwnd) {
+    // A manual reload supersedes any pending automatic re-takeover and starts
+    // with a fresh retry budget.
+    reset_auto_retry(hwnd, true);
     // Engine::start() stops an existing control first, and the worker waits for
     // any in-flight curve update before starting, so one Start command covers
     // the old stop()+start() reload path without blocking the UI thread.
@@ -1440,9 +1560,29 @@ void persist_finished_force_cooling(HWND hwnd) {
     ::InvalidateRect(hwnd, nullptr, FALSE);
 }
 
+// Text for the EC fault that halted the engine. Only a real timeout (or an
+// unknown backend latch) may say "EC 底层操作超时"; a readback mismatch or a
+// rejected write keeps its own wording.
+std::wstring ec_fault_text(cfc::EcFault reason) {
+    switch (reason) {
+    case cfc::EcFault::VerifyMismatch:
+        return L"风扇占空比回读与写入目标不一致（EC 未按写入值运行）";
+    case cfc::EcFault::ReadbackFailed:
+        return L"风扇占空比回读连续失败";
+    case cfc::EcFault::WriteFailed:
+        return L"EC 连续拒绝写入风扇占空比";
+    case cfc::EcFault::Timeout:
+        return L"EC 底层操作超时，硬件状态不确定";
+    case cfc::EcFault::None:
+    default:
+        return L"EC 后端无响应，硬件状态不确定";
+    }
+}
+
 // The sampler stops steering and requests EC auto on sustained CPU temperature
-// failure. Join its already-finished workers here and stay in a persistent UI
-// error state; only an explicit reload/reconnect may start software control again.
+// failure. Join its already-finished workers here; an EC fault whose hand-back
+// to EC auto succeeds is retried automatically in on_engine_op_done(), while
+// sensor faults stay in a persistent UI error state until a manual reload.
 void poll_control_fault(HWND hwnd) {
     if (g_error || g_starting || g_stopping || g_engine_busy || !g_engine.running())
         return;
@@ -1457,10 +1597,12 @@ void poll_control_fault(HWND hwnd) {
     // the resulting error state and EC hand-back outcome are applied in
     // on_engine_op_done() so the window keeps repainting meanwhile.
     g_fault_source_text =
-        ec_fault ? L"EC 底层操作超时，硬件状态不确定"
+        ec_fault ? ec_fault_text(snap.ec_fault_reason)
                  : (sensor_fault ? L"传感器底层调用超时（MSR/PawnIO/NVML），硬件状态可能不确定"
                                  : (cpu_fault ? L"CPU 温度连续读取失败"
                                               : L"GPU 温度连续读取失败"));
+    // Only EC faults are retried automatically once the hand-back confirmed.
+    g_fault_recoverable = ec_fault;
     request_engine_stop(hwnd, true);
 }
 
@@ -1748,6 +1890,27 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_TIMER:
+        if (wp == kAutoRetryTimerId) {
+            ::KillTimer(hwnd, kAutoRetryTimerId);
+            if (!g_auto_retry_waiting)
+                return 0;
+            if (g_engine_busy || g_starting || g_stopping) {
+                // Another engine operation is in flight; try again shortly.
+                ::SetTimer(hwnd, kAutoRetryTimerId, 1000, nullptr);
+                return 0;
+            }
+            g_auto_retry_waiting = false;
+            ++g_auto_retry_attempt;
+            g_auto_retry_stable_ticks = 0;
+            g_notice_text = g_auto_retry_reason + L"，已交还 EC 自动控制；" +
+                            wfmt(L"正在自动重试接管（第 %d/%d 次）…", g_auto_retry_attempt,
+                                 kAutoRetryMaxAttempts);
+            g_notice_is_auto_retry = true;
+            cfc::logf("automatic re-takeover attempt {}/{} starting", g_auto_retry_attempt,
+                      kAutoRetryMaxAttempts);
+            request_engine_start(hwnd);
+            return 0;
+        }
         if (wp == 3) {
             ::KillTimer(hwnd, 3);
             if (g_pcie_wanted && !cfc::power::pcie_saving_active())
@@ -1778,6 +1941,21 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             poll_curve_update_result(hwnd);
             poll_control_fault(hwnd);
             persist_finished_force_cooling(hwnd);
+            // A re-takeover that has kept the engine healthy for a minute ends
+            // the retry episode: a later fault starts with a fresh budget.
+            if (g_engine.running() && !g_engine_busy && !g_error && !g_starting &&
+                !g_stopping && !g_auto_retry_waiting) {
+                if (g_auto_retry_attempt > 0 &&
+                    ++g_auto_retry_stable_ticks >= kAutoRetryStableTicks) {
+                    cfc::log("automatic re-takeover stable for 60 s; retry budget reset");
+                    g_auto_retry_attempt = 0;
+                    g_auto_retry_stable_ticks = 0;
+                    g_auto_retry_reason.clear();
+                    g_auto_retry_last_error.clear();
+                }
+            } else {
+                g_auto_retry_stable_ticks = 0;
+            }
             const bool visible = ::IsWindowVisible(hwnd) != FALSE;
             if (g_display)
                 g_display->set_visible(visible);

@@ -50,7 +50,8 @@ struct Snapshot {
     GpuPresence gpu_presence = GpuPresence::Unknown;
     bool cpu_temp_fault = false; // sustained CPU sensor failure: software control halted
     bool gpu_temp_fault = false; // sustained GPU meter failure: software control halted
-    bool ec_unresponsive = false; // an EC operation exceeded its deadline; state uncertain
+    bool ec_unresponsive = false; // the EC backend latched a fault; software control halted
+    EcFault ec_fault_reason = EcFault::None; // why ec_unresponsive was latched
     bool sensor_unresponsive = false; // MSR/PawnIO/NVML sensor call exceeded its deadline
     bool auto_restore_failed = false; // final EC auto request failed after a sensor fault
     PolicyOutput policy;     // evaluated once per sampler snapshot

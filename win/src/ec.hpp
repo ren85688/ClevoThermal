@@ -17,6 +17,34 @@ inline constexpr int kEcTimeout = -2;
 // hardware state is uncertain: callers must not report the hand-back as done.
 inline constexpr int kEcAutoUnconfirmed = -3;
 
+// Why an EC backend is unresponsive. ONLY Timeout means a native call exceeded
+// its deadline and may still be in flight (hardware state uncertain). The other
+// kinds mean the backend answered but the fan did not follow the written duty,
+// so they must never be reported as an EC timeout.
+enum class EcFault {
+    None = 0,
+    Timeout,        // timed wrapper deadline expired
+    VerifyMismatch, // duty readback did not follow the written duty
+    ReadbackFailed, // duty readback query failed repeatedly
+    WriteFailed,    // duty writes were rejected repeatedly
+};
+
+inline const char* ec_fault_name(EcFault fault) {
+    switch (fault) {
+    case EcFault::None:
+        return "none";
+    case EcFault::Timeout:
+        return "timeout";
+    case EcFault::VerifyMismatch:
+        return "duty readback mismatch";
+    case EcFault::ReadbackFailed:
+        return "duty readback failed";
+    case EcFault::WriteFailed:
+        return "duty write failed";
+    }
+    return "unknown";
+}
+
 // Interface kept close to the original Ec class so the control law is unchanged.
 class IEc {
 public:
@@ -29,6 +57,8 @@ public:
     virtual int set_speed(int fan, int percent) = 0;
     virtual int set_auto(int fan) = 0;
     virtual bool unresponsive() const { return false; }
+    // Cause of unresponsive(); meaningful while unresponsive() is true.
+    virtual EcFault fault_kind() const { return EcFault::None; }
 
     // Reads both tachometers in one backend transaction. Some interfaces (WMI
     // 0x0C, DCHU _DSM) return both fans in the same buffer, so querying them
