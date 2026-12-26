@@ -29,13 +29,6 @@ constexpr double kRpmNumerator = 1500000.0;
 // steps; the EC rounds and refreshes lazily.
 constexpr int kDutyTolerance = 8;
 
-// Total budget for one set_auto call, including waiting for the backend lock
-// and the readback confirmation loop. Each native WMI call can still overrun
-// by at most kNativeTimeout (3 s), so the hard worst case is ~14 s, safely
-// below the outer TimedEc timeout (15 s) and far below its dedicated 25 s
-// set_auto budget.
-constexpr auto kSetAutoBudget = std::chrono::milliseconds(8000);
-
 // A single set_duty failure is retried on the next control cycle; two in a row
 // mean the BIOS is refusing the write and the fans must be handed back.
 constexpr int kMaxWriteFailures = 2;
@@ -45,7 +38,10 @@ public:
     WmiEc(WmiEcIo io, WmiEcTiming timing)
         : io_(io),
           apply_delay_(timing.apply_delay),
-          retry_delay_(timing.retry_delay) {}
+          retry_delay_(timing.retry_delay),
+          set_auto_budget_(timing.set_auto_budget),
+          set_auto_poll_(timing.set_auto_poll),
+          coalesce_window_(timing.coalesce_window) {}
 
     ~WmiEc() override { stop(); }
 
@@ -63,8 +59,12 @@ public:
         for (int fan = 1; fan <= 2; fan++) {
             wmi::FanInfo info;
             if (!io_.read_fan_info(fan, &info) || info.duty < 0) {
-                if (err)
-                    *err = "WMI 风扇接口无响应（BIOS 没有 WMBB 方法或方法号不匹配）";
+                if (err) {
+                    if (io_timeout())
+                        *err = "WMI 风扇接口调用超时（底层 ACPI WMI 调用超过 3 s，硬件状态不确定）";
+                    else
+                        *err = "WMI 风扇接口无响应（BIOS 没有 WMBB 方法或方法号不匹配）";
+                }
                 return false;
             }
             // Method 0x68 writes all four fans at once, so both duty slots must
@@ -84,23 +84,63 @@ public:
             return -1;
         if (percent < 0 || percent > 100)
             return -1;
-        std::lock_guard lock(mu_);
+        std::unique_lock<std::timed_mutex> lock(mu_);
+        clear_recovered_timeout_locked();
         if (failed_)
             return -1;
-        if (auto_mode_[0] || auto_mode_[1])
-            return -1; // a partial auto hand-off cannot be safely mixed with 0x68
-        int next[2] = {duty_[0], duty_[1]};
-        next[fan - 1] = percent * 255 / 100;
-        if (next[0] < 0 || next[1] < 0)
+        if (auto_mode_[0] || auto_mode_[1] || auto_pending_[0] || auto_pending_[1])
+            return -1; // a partial/pending auto hand-off cannot be safely mixed with 0x68
+        const int raw = percent * 255 / 100;
+
+        // Method 0x68 writes both duty slots (and mirrors fan 2 to fans 3/4) in
+        // one WMI call. Both fan threads normally react to the same snapshot
+        // within microseconds of each other; the first caller waits a short
+        // coalescing window so the second fan's request joins the same write
+        // instead of sending a second whole-group command with stale data for
+        // the other fan. Joining never overwrites the other fan's latest value:
+        // each request only updates its own slot of batch_want_.
+        const bool leader = !batch_active_;
+        if (leader) {
+            batch_active_ = true;
+            ++batch_generation_;
+            batch_want_[0] = duty_[0];
+            batch_want_[1] = duty_[1];
+            batch_deadline_ = clock::now() + coalesce_window_;
+        }
+        const std::uint64_t my_gen = batch_generation_;
+        batch_want_[fan - 1] = raw;
+        if (batch_want_[0] < 0 || batch_want_[1] < 0) {
+            if (leader) {
+                batch_active_ = false;
+                batch_done_gen_ = my_gen;
+                batch_done_ok_ = false;
+                batch_cv_.notify_all();
+            }
             return -1;
+        }
+        if (!leader) {
+            batch_cv_.wait(lock, [&] { return batch_done_gen_ == my_gen; });
+            return batch_done_ok_ ? 0 : -1;
+        }
+
+        while (clock::now() < batch_deadline_)
+            batch_cv_.wait_until(lock, batch_deadline_);
+        const int next0 = batch_want_[0];
+        const int next1 = batch_want_[1];
         const auto now = clock::now();
-        if (!io_.set_duty(next[0], next[1])) {
+        const bool ok = io_.set_duty(next0, next1);
+        batch_active_ = false;
+        batch_done_gen_ = my_gen;
+        batch_done_ok_ = ok;
+        if (!ok) {
             note_write_failure("set duty");
+            batch_cv_.notify_all();
+            wake_cv_.notify_all();
             return -1;
         }
         write_failures_ = 0;
-        duty_[0] = next[0];
-        duty_[1] = next[1];
+        duty_[0] = next0;
+        duty_[1] = next1;
         manual_touched_[0] = true;
         manual_touched_[1] = true;
         read_failures_ = 0;
@@ -112,6 +152,7 @@ public:
         // apply_delay_ (see watchdog()). That keeps a slew-limited ramp, which
         // writes every tick, from being compared against a stale duty.
         next_check_at_ = now + apply_delay_;
+        batch_cv_.notify_all();
         wake_cv_.notify_all();
         return 0;
     }
@@ -119,11 +160,21 @@ public:
     int set_auto(int fan) override {
         if (fan != 1 && fan != 2)
             return -1;
-        const auto deadline = clock::now() + kSetAutoBudget;
+        const auto deadline = clock::now() + set_auto_budget_;
         std::unique_lock<std::timed_mutex> lock(mu_, std::defer_lock);
         if (!lock.try_lock_until(deadline)) {
             errorf("WMI set_auto(fan {}): backend lock not acquired within {} ms",
-                   fan, kSetAutoBudget.count());
+                   fan, set_auto_budget_.count());
+            return -1;
+        }
+        clear_recovered_timeout_locked();
+        // Let an in-flight coalesced duty write finish first so duty_[fan-1]
+        // is the last applied manual value when the hand-back baseline is read.
+        while (batch_active_ && clock::now() < deadline)
+            batch_cv_.wait_until(lock, deadline);
+        if (batch_active_) {
+            errorf("WMI set_auto(fan {}): a duty write was still pending within {} ms", fan,
+                   set_auto_budget_.count());
             return -1;
         }
         if (clock::now() >= deadline) {
@@ -141,10 +192,19 @@ public:
             // with a manual duty before: auto mode is only confirmed when the
             // readback no longer matches that manual duty. This is a heuristic
             // (a fan curve that lands within kDutyTolerance of the last manual
-            // duty looks the same), so an unconfirmed readback does NOT undo the
-            // accepted hand-back: the caller gets kEcAutoUnconfirmed and can
-            // still treat a user-requested pause as paused.
+            // duty looks the same), so an unconfirmed readback leaves the fan in
+            // the explicit pending state: nothing is cleaned up, and every retry
+            // re-sends set_auto and repeats the readback confirmation with the
+            // same saved manual duty. A retry can never report success without
+            // a fresh confirming readback.
             const int manual_duty = duty_[fan - 1];
+            auto_pending_[fan - 1] = true;
+            auto_mode_[fan - 1] = false;
+            // Stop the watchdog from verifying the old manual duty while the EC
+            // is being handed back: its readback may legitimately change to the
+            // auto value, which is not a manual-write mismatch. The saved duty_
+            // baseline is kept for the confirmation comparison above.
+            wrote_ = false;
             bool confirmed = false;
             for (int attempt = 0; attempt < 5 && clock::now() < deadline; ++attempt) {
                 wmi::FanInfo info;
@@ -158,14 +218,27 @@ public:
                 }
                 const auto remain = deadline - clock::now();
                 if (attempt < 4 && remain > std::chrono::milliseconds(0)) {
-                    const auto slice =
-                        remain < std::chrono::steady_clock::duration(std::chrono::milliseconds(250))
-                            ? remain
-                            : std::chrono::steady_clock::duration(std::chrono::milliseconds(250));
+                    const auto slice = remain < set_auto_poll_ ? remain : set_auto_poll_;
                     std::this_thread::sleep_for(slice);
                 }
             }
+            if (!confirmed) {
+                wake_cv_.notify_all();
+                if (io_.unresponsive && io_.unresponsive()) {
+                    errorf("WMI set_auto(fan {}) accepted but the timeout latch prevented readback "
+                           "confirmation",
+                           fan);
+                    return -1;
+                }
+                errorf("WMI set_auto(fan {}) accepted; readback stayed within {} duty steps of the "
+                       "manual duty {} within the {} ms budget; EC auto hand-back is unconfirmed "
+                       "(pending confirmation on retry)",
+                       fan, kDutyTolerance, manual_duty, set_auto_budget_.count());
+                return kEcAutoUnconfirmed;
+            }
+            // Confirmed: only now finish the hand-off and drop the baseline.
             manual_touched_[fan - 1] = false;
+            auto_pending_[fan - 1] = false;
             auto_mode_[fan - 1] = true;
             duty_[fan - 1] = -1;
             wrote_ = false;
@@ -173,19 +246,10 @@ public:
             read_failures_ = 0;
             strikes_ = 0;
             repair_attempted_ = false;
-            if (!confirmed) {
-                wake_cv_.notify_all();
-                if (io_.unresponsive && io_.unresponsive()) {
-                    errorf("WMI set_auto(fan {}) accepted but the timeout latch prevented readback "
-                           "confirmation", fan);
-                    return -1;
-                }
-                errorf("WMI set_auto(fan {}) accepted; readback stayed within {} duty steps of the "
-                       "manual duty {} within the {} ms budget; EC auto hand-back is unconfirmed",
-                       fan, kDutyTolerance, manual_duty, kSetAutoBudget.count());
-                return kEcAutoUnconfirmed;
-            }
+            wake_cv_.notify_all();
+            return 0;
         }
+        auto_pending_[fan - 1] = false;
         auto_mode_[fan - 1] = true;
         duty_[fan - 1] = -1;
         wrote_ = false;
@@ -218,28 +282,59 @@ public:
 
     const char* backend() const override { return "WMI"; }
     bool unresponsive() const override {
-        return (io_.unresponsive && io_.unresponsive()) ||
-               failed_latched_.load(std::memory_order_acquire);
+        return io_timeout() || failed_latched_.load(std::memory_order_acquire);
     }
     EcFault fault_kind() const override {
+        // A native WMI timeout is the more fundamental condition: while the
+        // underlying interface is unresponsive it must never be masked by a
+        // soft readback/write latch raised from its failed calls.
+        if (io_timeout())
+            return EcFault::Timeout;
         if (failed_latched_.load(std::memory_order_acquire))
             return failed_reason_.load(std::memory_order_acquire);
-        if (io_.unresponsive && io_.unresponsive())
-            return EcFault::Timeout;
         return EcFault::None;
     }
 
 private:
+    bool io_timeout() const { return io_.unresponsive && io_.unresponsive(); }
+
+    // A timeout latch belongs to the underlying WMI session: once that session
+    // becomes responsive again, the timeout-induced backend stop is cleared so
+    // later writes may be attempted. Soft latches (VerifyMismatch/ReadbackFailed/
+    // WriteFailed) are permanent for this backend instance.
+    void clear_recovered_timeout_locked() {
+        if (timeout_latched_ && !io_timeout()) {
+            timeout_latched_ = false;
+            failed_ = false;
+            log("WMI fan backend timeout recovered; manual control re-enabled");
+        }
+    }
+
     void stop() {
         {
             std::lock_guard lock(mu_);
             running_ = false;
         }
         wake_cv_.notify_all();
+        batch_cv_.notify_all();
         if (worker_.joinable())
             worker_.join();
         std::lock_guard lock(mu_);
         inited_ = false;
+    }
+
+    void latch_timeout_locked(const char* why) {
+        if (!timeout_latched_)
+            errorf("WMI fan backend stopped: native WMI timeout ({}); handing fans back to EC auto",
+                   why);
+        timeout_latched_ = true;
+        failed_ = true;
+        wrote_ = false;
+        strikes_ = 0;
+        repair_attempted_ = false;
+        if (io_.set_auto)
+            io_.set_auto(0x0F);
+        wake_cv_.notify_all();
     }
 
     void latch_failed(const char* why, EcFault kind) {
@@ -260,6 +355,11 @@ private:
     // A single write failure is retried by the control loop on its next tick;
     // only consecutive failures latch the backend and hand the fans back.
     void note_write_failure(const char* what) {
+        if (io_timeout()) {
+            errorf("WMI fan write failed ({}): native WMI operation timed out", what);
+            latch_timeout_locked(what);
+            return;
+        }
         ++write_failures_;
         if (write_failures_ < kMaxWriteFailures) {
             errorf("WMI fan write failed ({}), attempt {}/{}; will retry on the next control cycle",
@@ -282,9 +382,10 @@ private:
     void watchdog() {
         std::unique_lock<std::timed_mutex> lock(mu_);
         while (running_) {
+            clear_recovered_timeout_locked();
             // No verification is needed until a write is pending. Waiting on
             // the condition variable also lets stop() join immediately.
-            if (failed_ || !wrote_) {
+            if (failed_ || !wrote_ || batch_active_) {
                 wake_cv_.wait(lock);
                 continue;
             }
@@ -303,7 +404,14 @@ private:
             const int want2 = duty_[1];
             wmi::FanInfo i1, i2;
             if (!io_.read_fan_info(1, &i1) || !io_.read_fan_info(2, &i2)) {
-                if (++read_failures_ >= 2) {
+                if (io_timeout()) {
+                    // The native call timed out: report and latch it as a
+                    // timeout rather than counting it as a duty mismatch or a
+                    // generic readback failure.
+                    errorf("WMI duty readback failed: native WMI operation timed out "
+                           "(not a readback mismatch)");
+                    latch_timeout_locked("duty readback timeout");
+                } else if (++read_failures_ >= 2) {
                     read_failures_ = 0;
                     latch_failed("duty readback failed twice", EcFault::ReadbackFailed);
                 } else {
@@ -332,10 +440,14 @@ private:
                 // Before latching, re-send the same duty once: a single dropped
                 // write looks identical to a fan that refuses manual control.
                 repair_attempted_ = true;
-                if (io_.set_duty(want1, want2))
+                if (io_.set_duty(want1, want2)) {
                     next_check_at_ = clock::now() + apply_delay_;
-                else
+                } else if (io_timeout()) {
+                    errorf("WMI duty repair write failed: native WMI operation timed out");
+                    latch_timeout_locked("duty repair write timeout");
+                } else {
                     next_check_at_ = checked_at + retry_delay_;
+                }
                 continue;
             }
             errorf("WMI duty readback mismatch (want {}/{}, got {}/{}); restoring EC auto",
@@ -347,25 +459,43 @@ private:
     WmiEcIo io_;
     std::chrono::milliseconds apply_delay_;
     std::chrono::milliseconds retry_delay_;
+    std::chrono::milliseconds set_auto_budget_;
+    std::chrono::milliseconds set_auto_poll_;
+    std::chrono::milliseconds coalesce_window_;
     std::timed_mutex mu_;
     std::condition_variable_any wake_cv_;
+    std::condition_variable_any batch_cv_;
     std::thread worker_;
     bool running_ = false;
     bool inited_ = false;
     bool failed_ = false;
     bool wrote_ = false;
+    bool timeout_latched_ = false;
     int strikes_ = 0;
     bool repair_attempted_ = false;
     int read_failures_ = 0;
     int write_failures_ = 0;
     bool auto_mode_[2] = {false, false};
+    // True when set_auto was accepted by the BIOS but the readback has not yet
+    // confirmed that the fan left manual duty. While pending, set_speed must
+    // refuse writes and a retry must repeat the full confirmation.
+    bool auto_pending_[2] = {false, false};
     // True once set_speed wrote a manual duty for the fan; set_auto only needs
-    // a readback confirmation for fans that were actually taken over.
+    // a readback confirmation for fans that were actually taken over. It stays
+    // true while the hand-back is pending/unconfirmed so the comparison
+    // baseline (duty_) is preserved across retries.
     bool manual_touched_[2] = {false, false};
     std::atomic<bool> failed_latched_{false};
     std::atomic<EcFault> failed_reason_{EcFault::None};
     int duty_[2] = {-1, -1};
     clock::time_point next_check_at_{};
+    // Coalesced whole-group duty write state (see set_speed).
+    bool batch_active_ = false;
+    std::uint64_t batch_generation_ = 0;
+    std::uint64_t batch_done_gen_ = 0;
+    bool batch_done_ok_ = false;
+    int batch_want_[2] = {-1, -1};
+    clock::time_point batch_deadline_{};
 };
 
 } // namespace

@@ -1,4 +1,5 @@
 #include "sensors.hpp"
+#include "sensors_test_hooks.hpp"
 #include "sensors_timeout.hpp"
 
 #include "dts.hpp"
@@ -41,6 +42,19 @@ constexpr std::uint32_t kMsrPkgEnergyStatus = 0x611;  // 32-bit package counter
 constexpr std::uint32_t kMsrPkgThermStatus = 0x1B1;   // package temperature
 constexpr std::uint32_t kMsrThermStatus = 0x19C;      // per-core temperature
 constexpr std::uint32_t kMsrTempTarget = 0x1A2;       // TjMax in bits 23:16
+
+// Above this temperature the cached hottest-core scan is refreshed on every
+// sample (and a cached hot value is never reused), so fan protection near the
+// thermal limit does not wait for the TTL. Cool machines pay for the full
+// logical-CPU scan only once per TTL.
+constexpr int kCoreHotRefreshC = 80;
+constexpr long long kDefaultCoreScanTtlMs = 5000;
+
+std::atomic<long long> g_core_scan_ttl_ms{kDefaultCoreScanTtlMs};
+std::mutex g_test_topology_mu;
+bool g_test_topology_active = false;
+std::vector<std::uint32_t> g_test_topology;
+std::atomic<bool> g_disable_gpu_detection_for_test{false};
 
 // NVML retry backoff after a transient meter failure (first retry after 2 s,
 // doubling up to 30 s). Kept below the 3-strike sensor-fault window so a single
@@ -151,7 +165,7 @@ public:
     }
 
     bool open_msr(std::string* err, const std::string& source) {
-        if (!msr::init(err))
+        if (!msr_.init(err))
             return false;
         // Processor topology is fixed for this sensor instance. Cache each
         // active processor group's logical CPU count once (capped at 64 per
@@ -160,8 +174,16 @@ public:
         group_cpu_counts_ = query_cpu_group_counts(
             [] { return ::GetActiveProcessorGroupCount(); },
             [](WORD g) { return ::GetActiveProcessorCount(g); });
+        synthetic_topology_ = false;
+        if (sensors_test::test_topology_active()) {
+            const auto fake = sensors_test::test_topology();
+            if (!fake.empty()) {
+                group_cpu_counts_.assign(fake.begin(), fake.end());
+                synthetic_topology_ = true;
+            }
+        }
         std::uint64_t unit = 0;
-        if (!msr::read(kMsrRaplPowerUnit, &unit)) {
+        if (!msr_.read(kMsrRaplPowerUnit, &unit)) {
             if (err)
                 *err = "cannot read MSR 0x606 (Intel CPU + PawnIO required)";
             return false;
@@ -176,7 +198,7 @@ public:
         uj_per_tick_ = 1.0e6 / static_cast<double>(1u << esu_);
 
         std::uint64_t energy = 0;
-        if (!msr::read(kMsrPkgEnergyStatus, &energy)) {
+        if (!msr_.read(kMsrPkgEnergyStatus, &energy)) {
             if (err)
                 *err = "cannot read MSR 0x611 (CPU package energy counter)";
             return false;
@@ -189,7 +211,7 @@ public:
         has_pts_ = (eax & 0x40) != 0;
 
         std::uint64_t target = 0;
-        if (msr::read(kMsrTempTarget, &target))
+        if (msr_.read(kMsrTempTarget, &target))
             tjmax_ = static_cast<int>((target >> 16) & 0xFF);
         if (tjmax_ <= 0 || tjmax_ > 127) {
             tjmax_ = 100;
@@ -268,9 +290,36 @@ public:
             return t > 0 ? std::optional<int>(t) : std::nullopt;
         }
 
-        // auto: max(package, hottest core)
+        // auto: max(package, hottest core). The package readout is one MSR and
+        // is sampled on every call. The hottest-core scan reads one MSR per
+        // logical CPU (24+ reads plus affinity switches), so its result is
+        // cached for a bounded TTL while the CPU is cool; at/above
+        // kCoreHotRefreshC (or once the TTL elapsed) a fresh full scan runs in
+        // this call. An expired, failed refresh falls back to package only -
+        // a stale core value is never reported as current.
         const auto pkg = read_package();
-        const int core = has_dts_ ? read_max_core() : 0;
+        int core = 0;
+        if (has_dts_) {
+            const auto now = std::chrono::steady_clock::now();
+            std::lock_guard cache_lock(core_cache_mu_);
+            const bool hot = (pkg && *pkg >= kCoreHotRefreshC) ||
+                             (core_cache_valid_ && core_cache_c_ >= kCoreHotRefreshC);
+            const bool expired =
+                !core_cache_valid_ || now - core_cache_at_ >= sensors_test::core_scan_ttl();
+            if (hot || expired) {
+                const int fresh = read_max_core();
+                core_cache_at_ = now;
+                if (fresh > 0) {
+                    core_cache_c_ = fresh;
+                    core_cache_valid_ = true;
+                } else {
+                    core_cache_c_ = -1;
+                    core_cache_valid_ = false;
+                }
+            }
+            if (core_cache_valid_)
+                core = core_cache_c_;
+        }
         if (pkg && core > 0)
             return std::max(*pkg, core);
         if (pkg)
@@ -290,8 +339,10 @@ public:
         }
         std::uint64_t pkg = 0;
         std::uint64_t core = 0;
-        const bool pkg_ok = msr::read(kMsrPkgThermStatus, &pkg);
-        const bool core_ok = msr::read(kMsrThermStatus, &core);
+        // Diagnostics run on the auxiliary executor/channel so a slow or hung
+        // debug read cannot hold the critical temperature channel.
+        const bool pkg_ok = msr_.read_aux(kMsrPkgThermStatus, &pkg);
+        const bool core_ok = msr_.read_aux(kMsrThermStatus, &core);
         const int pkg_margin = pkg_ok ? static_cast<int>((pkg >> 16) & 0x7F) : -1;
         const bool pkg_valid = pkg_ok && ((pkg >> 31) & 1) != 0;
         const int core_margin = core_ok ? static_cast<int>((core >> 16) & 0x7F) : -1;
@@ -300,8 +351,8 @@ public:
             "TjMax={}; PTS={} DTS={}",
             pkg_ok ? "ok" : "fail", pkg_valid, pkg_margin,
             pkg_margin >= 0 ? margin_to_c(pkg_margin) : -1, core_ok ? "ok" : "fail", core_margin,
-            core_margin >= 0 ? margin_to_c(core_margin) : -1, read_max_core(), tjmax_, has_pts_,
-            has_dts_);
+            core_margin >= 0 ? margin_to_c(core_margin) : -1, read_max_core(true), tjmax_,
+            has_pts_, has_dts_);
     }
 
     std::optional<std::uint64_t> energy_uj() {
@@ -312,7 +363,7 @@ public:
         if (use_ec_)
             return std::nullopt; // no MSR, so no RAPL counter
         std::uint64_t v = 0;
-        if (!msr::read(kMsrPkgEnergyStatus, &v))
+        if (!msr_.read_aux(kMsrPkgEnergyStatus, &v))
             return std::nullopt;
         const std::uint32_t raw = static_cast<std::uint32_t>(v & 0xFFFFFFFFu);
         if (have_last_ && raw < last_raw_) {
@@ -371,7 +422,7 @@ private:
 
     std::optional<int> read_package() const {
         std::uint64_t v = 0;
-        if (!msr::read(kMsrPkgThermStatus, &v))
+        if (!msr_.read(kMsrPkgThermStatus, &v))
             return std::nullopt;
         if (((v >> 31) & 1) == 0)
             return std::nullopt; // readout not valid yet
@@ -383,10 +434,11 @@ private:
     // loaded machine could report a cold, idle core as "the CPU temperature".
     // Uses group affinities so >64-logical-processor systems scan every group,
     // and only restores the saved affinity if reading it actually succeeded.
-    int read_max_core() const {
+    int read_max_core(bool aux = false) const {
         HANDLE thread = ::GetCurrentThread();
         GROUP_AFFINITY saved{};
-        const bool affinity_saved = ::GetThreadGroupAffinity(thread, &saved) != 0;
+        const bool affinity_saved =
+            !synthetic_topology_ && ::GetThreadGroupAffinity(thread, &saved) != 0;
 
         int best = -1;
         // group_cpu_counts_ is filled by open_msr() before any worker starts and
@@ -402,13 +454,17 @@ private:
         for (std::size_t g = 0; g < counts->size(); ++g) {
             const DWORD count = (*counts)[g];
             for (DWORD i = 0; i < count; ++i) {
-                GROUP_AFFINITY ga{};
-                ga.Group = static_cast<WORD>(g);
-                ga.Mask = static_cast<KAFFINITY>(1) << i;
-                if (!::SetThreadGroupAffinity(thread, &ga, nullptr))
-                    continue;
+                if (!synthetic_topology_) {
+                    GROUP_AFFINITY ga{};
+                    ga.Group = static_cast<WORD>(g);
+                    ga.Mask = static_cast<KAFFINITY>(1) << i;
+                    if (!::SetThreadGroupAffinity(thread, &ga, nullptr))
+                        continue;
+                }
                 std::uint64_t v = 0;
-                if (msr::read(kMsrThermStatus, &v) && ((v >> 31) & 1) != 0) {
+                const bool ok =
+                    aux ? msr_.read_aux(kMsrThermStatus, &v) : msr_.read(kMsrThermStatus, &v);
+                if (ok && ((v >> 31) & 1) != 0) {
                     const int temp = margin_to_c(static_cast<int>((v >> 16) & 0x7F));
                     if (temp > best)
                         best = temp;
@@ -421,8 +477,17 @@ private:
     }
 
     bool use_ec_ = false;
+    // Critical (temperature) + auxiliary (energy/debug) MSR channels, owned by
+    // this sensor instance so Reload gets fresh handles.
+    mutable msr::Session msr_;
+    // Cache for the "auto" source hottest-core scan (see temp_c()).
+    mutable std::mutex core_cache_mu_;
+    mutable bool core_cache_valid_ = false;
+    mutable int core_cache_c_ = -1;
+    mutable std::chrono::steady_clock::time_point core_cache_at_{};
     // Active logical processors per processor group, captured in open_msr().
     std::vector<DWORD> group_cpu_counts_;
+    bool synthetic_topology_ = false;
     mutable std::mutex energy_mu_;
     unsigned esu_ = 0;
     double uj_per_tick_ = 0.0;
@@ -804,6 +869,10 @@ public:
     }
 
     void detect_gpu() override {
+        if (sensors_test::gpu_detection_disabled()) {
+            gpu_presence_.store(GpuPresence::Absent, std::memory_order_release);
+            return;
+        }
         const GpuPresence presence = gpu_.detect();
         gpu_presence_.store(presence, std::memory_order_release);
     }
@@ -885,6 +954,49 @@ private:
 };
 
 } // namespace
+
+namespace sensors_test {
+
+void set_core_scan_ttl(std::chrono::milliseconds ttl) {
+    g_core_scan_ttl_ms.store(ttl.count() > 0 ? ttl.count() : kDefaultCoreScanTtlMs,
+                             std::memory_order_release);
+}
+
+std::chrono::milliseconds core_scan_ttl() {
+    return std::chrono::milliseconds(g_core_scan_ttl_ms.load(std::memory_order_acquire));
+}
+
+void set_test_topology(std::vector<std::uint32_t> logical_per_group) {
+    std::lock_guard lock(g_test_topology_mu);
+    g_test_topology = std::move(logical_per_group);
+    g_test_topology_active = !g_test_topology.empty();
+}
+
+void clear_test_topology() {
+    std::lock_guard lock(g_test_topology_mu);
+    g_test_topology.clear();
+    g_test_topology_active = false;
+}
+
+bool test_topology_active() {
+    std::lock_guard lock(g_test_topology_mu);
+    return g_test_topology_active;
+}
+
+std::vector<std::uint32_t> test_topology() {
+    std::lock_guard lock(g_test_topology_mu);
+    return g_test_topology;
+}
+
+void set_disable_gpu_detection_for_test(bool disable) {
+    g_disable_gpu_detection_for_test.store(disable, std::memory_order_release);
+}
+
+bool gpu_detection_disabled() {
+    return g_disable_gpu_detection_for_test.load(std::memory_order_acquire);
+}
+
+} // namespace sensors_test
 
 std::unique_ptr<ISensors> make_real_sensors(const std::string& cpu_temp_source,
                                            const std::string& temp_source) {

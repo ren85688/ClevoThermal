@@ -2,6 +2,7 @@
 // throttle. No hardware or driver is touched: the backends are small fakes.
 #include "control.hpp"
 #include "cpu_topology.hpp"
+#include "dchu_mode.hpp"
 #include "display_sensors.hpp"
 #include "ec_timeout.hpp"
 #include "ec_wmi.hpp"
@@ -10,7 +11,11 @@
 #include "log.hpp"
 #include "platform.hpp"
 #include "screenshot.hpp"
+#include "sensors.hpp"
+#include "sensors_test_hooks.hpp"
 #include "sensors_timeout.hpp"
+#include "ui_retry.hpp"
+#include "msr.hpp"
 
 #include <algorithm>
 #include <array>
@@ -2208,6 +2213,7 @@ class EngineFakeSensors final : public cfc::ISensors {
 public:
     bool open(std::string*) override { return true; }
     std::optional<int> cpu_temp_c() override {
+        cpu_reads.fetch_add(1);
         if (fail_cpu.load())
             return std::nullopt;
         return temp.load();
@@ -2222,6 +2228,7 @@ public:
     std::string temp_source_name() const override { return "FAKE"; }
     std::atomic<int> temp{50};
     std::atomic<bool> fail_cpu{false};
+    std::atomic<int> cpu_reads{0};
 };
 
 // T-02 regression: once Control has latched a sensor fault, Engine::update_curves
@@ -2901,13 +2908,29 @@ struct FakeWmiIo {
     std::chrono::milliseconds apply_delay{0};
     bool ignore_writes = false;
     int stale_reads = 0;
+    // set_auto hand-back behaviour: when ignore_set_auto is true the EC
+    // accepts the call (method id returned) but the duty readback never leaves
+    // the manual value. Otherwise the readback switches to auto_value after
+    // auto_switch_after_reads read_fan_info calls (0 = immediately on set_auto).
+    bool ignore_set_auto = false;
+    unsigned ignore_set_auto_mask = 0; // per-fan: bit 0 = fan 1, bit 1 = fan 2
+    int auto_value[2] = {30, 30};
+    int auto_switch_after_reads = 0;
+    bool auto_pending[2] = {false, false};
+    int auto_switch_countdown[2] = {0, 0};
     std::atomic<bool> fail_reads{false};
     std::atomic<bool> fail_writes{false};
     std::atomic<bool> timeout_latch{false};
     std::atomic<int> set_duty_calls{0};
+    struct WriteRecord {
+        int d1 = 0;
+        int d2 = 0;
+    };
+    std::vector<WriteRecord> writes;
     std::atomic<int> read_calls{0};
     std::atomic<int> auto_calls{0};
     std::atomic<unsigned> auto_mask{0};
+    std::array<std::atomic<int>, 2> auto_fan_calls{0, 0};
 
     static FakeWmiIo*& current() {
         static FakeWmiIo* io = nullptr;
@@ -2928,7 +2951,7 @@ bool fake_wmi_read_fan_info(int fan, cfc::wmi::FanInfo* out) {
         return false;
     std::lock_guard lock(fake->mu);
     ++fake->read_calls;
-    if (fake->fail_reads.load())
+    if (fake->fail_reads.load() || fake->timeout_latch.load())
         return false;
     if (fake->stale_reads > 0) {
         --fake->stale_reads; // one corrupt read: report the pre-write duty
@@ -2936,6 +2959,16 @@ bool fake_wmi_read_fan_info(int fan, cfc::wmi::FanInfo* out) {
         fake->report[0] = fake->last_written[0];
         fake->report[1] = fake->last_written[1];
         fake->pending = false;
+    }
+    const bool ignore_auto = fake->ignore_set_auto ||
+                             (fake->ignore_set_auto_mask & (1u << (fan - 1))) != 0;
+    if (fake->auto_pending[fan - 1] && !ignore_auto) {
+        if (fake->auto_switch_countdown[fan - 1] > 0) {
+            if (--fake->auto_switch_countdown[fan - 1] == 0)
+                fake->report[fan - 1] = fake->auto_value[fan - 1];
+        } else {
+            fake->report[fan - 1] = fake->auto_value[fan - 1];
+        }
     }
     out->duty = fake->report[fan - 1];
     out->local_c = 45;
@@ -2956,12 +2989,15 @@ bool fake_wmi_set_duty(int d1, int d2) {
         return false;
     std::lock_guard lock(fake->mu);
     ++fake->set_duty_calls;
-    if (fake->fail_writes.load())
+    if (fake->fail_writes.load() || fake->timeout_latch.load())
         return false;
     if (fake->ignore_writes)
         return true; // accepted by the BIOS, but the fan never follows
+    fake->auto_pending[0] = false;
+    fake->auto_pending[1] = false;
     fake->last_written[0] = d1;
     fake->last_written[1] = d2;
+    fake->writes.push_back(FakeWmiIo::WriteRecord{d1, d2});
     if (fake->apply_delay.count() <= 0) {
         fake->report[0] = d1;
         fake->report[1] = d2;
@@ -2977,8 +3013,26 @@ bool fake_wmi_set_auto(unsigned mask) {
     FakeWmiIo* fake = FakeWmiIo::current();
     if (!fake)
         return false;
+    std::lock_guard lock(fake->mu);
     ++fake->auto_calls;
     fake->auto_mask.fetch_or(mask);
+    if (fake->timeout_latch.load())
+        return false;
+    for (int f = 0; f < 2; ++f) {
+        if ((mask & (1u << f)) == 0)
+            continue;
+        ++fake->auto_fan_calls[f];
+        const bool ignore_auto = fake->ignore_set_auto ||
+                                 (fake->ignore_set_auto_mask & (1u << f)) != 0;
+        if (ignore_auto) {
+            fake->auto_pending[f] = false;
+            continue;
+        }
+        fake->auto_pending[f] = true;
+        fake->auto_switch_countdown[f] = fake->auto_switch_after_reads;
+        if (fake->auto_switch_countdown[f] <= 0)
+            fake->report[f] = fake->auto_value[f];
+    }
     return true;
 }
 
@@ -3135,6 +3189,932 @@ void test_wmi_ec_readback_and_write_failures_latch_their_reason() {
     FakeWmiIo::current() = nullptr;
 }
 
+// ---- P0-1: set_auto hand-back confirmation must survive retries -----------
+//
+// Before: the first unconfirmed set_auto still cleared manual_touched_ and
+// duty_, so the Engine's second attempt took the "never touched" fast path and
+// returned 0 without any readback. Every retry below must stay
+// kEcAutoUnconfirmed until a fresh readback really leaves the manual duty.
+void test_wmi_set_auto_retry_never_reports_unconfirmed_as_success() {
+    cfc::WmiEcTiming timing;
+    timing.apply_delay = 60ms;
+    timing.retry_delay = 50ms;
+    timing.set_auto_budget = 120ms;
+    timing.set_auto_poll = 10ms;
+    timing.coalesce_window = 2ms;
+
+    {
+        FakeWmiIo fake;
+        fake.ignore_set_auto = true; // BIOS accepts but readback stays manual
+        FakeWmiIo::current() = &fake;
+        auto ec = cfc::make_wmi_ec_with_io(fake_wmi_io(), timing);
+        std::string err;
+        check(ec->init(&err) && ec->set_speed(1, 80) == 0,
+              "wmi set_auto retry: fake backend opens and takes manual duty");
+        const int manual_duty = 80 * 255 / 100;
+        const int first = ec->set_auto(1);
+        const int second = ec->set_auto(1);
+        const int third = ec->set_auto(1);
+        check(first == cfc::kEcAutoUnconfirmed && second == cfc::kEcAutoUnconfirmed &&
+                  third == cfc::kEcAutoUnconfirmed,
+              "P0-1: repeated unconfirmed set_auto calls all return kEcAutoUnconfirmed (never 0)");
+        check(fake.auto_calls.load() == 3 && (fake.auto_mask.load() & 0x1u) != 0,
+              "P0-1: every retry re-sends the BIOS set_auto command for the fan");
+        check(ec->set_speed(1, 60) == -1 && fake.report_of(1) == manual_duty,
+              "P0-1: a pending hand-back still rejects manual set_speed writes");
+        std::this_thread::sleep_for(220ms);
+        check(!ec->unresponsive() && ec->fault_kind() == cfc::EcFault::None,
+              "P0-1: a pending hand-back never trips the watchdog into a write-mismatch latch");
+        ec.reset();
+    }
+
+    {
+        FakeWmiIo fake;
+        fake.ignore_set_auto = true;
+        FakeWmiIo::current() = &fake;
+        auto ec = cfc::make_wmi_ec_with_io(fake_wmi_io(), timing);
+        std::string err;
+        check(ec->init(&err) && ec->set_speed(2, 60) == 0,
+              "wmi set_auto confirm: fake backend opens and takes manual duty");
+        check(ec->set_auto(2) == cfc::kEcAutoUnconfirmed,
+              "wmi set_auto confirm: first call stays unconfirmed while readback is stale");
+        {
+            std::lock_guard lock(fake.mu);
+            fake.ignore_set_auto = false;
+            fake.auto_value[1] = 15;
+            fake.auto_switch_after_reads = 4; // 4th readback shows the auto value
+        }
+        const int confirmed = ec->set_auto(2);
+        const int afterwards = ec->set_auto(2);
+        check(confirmed == 0 && afterwards == 0,
+              "wmi set_auto confirm: retry returns 0 once the 4th readback shows auto, later calls stay 0");
+        check(ec->set_speed(2, 40) == -1,
+              "wmi set_auto confirm: confirmed auto rejects manual writes");
+        ec.reset();
+    }
+
+    {
+        FakeWmiIo fake;
+        fake.ignore_set_auto = true;
+        FakeWmiIo::current() = &fake;
+        auto ec = cfc::make_wmi_ec_with_io(fake_wmi_io(), timing);
+        std::string err;
+        check(ec->init(&err) && ec->set_speed(1, 80) == 0,
+              "wmi set_auto timeout: fake backend takes manual duty");
+        fake.timeout_latch.store(true);
+        const int r1 = ec->set_auto(1);
+        const int r2 = ec->set_auto(1);
+        check(r1 == -1 && r2 == -1 && ec->fault_kind() == cfc::EcFault::Timeout,
+              "wmi set_auto timeout: persistent unresponsive returns -1 on every retry, never 0");
+        fake.timeout_latch.store(false);
+        check(ec->set_auto(1) == cfc::kEcAutoUnconfirmed,
+              "wmi set_auto timeout: after recovery the still-unconfirmed hand-back stays -3 until confirmed");
+        ec.reset();
+    }
+
+    {
+        // Dual-fan partial hand-back: fan 2 confirms auto, fan 1 stays
+        // unconfirmed. Fan 2's success must not clear fan 1's pending baseline,
+        // and the pending fan 1 retry must re-send set_auto and confirm afresh.
+        FakeWmiIo fake;
+        fake.ignore_set_auto_mask = 0x1u; // fan 1 readback stays manual
+        FakeWmiIo::current() = &fake;
+        auto ec = cfc::make_wmi_ec_with_io(fake_wmi_io(), timing);
+        std::string err;
+        check(ec->init(&err) && ec->set_speed(1, 80) == 0 && ec->set_speed(2, 60) == 0,
+              "wmi set_auto partial: both fans enter manual duty");
+        const int manual1 = fake.report_of(1);
+        const int r1 = ec->set_auto(1);
+        const int r2 = ec->set_auto(2);
+        check(r1 == cfc::kEcAutoUnconfirmed && r2 == 0,
+              "P0-1 partial: fan 1 stays unconfirmed while fan 2 confirms auto in the same hand-back");
+        check(fake.auto_fan_calls[0].load() == 1 && fake.auto_fan_calls[1].load() == 1 &&
+                  (fake.auto_mask.load() & 0x3u) == 0x3u,
+              "P0-1 partial: each fan sends its own set_auto bit");
+        check(ec->set_speed(1, 50) == -1 && ec->set_speed(2, 50) == -1 &&
+                  fake.report_of(1) == manual1,
+              "P0-1 partial: a mixed confirmed/pending hand-off rejects 0x68 writes for both fans");
+        {
+            std::lock_guard lock(fake.mu);
+            fake.ignore_set_auto_mask = 0;
+        }
+        const int retry1 = ec->set_auto(1);
+        check(retry1 == 0 && fake.auto_fan_calls[0].load() == 2 &&
+                  fake.auto_fan_calls[1].load() == 1,
+              "P0-1 partial: retrying only fan 1 re-sends set_auto and confirms without touching fan 2");
+        check(ec->set_speed(1, 50) == -1 && ec->set_speed(2, 50) == -1,
+              "P0-1 partial: after both fans confirm, manual 0x68 writes stay rejected");
+        ec.reset();
+    }
+    FakeWmiIo::current() = nullptr;
+}
+
+void test_wmi_set_auto_normal_paths_are_unchanged() {
+    std::string err;
+    {
+        FakeWmiIo fake;
+        FakeWmiIo::current() = &fake;
+        auto ec = cfc::make_wmi_ec_with_io(fake_wmi_io(), {30ms, 20ms});
+        check(ec->init(&err) && ec->set_auto(1) == 0,
+              "wmi set_auto normal: a fan never driven manually returns 0 immediately");
+        ec.reset();
+    }
+    {
+        FakeWmiIo fake;
+        FakeWmiIo::current() = &fake;
+        auto ec = cfc::make_wmi_ec_with_io(fake_wmi_io(), {30ms, 20ms});
+        check(ec->init(&err) && ec->set_speed(1, 80) == 0 && ec->set_auto(1) == 0 &&
+                  ec->set_auto(1) == 0,
+              "wmi set_auto normal: immediate confirming readback returns 0 and stays 0");
+        ec.reset();
+    }
+    {
+        FakeWmiIo fake;
+        FakeWmiIo::current() = &fake;
+        auto ec = cfc::make_wmi_ec_with_io(fake_wmi_io(), {30ms, 20ms});
+        check(ec->init(&err) && ec->set_speed(1, 80) == 0, "wmi set_auto reject: manual duty written");
+        fake.timeout_latch.store(true); // wmi::set_auto returns false while unresponsive
+        const int rejected = ec->set_auto(1);
+        fake.timeout_latch.store(false);
+        check(rejected == -1 && ec->set_speed(1, 70) == 0,
+              "wmi set_auto reject: set_auto failure returns -1 without entering pending/success state");
+        ec.reset();
+    }
+    FakeWmiIo::current() = nullptr;
+}
+
+// ---- P1-1: native WMI timeouts must be classified as Timeout ---------------
+
+void test_wmi_timeout_is_classified_as_timeout_not_readback_failure() {
+    cfc::WmiEcTiming timing;
+    timing.apply_delay = 100ms;
+    timing.retry_delay = 500ms;
+    timing.set_auto_budget = 120ms;
+    timing.set_auto_poll = 10ms;
+    timing.coalesce_window = 2ms;
+    std::string err;
+
+    {
+        FakeWmiIo fake;
+        FakeWmiIo::current() = &fake;
+        auto ec = cfc::make_wmi_ec_with_io(fake_wmi_io(), timing);
+        check(ec->init(&err) && ec->set_speed(1, 80) == 0,
+              "wmi timeout readback: write accepted before the timeout");
+        const auto t0 = Clock::now();
+        fake.timeout_latch.store(true);
+        const bool latched = wait_until([&] { return ec->unresponsive(); }, 900ms);
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0);
+        check(latched && ec->fault_kind() == cfc::EcFault::Timeout &&
+                  elapsed < std::chrono::milliseconds(400),
+              "P1-1: duty readback timeout latches as Timeout at once, not ReadbackFailed after retries");
+        fake.timeout_latch.store(false);
+        check(!ec->unresponsive() && ec->fault_kind() == cfc::EcFault::None,
+              "P1-1: after the underlying timeout recovers the timeout fault state clears");
+        check(ec->set_speed(1, 70) == 0,
+              "P1-1: manual control resumes after a recovered timeout");
+        ec.reset();
+    }
+    {
+        FakeWmiIo fake;
+        FakeWmiIo::current() = &fake;
+        auto ec = cfc::make_wmi_ec_with_io(fake_wmi_io(), timing);
+        check(ec->init(&err), "wmi timeout write: fake backend opens");
+        fake.timeout_latch.store(true);
+        check(ec->set_speed(1, 80) == -1 && ec->fault_kind() == cfc::EcFault::Timeout,
+              "P1-1: set_duty timeout latches as Timeout, not WriteFailed");
+        fake.timeout_latch.store(false);
+        check(!ec->unresponsive() && ec->fault_kind() == cfc::EcFault::None &&
+                  ec->set_speed(1, 60) == 0,
+              "P1-1: write-timeout latch also clears when the WMI session recovers");
+        ec.reset();
+    }
+    {
+        FakeWmiIo fake;
+        fake.ignore_writes = true;
+        FakeWmiIo::current() = &fake;
+        auto ec = cfc::make_wmi_ec_with_io(fake_wmi_io(), timing);
+        check(ec->init(&err) && ec->set_speed(1, 80) == 0,
+              "wmi timeout priority: manual write accepted by fake BIOS");
+        const bool latched = wait_until([&] { return ec->unresponsive(); }, 1500ms);
+        check(latched && ec->fault_kind() == cfc::EcFault::VerifyMismatch,
+              "wmi timeout priority: soft VerifyMismatch latch is established first");
+        fake.timeout_latch.store(true);
+        check(ec->fault_kind() == cfc::EcFault::Timeout,
+              "P1-1: an underlying native timeout takes priority over an existing soft latch");
+        fake.timeout_latch.store(false);
+        check(ec->fault_kind() == cfc::EcFault::VerifyMismatch && ec->unresponsive(),
+              "P1-1: after timeout recovery the earlier soft latch reason is still reported");
+        ec.reset();
+    }
+    {
+        FakeWmiIo fake;
+        fake.timeout_latch.store(true);
+        FakeWmiIo::current() = &fake;
+        auto ec = cfc::make_wmi_ec_with_io(fake_wmi_io(), timing);
+        const bool opened = ec->init(&err);
+        check(!opened && err.find("超时") != std::string::npos &&
+                  ec->fault_kind() == cfc::EcFault::Timeout,
+              "P1-1: an init timeout is reported as timeout, not as a missing WMBB method");
+        ec.reset();
+    }
+    FakeWmiIo::current() = nullptr;
+}
+
+// ---- P2-2: dual-fan whole-group WMI writes are coalesced -------------------
+
+void test_wmi_dual_fan_group_writes_are_coalesced() {
+    std::string err;
+    {
+        FakeWmiIo fake;
+        FakeWmiIo::current() = &fake;
+        cfc::WmiEcTiming timing;
+        timing.apply_delay = 400ms;
+        timing.retry_delay = 100ms;
+        timing.coalesce_window = 2ms;
+        auto ec = cfc::make_wmi_ec_with_io(fake_wmi_io(), timing);
+        check(ec->init(&err) && ec->set_speed(1, 80) == 0,
+              "wmi coalesce: single-fan change accepted");
+        check(fake.set_duty_calls.load() == 1 && fake.last_written[0] == 80 * 255 / 100 &&
+                  fake.last_written[1] == 40,
+              "P2-2: a single-fan write keeps the other fan's latest duty");
+        ec.reset();
+    }
+    {
+        FakeWmiIo fake;
+        FakeWmiIo::current() = &fake;
+        cfc::WmiEcTiming timing;
+        timing.apply_delay = 400ms;
+        timing.retry_delay = 100ms;
+        timing.coalesce_window = 40ms;
+        auto ec = cfc::make_wmi_ec_with_io(fake_wmi_io(), timing);
+        check(ec->init(&err), "wmi coalesce: fake backend opens for dual-fan batch");
+        std::atomic<bool> go{false};
+        std::atomic<int> r1{-99}, r2{-99};
+        std::thread t1([&] {
+            while (!go.load())
+                std::this_thread::yield();
+            r1.store(ec->set_speed(1, 80));
+        });
+        std::thread t2([&] {
+            while (!go.load())
+                std::this_thread::yield();
+            r2.store(ec->set_speed(2, 30));
+        });
+        go.store(true);
+        t1.join();
+        t2.join();
+        check(r1.load() == 0 && r2.load() == 0 && fake.set_duty_calls.load() == 1,
+              "P2-2: simultaneous dual-fan updates issue one 0x68 whole-group write");
+        std::printf("[perf] wmi_dual_fan_simultaneous fan_set_speed_calls=2 set_duty_calls=%d\n",
+                    fake.set_duty_calls.load());
+        check(fake.last_written[0] == 80 * 255 / 100 && fake.last_written[1] == 30 * 255 / 100,
+              "P2-2: the coalesced group write carries both fans' latest duties");
+        ec.reset();
+    }
+    {
+        FakeWmiIo fake;
+        FakeWmiIo::current() = &fake;
+        cfc::WmiEcTiming timing;
+        timing.apply_delay = 2000ms;
+        timing.retry_delay = 100ms;
+        timing.coalesce_window = 30ms;
+        auto ec = cfc::make_wmi_ec_with_io(fake_wmi_io(), timing);
+        check(ec->init(&err), "wmi coalesce: fake backend opens for repeated batches");
+        bool all_ok = true;
+        for (int round = 1; round <= 10; ++round) {
+            const int p1 = 30 + round * 5;
+            const int p2 = 90 - round * 4;
+            std::atomic<bool> go{false};
+            std::atomic<int> a{-99}, b{-99};
+            std::thread t1([&] {
+                while (!go.load())
+                    std::this_thread::yield();
+                a.store(ec->set_speed(1, p1));
+            });
+            std::thread t2([&] {
+                while (!go.load())
+                    std::this_thread::yield();
+                b.store(ec->set_speed(2, p2));
+            });
+            go.store(true);
+            t1.join();
+            t2.join();
+            if (a.load() != 0 || b.load() != 0) {
+                all_ok = false;
+                break;
+            }
+            std::lock_guard lock(fake.mu);
+            if (fake.last_written[0] != p1 * 255 / 100 || fake.last_written[1] != p2 * 255 / 100) {
+                all_ok = false;
+                break;
+            }
+        }
+        std::this_thread::sleep_for(150ms);
+        std::printf("[perf] wmi_coalesce rounds=10 fan_set_speed_calls=20 set_duty_calls=%d\n",
+                    fake.set_duty_calls.load());
+        check(all_ok && !ec->unresponsive() && ec->fault_kind() == cfc::EcFault::None,
+              "P2-2: repeated concurrent updates never lose a fan value or trip the watchdog");
+        check(fake.set_duty_calls.load() <= 20,
+              "P2-2: coalescing keeps whole-group WMI writes at or below one per round");
+        ec.reset();
+    }
+    FakeWmiIo::current() = nullptr;
+}
+
+// P2-2 at Control level: both fan loops ramp concurrently through the WMI
+// backend. Coalescing must not merge away a ramp step, skip a fan or break the
+// slew limit; simultaneous steps should still share one whole-group write.
+void test_wmi_coalescing_preserves_control_ramp_limits() {
+    FakeWmiIo fake;
+    {
+        std::lock_guard lock(fake.mu);
+        fake.report[0] = fake.report[1] = 20 * 255 / 100;
+        fake.last_written[0] = fake.last_written[1] = 20 * 255 / 100;
+    }
+    FakeWmiIo::current() = &fake;
+    cfc::WmiEcTiming timing;
+    timing.apply_delay = 0ms;
+    timing.retry_delay = 50ms;
+    timing.coalesce_window = 70ms;
+    auto ec = cfc::make_wmi_ec_with_io(fake_wmi_io(), timing);
+    std::string err;
+    check(ec && ec->init(&err), "P2-2 control ramp: WMI backend opens");
+
+    const auto cfg = make_config(200);
+    auto curves = cfc::default_curves();
+    curves.interval_sec = 10;
+    curves.transition_c = 0;
+    curves.rate_limit = true;
+    curves.up_rate = 100;
+    curves.down_rate = 100;
+    curves.tick_ms = 100;
+    curves.show_rpm = false;
+    curves.show_power = false;
+    curves.cpu.points = {{0, 80}, {100, 80}};
+    curves.gpu.points = curves.cpu.points;
+
+    FakeSensors sensors;
+    sensors.cpu_temp = 40;
+    cfc::Control control(cfg, *ec, sensors, &curves);
+    check(control.probe(&err), "P2-2 control ramp: probe succeeds");
+    control.start(true);
+    const bool reached = wait_until(
+        [&] {
+            const auto snap = control.snapshot();
+            return snap.fans[0].speed == 80 && snap.fans[1].speed == 80;
+        },
+        4500ms);
+    check(reached, "P2-2 control ramp: both fans reach the same curve target through coalesced writes");
+    control.stop();
+
+    std::vector<FakeWmiIo::WriteRecord> writes;
+    {
+        std::lock_guard lock(fake.mu);
+        writes = fake.writes;
+    }
+    const bool paired_writes = [&] {
+        bool paired = false;
+        for (std::size_t i = 1; i < writes.size(); ++i) {
+            if (writes[i].d1 != writes[i - 1].d1 && writes[i].d2 != writes[i - 1].d2)
+                paired = true;
+        }
+        return paired;
+    }();
+    bool slew_ok = true;
+    int f1_changes = 0;
+    int f2_changes = 0;
+    for (std::size_t i = 1; i < writes.size(); ++i) {
+        const int d1 = writes[i].d1 - writes[i - 1].d1;
+        const int d2 = writes[i].d2 - writes[i - 1].d2;
+        if (d1 < 0 || d2 < 0)
+            slew_ok = false;
+        // up_rate 100 %/s on a 100 ms tick: a single step is ~10-20 % of full
+        // scale (scheduling + coalesce wait adds to dt). A jump of > 30 % (77
+        // raw) would mean a merged write bypassed the slew limiter.
+        if (d1 > 77 || d2 > 77)
+            slew_ok = false;
+        if (d1 != 0)
+            ++f1_changes;
+        if (d2 != 0)
+            ++f2_changes;
+    }
+    check(slew_ok && f1_changes >= 3 && f2_changes >= 3,
+          "P2-2 control ramp: every fan moves in multiple slew-limited steps, no jump or backward step");
+    std::printf("[perf] wmi_control_ramp group_writes=%zu fan1_changes=%d fan2_changes=%d "
+                "paired_writes=%d\n",
+                writes.size(), f1_changes, f2_changes, paired_writes ? 1 : 0);
+    check(paired_writes && static_cast<int>(writes.size()) < f1_changes + f2_changes,
+          "P2-2 control ramp: simultaneous dual-fan ramp steps are coalesced into shared group writes");
+    check(!ec->unresponsive() && ec->fault_kind() == cfc::EcFault::None,
+          "P2-2 control ramp: coalescing never trips the WMI watchdog or fault latch");
+    ec.reset();
+    FakeWmiIo::current() = nullptr;
+}
+
+// A backend whose set_auto is accepted by the BIOS but never confirmed by the
+// duty readback: every attempt returns kEcAutoUnconfirmed.
+class UnconfirmedAutoEc final : public cfc::IEc {
+public:
+    bool init(std::string*) override { return true; }
+    int set_speed(int, int) override {
+        ++speed_writes;
+        return 0;
+    }
+    int set_auto(int) override {
+        ++auto_calls;
+        return cfc::kEcAutoUnconfirmed;
+    }
+    bool read_rpms(int* fan1_rpm, int* fan2_rpm) override {
+        if (!fan1_rpm || !fan2_rpm)
+            return false;
+        *fan1_rpm = 1000;
+        *fan2_rpm = 1100;
+        return true;
+    }
+    const char* backend() const override { return "unconfirmed-auto-fake"; }
+    std::atomic<int> speed_writes{0};
+    std::atomic<int> auto_calls{0};
+};
+
+void test_unconfirmed_auto_is_reported_and_never_a_hard_failure() {
+    // Engine level: 3 unconfirmed hand-back attempts per fan -> Unconfirmed,
+    // not a short silent success and not a hard failure.
+    {
+        const auto base =
+            std::filesystem::temp_directory_path() / "cfc_control_tests" / "engine_unconfirmed";
+        std::error_code ec;
+        std::filesystem::remove_all(base, ec);
+        std::filesystem::create_directories(base, ec);
+        const std::string config_path = (base / "config.toml").string();
+        auto curves = cfc::default_curves();
+        curves.interval_sec = 1;
+        curves.show_rpm = false;
+        curves.show_power = false;
+        check(cfc::save_curves((base / "curve.toml").string(), curves),
+              "auto unconfirmed fixture writes curve.toml");
+
+        auto fake_ec = std::make_shared<UnconfirmedAutoEc>();
+        auto fake_sensors = std::make_shared<EngineFakeSensors>();
+        cfc::set_backend_factories(
+            [fake_ec](const std::string&) -> std::shared_ptr<cfc::IEc> { return fake_ec; },
+            [fake_sensors](const std::string&, const std::string&)
+                -> std::shared_ptr<cfc::ISensors> { return fake_sensors; });
+        cfc::Engine engine;
+        std::string err;
+        const bool started = engine.start(config_path, &err);
+        engine.stop();
+        check(started && engine.auto_restore_unconfirmed() && !engine.auto_restore_failed() &&
+                  fake_ec->auto_calls.load() == 6,
+              "P0-1 engine: unconfirmed set_auto after 3 retries per fan is reported Unconfirmed, "
+              "never Failed and never confirmed success");
+        cfc::set_backend_factories({}, {});
+        std::filesystem::remove_all(base, ec);
+    }
+    // Control level: a sensor fault hand-back that is never confirmed must be
+    // visible as auto_restore_failed instead of a claimed EC-auto recovery.
+    {
+        const auto cfg = make_config(200);
+        auto curves = cfc::default_curves();
+        curves.interval_sec = 1;
+        curves.show_rpm = false;
+        curves.show_power = false;
+        UnconfirmedAutoEc ec;
+        FakeSensors sensors;
+        sensors.cpu_temp = 70;
+        cfc::Control control(cfg, ec, sensors, &curves);
+        std::string err;
+        check(control.probe(&err), "P0-1 control: probe succeeds");
+        control.start(true);
+        const bool sampled =
+            wait_until([&] { return control.snapshot().fans[0].temp == 70; }, 1200ms);
+        sensors.cpu_temp_fail = true;
+        const bool faulted =
+            wait_until([&] { return control.snapshot().cpu_temp_fault; }, 6000ms);
+        const bool reported =
+            wait_until([&] { return control.snapshot().auto_restore_failed; }, 1500ms);
+        check(sampled && faulted && reported && ec.auto_calls.load() >= 6,
+              "P0-1 control: sensor-fault hand-back retries each fan 3 times and flags "
+              "auto_restore_failed instead of claiming EC auto was restored");
+        control.stop();
+    }
+}
+
+// ---- P1-4: DCHU FanMode hand-off / rollback state machine ------------------
+
+struct FakeDchuStore {
+    unsigned char mode[64] = {2, 0, 0, 1}; // firmware "Auto"-style original mode
+    int set_calls = 0;
+    int get_calls = 0;
+    bool get_returns_zero = false;
+    bool set_ignored = false; // Set returns success but the store is unchanged
+    std::vector<unsigned char> last_set;
+
+    cfc::DchuFanMode::Io io() {
+        cfc::DchuFanMode::Io i;
+        i.set = [this](unsigned char* d, int n) {
+            ++set_calls;
+            last_set.assign(d, d + n);
+            if (set_ignored)
+                return 1; // accepted method id, but EC stayed in original mode
+            std::memcpy(mode, d, static_cast<std::size_t>(n));
+            return 1;
+        };
+        i.get = [this](unsigned char* out) {
+            ++get_calls;
+            if (get_returns_zero)
+                return 0;
+            std::memcpy(out, mode, 4);
+            return 1;
+        };
+        return i;
+    }
+};
+
+void test_dchu_fan_mode_handoff_state_machine() {
+    {
+        // Getter missing: Custom must never be entered, no dangerous write.
+        FakeDchuStore store;
+        cfc::DchuFanMode::Io io;
+        io.set = [&](unsigned char*, int) {
+            ++store.set_calls;
+            return 1;
+        };
+        cfc::DchuFanMode mode(io);
+        check(!mode.capture_original() && !mode.original_saved() &&
+                  mode.last_error().find("GetDCHU") != std::string::npos,
+              "P1-4: missing GetDCHU_Data_Buffer cannot capture the original FanMode");
+        const auto res = mode.enter_custom();
+        check(res == cfc::DchuFanMode::EnterResult::NotAllowed && store.set_calls == 0 &&
+                  !mode.write_attempted(),
+              "P1-4: without a saved original mode Custom is never entered");
+        check(!mode.restore_original() && !mode.restored() &&
+                  mode.last_error().find("未捕获") != std::string::npos && store.set_calls == 0,
+              "P1-4: restore without a saved mode fails loudly and writes nothing");
+    }
+    {
+        // Get returns 0: same refusal.
+        FakeDchuStore store;
+        store.get_returns_zero = true;
+        cfc::DchuFanMode mode(store.io());
+        check(!mode.capture_original() && !mode.original_saved(),
+              "P1-4: GetDCHU_Data_Buffer returning 0 means the original mode is unknown");
+        check(mode.enter_custom() == cfc::DchuFanMode::EnterResult::NotAllowed &&
+                  store.set_calls == 0,
+              "P1-4: read failure also blocks the Custom switch");
+    }
+    {
+        // Normal takeover and restore: distinct state flags, restore verified.
+        FakeDchuStore store;
+        cfc::DchuFanMode mode(store.io());
+        check(mode.capture_original() && mode.original_saved() && !mode.write_attempted() &&
+                  mode.saved_mode()[0] == 2,
+              "P1-4: original FanMode is captured before takeover");
+        check(mode.enter_custom() == cfc::DchuFanMode::EnterResult::Confirmed &&
+                  store.mode[0] == 6 && mode.custom_confirmed() && mode.write_attempted() &&
+                  mode.needs_restore() && !mode.restored(),
+              "P1-4: Custom write is confirmed by readback and tracked separately from 'saved'");
+        const int sets_after_enter = store.set_calls;
+        check(mode.restore_original() && store.mode[0] == 2 && mode.restored() &&
+                  !mode.custom_confirmed() && !mode.needs_restore(),
+              "P1-4: normal restore writes the captured original mode and verifies the readback");
+        check(store.set_calls == sets_after_enter + 1 && mode.restore_original() &&
+                  store.set_calls == sets_after_enter + 1,
+              "P1-4: a repeated restore after a confirmed restore issues no extra write");
+    }
+    {
+        // Custom write issued but readback still shows the old mode: the
+        // attempted flag must force a rollback with the saved mode.
+        FakeDchuStore store;
+        store.set_ignored = true;
+        cfc::DchuFanMode mode(store.io());
+        check(mode.capture_original(), "P1-4 rollback: original FanMode captured");
+        const auto res = mode.enter_custom();
+        check(res == cfc::DchuFanMode::EnterResult::ReadbackFailed && mode.write_attempted() &&
+                  mode.needs_restore() && !mode.custom_confirmed() && !mode.restored() &&
+                  mode.last_error().find("not confirmed") != std::string::npos,
+              "P1-4: a failed Custom readback still records the attempted write and needs restore");
+        store.set_ignored = false;
+        check(mode.restore_on_release() && store.last_set.size() == 4 &&
+                  store.last_set[0] == 2 && store.mode[0] == 2 && mode.restored() &&
+                  !mode.needs_restore(),
+              "P1-4: rollback after a failed Custom readback restores the real saved mode");
+        const int sets_after_release = store.set_calls;
+        check(mode.restore_on_release() && store.set_calls == sets_after_release,
+              "P1-4: repeated release does not repeat the restore write");
+    }
+    {
+        // Restore write/readback fails: flag stays dirty, diagnostics kept,
+        // and the release path attempts the dangerous write at most once.
+        FakeDchuStore store;
+        cfc::DchuFanMode mode(store.io());
+        check(mode.capture_original() &&
+                  mode.enter_custom() == cfc::DchuFanMode::EnterResult::Confirmed,
+              "P1-4 restore-fail: takeover confirmed first");
+        store.get_returns_zero = true; // readback cannot confirm the restore
+        const bool ok = mode.restore_original();
+        check(!ok && !mode.restored() && mode.needs_restore() &&
+                  mode.last_error().find("restore failed") != std::string::npos &&
+                  mode.last_error().find("want 2,0,0,1") != std::string::npos,
+              "P1-4: failed restore write/readback keeps needs_restore and diagnostic detail");
+        const int sets_before_release = store.set_calls;
+        const bool first_release = mode.restore_on_release();
+        const int sets_after_first_release = store.set_calls;
+        const bool second_release = mode.restore_on_release();
+        check(!first_release && !second_release &&
+                  sets_after_first_release == sets_before_release + 1 &&
+                  store.set_calls == sets_after_first_release,
+              "P1-4: repeated release attempts the restore write at most once");
+    }
+}
+
+// ---- P1-2: WMI init state machine (retry / close / resource release) -------
+
+struct FakeWmiNative {
+    std::mutex mu;
+    int load_calls = 0;
+    int free_calls = 0;
+    int symbol_calls = 0;
+    int open_calls = 0;
+    int close_calls = 0;
+    int exec_calls = 0;
+    bool fail_load = false;
+    bool miss_exec_symbol = false;
+    ULONG open_rc = 0; // ERROR_SUCCESS
+    void* live_lib = nullptr;
+    void* live_block = nullptr;
+    int active_native_calls = 0;
+    bool overlap_seen = false;
+    bool close_during_exec = false;
+    int exec_delay_ms = 0;
+
+    static FakeWmiNative*& current() {
+        static FakeWmiNative* p = nullptr;
+        return p;
+    }
+
+    void reset() {
+        std::lock_guard lock(mu);
+        load_calls = free_calls = symbol_calls = open_calls = close_calls = exec_calls = 0;
+        fail_load = miss_exec_symbol = false;
+        open_rc = 0;
+        live_lib = nullptr;
+        live_block = nullptr;
+        active_native_calls = 0;
+        overlap_seen = false;
+        close_during_exec = false;
+        exec_delay_ms = 0;
+    }
+};
+
+// Stable fake handles (never dereferenced).
+int g_fake_wmi_lib_token = 1;
+int g_fake_wmi_block_token = 2;
+
+template <class Fn>
+void* test_fn_to_void(Fn fn) {
+    void* p = nullptr;
+    static_assert(sizeof(p) == sizeof(fn));
+    std::memcpy(&p, &fn, sizeof(p));
+    return p;
+}
+
+void* fake_wmi_load_library(const wchar_t*) {
+    FakeWmiNative* f = FakeWmiNative::current();
+    if (!f)
+        return nullptr;
+    std::lock_guard lock(f->mu);
+    ++f->load_calls;
+    if (f->fail_load)
+        return nullptr;
+    f->live_lib = &g_fake_wmi_lib_token;
+    return f->live_lib;
+}
+
+ULONG WINAPI fake_wmi_open_block(GUID*, ULONG, PVOID* out) {
+    FakeWmiNative* f = FakeWmiNative::current();
+    if (!f || !out)
+        return 5;
+    std::lock_guard lock(f->mu);
+    ++f->open_calls;
+    if (f->active_native_calls != 0)
+        f->overlap_seen = true;
+    if (f->open_rc != 0)
+        return f->open_rc;
+    f->live_block = &g_fake_wmi_block_token;
+    *out = f->live_block;
+    return 0;
+}
+
+ULONG WINAPI fake_wmi_exec_method(PVOID, LPCWSTR, ULONG method, ULONG, PVOID, PULONG out_size,
+                                  PVOID out_buf) {
+    FakeWmiNative* f = FakeWmiNative::current();
+    if (!f)
+        return 1;
+    int delay = 0;
+    {
+        std::lock_guard lock(f->mu);
+        ++f->exec_calls;
+        if (f->active_native_calls != 0)
+            f->overlap_seen = true;
+        ++f->active_native_calls;
+        delay = f->exec_delay_ms;
+    }
+    if (delay > 0)
+        std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+    if (out_buf && out_size) {
+        auto* bytes = static_cast<unsigned char*>(out_buf);
+        if (method == 0x63 || method == 0x64) {
+            const unsigned value = 40u | (45u << 8) | (45u << 16);
+            std::memcpy(bytes, &value, 4);
+            *out_size = 4;
+        } else if (method == 0x68 || method == 0x69) {
+            std::memset(bytes, 0, 4);
+            *out_size = 4;
+        } else if (method == 0x0C) {
+            std::memset(bytes, 0, 16);
+            *out_size = 16;
+        }
+    }
+    {
+        std::lock_guard lock(f->mu);
+        --f->active_native_calls;
+    }
+    return 0;
+}
+
+ULONG WINAPI fake_wmi_close_block(PVOID block) {
+    FakeWmiNative* f = FakeWmiNative::current();
+    if (!f)
+        return 0;
+    std::lock_guard lock(f->mu);
+    ++f->close_calls;
+    if (f->active_native_calls != 0)
+        f->close_during_exec = true;
+    if (f->live_block == block)
+        f->live_block = nullptr;
+    return 0;
+}
+
+void fake_wmi_free_library(void* lib) {
+    FakeWmiNative* f = FakeWmiNative::current();
+    if (!f)
+        return;
+    std::lock_guard lock(f->mu);
+    ++f->free_calls;
+    if (f->active_native_calls != 0)
+        f->close_during_exec = true;
+    if (f->live_lib == lib)
+        f->live_lib = nullptr;
+}
+
+void* fake_wmi_symbol(void* lib, const char* name) {
+    FakeWmiNative* f = FakeWmiNative::current();
+    if (!f || !lib || !name)
+        return nullptr;
+    std::lock_guard lock(f->mu);
+    ++f->symbol_calls;
+    if (f->active_native_calls != 0)
+        f->overlap_seen = true;
+    if (std::strcmp(name, "WmiOpenBlock") == 0)
+        return test_fn_to_void(&fake_wmi_open_block);
+    if (std::strcmp(name, "WmiExecuteMethodW") == 0)
+        return f->miss_exec_symbol ? nullptr : test_fn_to_void(&fake_wmi_exec_method);
+    if (std::strcmp(name, "WmiCloseBlock") == 0)
+        return test_fn_to_void(&fake_wmi_close_block);
+    return nullptr;
+}
+
+void install_fake_wmi_native() {
+    cfc::wmi::NativeHooks hooks;
+    hooks.load_library = &fake_wmi_load_library;
+    hooks.symbol = &fake_wmi_symbol;
+    hooks.free_library = &fake_wmi_free_library;
+    cfc::wmi::set_native_hooks_for_testing(hooks);
+}
+
+void uninstall_fake_wmi_native() {
+    cfc::wmi::close();
+    cfc::wmi::set_native_hooks_for_testing({});
+    FakeWmiNative::current() = nullptr;
+}
+
+void test_wmi_init_failure_is_retryable_and_releases_resources() {
+    uninstall_fake_wmi_native();
+    FakeWmiNative native;
+    FakeWmiNative::current() = &native;
+    install_fake_wmi_native();
+    std::string err;
+
+    // 1) Retryable failure: WmiOpenBlock returns an error after LoadLibrary.
+    native.open_rc = 5;
+    check(!cfc::wmi::open(&err) && err.find("WmiOpenBlock") != std::string::npos &&
+              native.open_calls == 1,
+          "P1-2: first WmiOpenBlock failure is reported");
+    check(native.free_calls == 1 && native.live_lib == nullptr && native.live_block == nullptr &&
+              native.close_calls == 0,
+          "P1-2: partial init releases the loaded library after WmiOpenBlock failure");
+    // 2) Retry inside the backoff window returns the cached error without
+    //    calling WmiOpenBlock again (no high-frequency reinit).
+    err.clear();
+    check(!cfc::wmi::open(&err) && native.open_calls == 1 &&
+              err.find("WmiOpenBlock") != std::string::npos && !cfc::wmi::available(),
+          "P1-2: retry inside the backoff window returns the cached error, no duplicate init");
+    // 3) Reload/close resets the cached failure; recovered environment succeeds.
+    cfc::wmi::close();
+    native.open_rc = 0;
+    err.clear();
+    check(cfc::wmi::open(&err) && err.empty() && native.open_calls == 2 &&
+              native.live_block != nullptr && cfc::wmi::available(),
+          "P1-2: after close() the previously failing WMI init retries and succeeds");
+    cfc::wmi::FanInfo info;
+    check(cfc::wmi::read_fan_info(1, &info) && info.duty == 40 && native.exec_calls >= 1,
+          "P1-2: the recovered session executes WMI methods through the fresh block");
+    cfc::wmi::close();
+    check(native.close_calls == 1 && native.free_calls == 2 && native.live_block == nullptr &&
+              native.live_lib == nullptr && !cfc::wmi::available(),
+          "P1-2: close() closes the block and unloads the library before the next probe");
+
+    // 4) Fatal failure (missing export): no WmiOpenBlock call and the loaded
+    //    library is released; close() still allows a later re-probe.
+    native.reset();
+    native.miss_exec_symbol = true;
+    err.clear();
+    check(!cfc::wmi::open(&err) && err.find("缺少 WMI 入口") != std::string::npos &&
+              native.open_calls == 0 && native.free_calls == 1 && native.live_lib == nullptr,
+          "P1-2: missing advapi32 export fails fatally and releases the library");
+    err.clear();
+    check(!cfc::wmi::open(&err) && native.load_calls == 1,
+          "P1-2: fatal init failure is not retried automatically");
+    cfc::wmi::close();
+    native.miss_exec_symbol = false;
+    err.clear();
+    check(cfc::wmi::open(&err) && native.open_calls == 1 && native.live_block != nullptr,
+          "P1-2: close() also resets a fatal init failure for a fresh probe");
+
+    // 5) close() while a native WMI call is in flight waits for it instead of
+    //    freeing the block/library under the running call.
+    cfc::wmi::close(); // release the block left open by case 4 before resetting counters
+    native.reset();
+    native.exec_delay_ms = 50;
+    err.clear();
+    check(cfc::wmi::open(&err), "P1-2: reopen before overlap check");
+    cfc::wmi::FanInfo overlap_info;
+    std::thread reader([&] { cfc::wmi::read_fan_info(1, &overlap_info); });
+    std::this_thread::sleep_for(5ms);
+    cfc::wmi::close();
+    reader.join();
+    check(native.exec_calls >= 1 && !native.overlap_seen && !native.close_during_exec &&
+              native.close_calls == 1,
+          "P1-2: close() waits for an in-flight native WMI call; no unload or handle free overlaps it");
+
+    // 6) Concurrent open/close/read callers are serialized into the single
+    //    supervisor worker: no overlapping native calls, no lost handle.
+    native.reset();
+    native.exec_delay_ms = 0;
+    cfc::wmi::close();
+    std::atomic<bool> stop{false};
+    std::atomic<int> bad_opens{0};
+    std::thread t1([&] {
+        for (int i = 0; i < 120; ++i) {
+            std::string e;
+            if (!cfc::wmi::open(&e) || !e.empty())
+                ++bad_opens;
+            cfc::wmi::FanInfo fi;
+            cfc::wmi::read_fan_info(1, &fi);
+        }
+    });
+    std::thread t2([&] {
+        for (int i = 0; i < 120; ++i)
+            cfc::wmi::close();
+    });
+    t1.join();
+    t2.join();
+    check(bad_opens.load() == 0 && !native.overlap_seen && !native.close_during_exec,
+          "P1-2: concurrent open/close/read callers never overlap native calls or use freed handles");
+    cfc::wmi::close();
+
+    // 7) auto backend: after the first WMI failure fell back to PawnIO, the
+    //    next make_real_ec("auto") (Reload) re-probes WMI and can select it.
+    native.reset();
+    native.open_rc = 5;
+    {
+        auto fallback = cfc::make_real_ec("auto"); // not initialised: leaves PawnIO untouched
+        check(fallback && std::string(fallback->backend()) != "WMI",
+              "P1-2 auto: a failing WMI probe falls back to the PawnIO backend");
+    }
+    native.open_rc = 0;
+    {
+        auto second = cfc::make_real_ec("auto");
+        std::string init_err;
+        const bool ok = second && second->init(&init_err);
+        check(ok && std::string(second->backend()) == "WMI",
+              "P1-2 auto: the next Reload re-probes WMI after a fallback and selects it when recovered");
+        if (second)
+            second.reset();
+    }
+    uninstall_fake_wmi_native();
+}
+
 class FaultReasonEc final : public cfc::IEc {
 public:
     bool init(std::string*) override { return true; }
@@ -3162,6 +4142,656 @@ public:
 
 // Control must publish the backend's own fault reason in Snapshot so the UI
 // does not label every EC latch as "EC 底层操作超时".
+// ---- P1-3: MSR critical / auxiliary channel isolation ----------------------
+
+struct FakeMsrState {
+    std::mutex mu;
+    std::condition_variable cv;
+    int next_handle = 0;
+    int critical_handle = 0;
+    int aux_handle = 0;
+    std::atomic<int> open_calls{0};
+    std::atomic<int> close_calls{0};
+    std::atomic<int> read_calls{0};
+    std::atomic<int> critical_reads{0};
+    std::atomic<int> aux_reads{0};
+    std::atomic<int> active_critical{0};
+    std::atomic<int> max_active_critical{0};
+    std::atomic<bool> fail_aux_open{false};
+    std::atomic<bool> block_all_aux_reads{false};
+    std::atomic<int> blocked_handle{0};
+    std::atomic<bool> release_blocked{false};
+    std::atomic<bool> fail_core_reads{false};
+    std::atomic<int> pkg_margin{40};  // 100 - 40 = 60 C
+    std::atomic<int> core_margin{45}; // 100 - 45 = 55 C
+    std::atomic<int> core_read_delay_us{0};
+};
+
+void install_fake_msr(const std::shared_ptr<FakeMsrState>& st) {
+    cfc::msr::set_test_hooks(cfc::msr::TestHooks{
+        [st](void** out) -> long {
+            std::lock_guard lk(st->mu);
+            st->open_calls.fetch_add(1);
+            if (st->fail_aux_open.load() && st->critical_handle != 0)
+                return -1;
+            const int id = ++st->next_handle;
+            if (st->critical_handle == 0)
+                st->critical_handle = id;
+            else if (st->aux_handle == 0)
+                st->aux_handle = id;
+            *out = reinterpret_cast<void*>(static_cast<std::intptr_t>(id));
+            return 0;
+        },
+        [st](void* h, std::uint32_t index, std::uint64_t* value) -> long {
+            const int id = static_cast<int>(reinterpret_cast<std::intptr_t>(h));
+            const bool critical = id == st->critical_handle;
+            st->read_calls.fetch_add(1);
+            if (critical) {
+                st->critical_reads.fetch_add(1);
+                const int now = st->active_critical.fetch_add(1) + 1;
+                int prev = st->max_active_critical.load();
+                while (now > prev && !st->max_active_critical.compare_exchange_weak(prev, now)) {
+                }
+            } else {
+                st->aux_reads.fetch_add(1);
+            }
+            if (!critical && (st->block_all_aux_reads.load() ||
+                              id == st->blocked_handle.load())) {
+                std::unique_lock lk(st->mu);
+                st->cv.wait(lk, [&] { return st->release_blocked.load(); });
+            }
+            const int delay = st->core_read_delay_us.load();
+            if (index == 0x19C && delay > 0) {
+                const auto until =
+                    std::chrono::steady_clock::now() + std::chrono::microseconds(delay);
+                while (std::chrono::steady_clock::now() < until) {
+                }
+            }
+            if (critical)
+                st->active_critical.fetch_sub(1);
+            if (index == 0x19C && st->fail_core_reads.load())
+                return -1;
+            std::uint64_t v = 0;
+            switch (index) {
+            case 0x606:
+                v = static_cast<std::uint64_t>(14) << 8; // 1 / 2^14 J per tick
+                break;
+            case 0x611:
+                v = 0x100000;
+                break;
+            case 0x1A2:
+                v = static_cast<std::uint64_t>(100) << 16; // TjMax 100 C
+                break;
+            case 0x1B1:
+                v = (1ULL << 31) |
+                    (static_cast<std::uint64_t>(st->pkg_margin.load()) << 16);
+                break;
+            case 0x19C:
+                v = (1ULL << 31) |
+                    (static_cast<std::uint64_t>(st->core_margin.load()) << 16);
+                break;
+            default:
+                return -1;
+            }
+            *value = v;
+            return 0;
+        },
+        [st](void*) -> long {
+            st->close_calls.fetch_add(1);
+            return 0;
+        },
+    });
+}
+
+void test_msr_channels_isolate_blocked_aux_and_serialize_critical() {
+    auto st = std::make_shared<FakeMsrState>();
+    install_fake_msr(st);
+    {
+        cfc::msr::Session session;
+        std::string err;
+        check(session.init(&err), "P1-3 msr session init opens the critical channel");
+        check(st->open_calls.load() == 1 && st->critical_handle != 0 &&
+                  st->aux_handle == 0,
+              "P1-3 auxiliary MSR channel is opened lazily, not at init");
+        std::uint64_t v = 0;
+        check(session.read(0x1B1, &v) && ((v >> 16) & 0x7F) == 40,
+              "P1-3 critical MSR channel reads the package temperature");
+
+        // A non-critical call that never returns must only hold the auxiliary
+        // channel's own lock; the critical temperature read stays responsive.
+        st->block_all_aux_reads.store(true);
+        std::thread aux_thread([&] {
+            std::uint64_t aux_v = 0;
+            session.read_aux(0x611, &aux_v);
+        });
+        const bool entered = wait_until([&] { return st->aux_reads.load() >= 1; }, 800ms);
+        check(entered && st->open_calls.load() == 2 && st->aux_handle != 0 &&
+                  st->aux_handle != st->critical_handle,
+              "P1-3 aux channel uses its own PawnIO handle distinct from critical");
+        const auto started = Clock::now();
+        std::uint64_t pkg = 0;
+        const bool crit_ok = session.read(0x1B1, &pkg);
+        const auto elapsed =
+            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started);
+        check(crit_ok && ((pkg >> 16) & 0x7F) == 40 && elapsed < 200ms,
+              "P1-3 critical MSR read completes while auxiliary MSR call is blocked");
+        st->release_blocked.store(true);
+        st->cv.notify_all();
+        aux_thread.join();
+        st->release_blocked.store(false);
+        st->block_all_aux_reads.store(false);
+        std::uint64_t after = 0;
+        check(session.read_aux(0x611, &after) && after == 0x100000,
+              "P1-3 auxiliary channel resumes after the blocked call returns");
+
+        // The channel lock is retained: concurrent critical reads serialize.
+        st->core_read_delay_us.store(150);
+        std::vector<std::thread> readers;
+        for (int t = 0; t < 2; ++t) {
+            readers.emplace_back([&] {
+                for (int i = 0; i < 8; ++i) {
+                    std::uint64_t core = 0;
+                    session.read(0x19C, &core);
+                }
+            });
+        }
+        for (auto& th : readers)
+            th.join();
+        st->core_read_delay_us.store(0);
+        check(st->max_active_critical.load() == 1,
+              "P1-3 critical MSR channel keeps a per-channel lock (no concurrent native calls)");
+    }
+    check(st->close_calls.load() >= 2,
+          "P1-3 session destruction closes both channel handles");
+
+    // Aux open failure is cached per session and never disables the critical
+    // channel; a new session (Reload) retries.
+    const auto reset_fake_channels = [&] {
+        std::lock_guard lk(st->mu);
+        st->critical_handle = 0;
+        st->aux_handle = 0;
+    };
+    reset_fake_channels();
+    st->fail_aux_open.store(true);
+    {
+        cfc::msr::Session failed_aux;
+        std::string err;
+        const int opens_base = st->open_calls.load();
+        check(failed_aux.init(&err) && st->open_calls.load() == opens_base + 1,
+              "P1-3 critical init succeeds while aux open will fail");
+        std::uint64_t v = 0;
+        const bool first = failed_aux.read_aux(0x611, &v);
+        const int opens_after_first = st->open_calls.load();
+        const bool second = failed_aux.read_aux(0x611, &v);
+        check(!first && !second && failed_aux.aux_unavailable() &&
+                  opens_after_first == opens_base + 2 &&
+                  st->open_calls.load() == opens_after_first,
+              "P1-3 aux open failure is reported and cached without repeated open attempts");
+        check(failed_aux.read(0x1B1, &v),
+              "P1-3 critical channel still works after aux open failure");
+    }
+    reset_fake_channels();
+    st->fail_aux_open.store(false);
+    {
+        cfc::msr::Session fresh;
+        std::string err;
+        std::uint64_t v = 0;
+        check(fresh.init(&err) && fresh.read_aux(0x611, &v) && v == 0x100000,
+              "P1-3 a fresh session (Reload) retries the auxiliary channel");
+    }
+    cfc::msr::set_test_hooks({});
+}
+
+void test_msr_timed_sensors_stuck_aux_and_reload_isolation() {
+    auto st = std::make_shared<FakeMsrState>();
+    install_fake_msr(st);
+    cfc::sensors_test::set_test_topology({8});
+    cfc::sensors_test::set_disable_gpu_detection_for_test(true);
+
+    auto old_timed = cfc::make_timed_sensors(cfc::make_real_sensors("auto", "pawnio"),
+                                             std::chrono::milliseconds(150), false);
+    std::string err;
+    check(old_timed->open(&err) && old_timed->temp_source_name() == "MSR",
+          "P1-3 real sensors open through fake PawnIO channels");
+    check(st->critical_handle != 0 && st->aux_handle != 0 && st->aux_reads.load() > 0,
+          "P1-3 debug metadata at open runs on the auxiliary MSR channel");
+    const int old_aux = st->aux_handle;
+
+    const auto first = old_timed->cpu_temp_c();
+    check(first && *first == 60, "P1-3 auto CPU temperature reads max(package, core)");
+
+    // Hang the old auxiliary channel (energy display) permanently.
+    st->blocked_handle.store(old_aux);
+    const auto energy_started = Clock::now();
+    const auto energy = old_timed->cpu_energy_uj();
+    const auto energy_elapsed =
+        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - energy_started);
+    check(!energy && energy_elapsed >= std::chrono::milliseconds(100) &&
+              energy_elapsed < std::chrono::milliseconds(1000),
+          "P1-3 a stuck aux MSR call times out as display-only energy");
+    check(st->aux_reads.load() > 0 && !old_timed->unresponsive(),
+          "P1-3 aux timeout does not mark the core temperature channel unresponsive");
+
+    const auto core_started = Clock::now();
+    const auto second = old_timed->cpu_temp_c();
+    const auto core_elapsed =
+        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - core_started);
+    const auto core_elapsed_us =
+        std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - core_started).count();
+    std::printf("[perf] msr_critical_temp_while_aux_blocked_us=%lld aux_timeout_ms=%lld\n",
+                static_cast<long long>(core_elapsed_us),
+                static_cast<long long>(energy_elapsed.count()));
+    check(second && *second == 60 && core_elapsed < std::chrono::milliseconds(200),
+          "P1-3 core temperature still reads promptly while old aux call is stuck");
+
+    // Reload: a fresh sensors object gets fresh MSR handles while the old
+    // stuck worker still holds the old auxiliary handle.
+    auto fresh_timed = cfc::make_timed_sensors(cfc::make_real_sensors("auto", "pawnio"),
+                                               std::chrono::milliseconds(150), false);
+    std::string fresh_err;
+    check(fresh_timed->open(&fresh_err) && st->critical_handle != 0 &&
+              fresh_timed->cpu_temp_c().value_or(-1) == 60,
+          "P1-3 fresh session after Reload reads core temperature while old aux call is stuck");
+    const auto fresh_energy = fresh_timed->cpu_energy_uj();
+    check(fresh_energy.has_value(),
+          "P1-3 fresh session auxiliary channel works independently of the stuck old one");
+
+    st->release_blocked.store(true);
+    st->cv.notify_all();
+    fresh_timed.reset();
+    old_timed.reset();
+    const bool handles_closed =
+        wait_until([&] { return st->close_calls.load() >= 4; }, 2500ms);
+    check(handles_closed,
+          "P1-3 old and fresh Session handles are released after the stuck call returns");
+    cfc::sensors_test::set_disable_gpu_detection_for_test(false);
+    cfc::sensors_test::clear_test_topology();
+    cfc::msr::set_test_hooks({});
+}
+
+// ---- P2-3: CPU auto hottest-core scan cache --------------------------------
+
+void test_cpu_auto_core_scan_cache_and_hot_refresh() {
+    auto st = std::make_shared<FakeMsrState>();
+    install_fake_msr(st);
+    cfc::sensors_test::set_test_topology({8});
+    cfc::sensors_test::set_core_scan_ttl(std::chrono::milliseconds(200));
+    cfc::sensors_test::set_disable_gpu_detection_for_test(true);
+    {
+        auto sensors = cfc::make_real_sensors("auto", "pawnio");
+        std::string err;
+        check(sensors->open(&err), "P2-3 auto sensors open with fake MSR");
+        st->critical_reads.store(0);
+
+        // 1) First sample: package + full 8-core scan.
+        const auto t1 = sensors->cpu_temp_c();
+        check(t1 && *t1 == 60 && st->critical_reads.load() == 9,
+              "P2-3 first auto sample scans package plus every logical CPU");
+
+        // 2) Within TTL and cool: package only, cached core reused.
+        st->core_margin.store(30); // 70 C, would win if rescanned
+        const auto t2 = sensors->cpu_temp_c();
+        check(t2 && *t2 == 60 && st->critical_reads.load() == 10,
+              "P2-3 cool sample within TTL reads only the package MSR (core scan cached)");
+
+        // 3) TTL expiry: full rescan observes the raised core temperature.
+        std::this_thread::sleep_for(std::chrono::milliseconds(240));
+        const auto t3 = sensors->cpu_temp_c();
+        check(t3 && *t3 == 70 && st->critical_reads.load() == 19,
+              "P2-3 expired TTL forces a fresh full core scan");
+        const auto t4 = sensors->cpu_temp_c();
+        check(t4 && *t4 == 70 && st->critical_reads.load() == 20,
+              "P2-3 fresh cool core result is cached again");
+
+        // 4) Cached hot core (>= 80 C) forces a full scan on every sample.
+        st->core_margin.store(20); // 80 C
+        std::this_thread::sleep_for(std::chrono::milliseconds(240));
+        const auto t5 = sensors->cpu_temp_c();
+        check(t5 && *t5 == 80 && st->critical_reads.load() == 29,
+              "P2-3 hot core value is observed on the first rescan");
+        const auto t6 = sensors->cpu_temp_c();
+        check(t6 && *t6 == 80 && st->critical_reads.load() == 38,
+              "P2-3 a cached hot core is never reused: every sample rescans");
+
+        // 5) Hot package also forces a full scan even with a cool cached core.
+        st->core_margin.store(45);  // 55 C
+        st->pkg_margin.store(15);   // 85 C
+        std::this_thread::sleep_for(std::chrono::milliseconds(240));
+        const auto t7 = sensors->cpu_temp_c();
+        check(t7 && *t7 == 85 && st->critical_reads.load() == 47,
+              "P2-3 hot package sample performs a fresh core scan");
+        const auto t8 = sensors->cpu_temp_c();
+        check(t8 && *t8 == 85 && st->critical_reads.load() == 56,
+              "P2-3 hot package keeps refreshing every sample without waiting for TTL");
+
+        // 6) Cool down; expired scan fails -> package only, never a stale core.
+        st->pkg_margin.store(40);  // 60 C
+        st->core_margin.store(35); // 65 C
+        const auto t9 = sensors->cpu_temp_c();
+        const int reads_after_t9 = st->critical_reads.load();
+        check(t9 && *t9 == 60 && reads_after_t9 == 57,
+              "P2-3 cooled sample within TTL uses cached cool core again");
+        st->fail_core_reads.store(true);
+        st->pkg_margin.store(38); // 62 C
+        std::this_thread::sleep_for(std::chrono::milliseconds(240));
+        const auto t10 = sensors->cpu_temp_c();
+        check(t10 && *t10 == 62 && st->critical_reads.load() == 66,
+              "P2-3 failed core refresh after TTL falls back to package only (no stale core)");
+        st->fail_core_reads.store(false);
+        st->core_margin.store(25); // 75 C
+        const auto t11 = sensors->cpu_temp_c();
+        check(t11 && *t11 == 75 && st->critical_reads.load() == 75,
+              "P2-3 core scan recovers after a failed refresh");
+    }
+    cfc::sensors_test::set_core_scan_ttl(std::chrono::milliseconds(0));
+    cfc::sensors_test::set_disable_gpu_detection_for_test(false);
+    cfc::sensors_test::clear_test_topology();
+    cfc::msr::set_test_hooks({});
+}
+
+void test_cpu_auto_core_scan_scale_by_logical_processors() {
+    cfc::sensors_test::set_disable_gpu_detection_for_test(true);
+    const std::vector<std::vector<std::uint32_t>> topologies = {
+        {4}, {8}, {16}, {24}, {32}, {32, 16}};
+    bool all_counts_ok = true;
+    for (const auto& topo : topologies) {
+        auto st = std::make_shared<FakeMsrState>();
+        install_fake_msr(st);
+        cfc::sensors_test::set_test_topology(topo);
+        cfc::sensors_test::set_core_scan_ttl(std::chrono::milliseconds(5000));
+        st->core_read_delay_us.store(200); // simulated per-MSR native cost
+        auto sensors = cfc::make_real_sensors("auto", "pawnio");
+        std::string err;
+        if (!sensors->open(&err)) {
+            all_counts_ok = false;
+            continue;
+        }
+        std::uint32_t logical = 0;
+        for (auto n : topo)
+            logical += n;
+        st->critical_reads.store(0);
+        const auto full_start = Clock::now();
+        const auto full_t = sensors->cpu_temp_c();
+        const auto full_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                 Clock::now() - full_start)
+                                 .count();
+        const int full_reads = st->critical_reads.load();
+        const auto cached_start = Clock::now();
+        const auto cached_t = sensors->cpu_temp_c();
+        const auto cached_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                   Clock::now() - cached_start)
+                                   .count();
+        const int cached_reads = st->critical_reads.load() - full_reads;
+        std::printf("[perf] logical=%u full_scan=%lldus cached=%lldus msr_reads_full=%d "
+                    "msr_reads_cached=%d\n",
+                    logical, static_cast<long long>(full_us), static_cast<long long>(cached_us),
+                    full_reads, cached_reads);
+        if (!full_t || !cached_t || full_reads != static_cast<int>(logical) + 1 ||
+            cached_reads != 1 || cached_us >= full_us) {
+            all_counts_ok = false;
+        }
+        sensors.reset();
+        cfc::msr::set_test_hooks({});
+        cfc::sensors_test::clear_test_topology();
+    }
+    check(all_counts_ok,
+          "P2-3 full scan reads 1 MSR per logical CPU + package; cached sample reads 1 MSR");
+    cfc::sensors_test::set_disable_gpu_detection_for_test(false);
+}
+
+// ---- P2-1: first start takes an immediate sample ---------------------------
+
+void test_first_start_samples_immediately_and_start_is_idempotent() {
+    const auto cfg = make_config(200);
+    auto curves = cfc::default_curves();
+    curves.interval_sec = 10; // a full interval wait would be 10 s
+    curves.show_rpm = false;
+    curves.show_power = false;
+    FakeEc ec;
+    FakeSensors sensors;
+    sensors.cpu_temp = 40;
+    cfc::Control control(cfg, ec, sensors, &curves);
+    std::string err;
+    check(control.probe(&err), "P2-1 probe succeeds before first start");
+    sensors.cpu_temp = 65;
+    const int before_start = sensors.cpu_reads.load();
+
+    const auto started = Clock::now();
+    control.start(true);
+    const auto start_elapsed =
+        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started);
+    const bool sampled = wait_until(
+        [&] { return control.snapshot().fans[0].temp == 65; }, 900ms);
+    const auto sample_elapsed =
+        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started);
+    std::printf("[perf] p21_first_sample_ms=%lld interval_sec=10 start_call_ms=%lld\n",
+                static_cast<long long>(sample_elapsed.count()),
+                static_cast<long long>(start_elapsed.count()));
+    check(started.time_since_epoch().count() != 0 && start_elapsed < std::chrono::milliseconds(100) &&
+              sampled && sample_elapsed < std::chrono::milliseconds(900),
+          "P2-1 first start publishes a valid sample immediately, without the 10 s interval");
+    check(sensors.cpu_reads.load() == before_start + 1,
+          "P2-1 first start performs exactly one immediate sampler read");
+
+    // Repeated start() calls must not create duplicate worker sets.
+    control.start(true);
+    control.start(true);
+    std::this_thread::sleep_for(150ms);
+    check(sensors.cpu_reads.load() == before_start + 1,
+          "P2-1 repeated start() is idempotent and creates no duplicate sampler task");
+
+    control.stop();
+    const int before_restart = sensors.cpu_reads.load();
+    control.start(true);
+    const bool restarted = wait_until(
+        [&] { return sensors.cpu_reads.load() >= before_restart + 1; }, 900ms);
+    std::this_thread::sleep_for(60ms);
+    check(restarted && control.snapshot().fans[0].temp == 65 &&
+              sensors.cpu_reads.load() == before_restart + 1,
+          "P2-1 start() after stop() (hot update path) works and creates one sampler");
+    control.stop();
+}
+
+void test_first_start_failure_enters_safe_fault_policy() {
+    const auto cfg = make_config(200);
+    auto curves = cfc::default_curves();
+    curves.interval_sec = 1;
+    curves.show_rpm = false;
+    curves.show_power = false;
+    FakeEc ec;
+    FakeSensors sensors;
+    sensors.cpu_temp = 60;
+    cfc::Control control(cfg, ec, sensors, &curves);
+    std::string err;
+    check(control.probe(&err), "P2-1 probe succeeds before failing immediate sample");
+    sensors.cpu_temp_fail = true;
+    const int before = sensors.cpu_reads.load();
+    control.start(true);
+    const bool first_failed = wait_until(
+        [&] { return sensors.cpu_reads.load() >= before + 1; }, 800ms);
+    std::this_thread::sleep_for(80ms);
+    const auto after_one = control.snapshot();
+    check(first_failed && !after_one.cpu_temp_fault && after_one.fans[0].temp == 60,
+          "P2-1 failed immediate sample keeps the fresh probe() temperature during the grace window");
+    const bool faulted = wait_until(
+        [&] { return control.snapshot().cpu_temp_fault; }, 3500ms);
+    const bool auto_returned = wait_until(
+        [&] { return ec.is_auto(1) && ec.is_auto(2); }, 1200ms);
+    check(faulted && auto_returned && !control.snapshot().auto_restore_failed,
+          "P2-1 sustained immediate-sample failure reaches the sensor fault policy and hands fans to EC auto");
+    control.stop();
+}
+
+class SlowFirstSampleSensors final : public cfc::ISensors {
+public:
+    bool open(std::string*) override { return true; }
+    std::optional<int> cpu_temp_c() override {
+        const int n = calls.fetch_add(1) + 1;
+        if (n == 1)
+            return 50; // probe()
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        return 60;
+    }
+    std::optional<std::uint64_t> cpu_energy_uj() override { return std::nullopt; }
+    cfc::GpuPresence gpu_presence() const override { return cfc::GpuPresence::Absent; }
+    cfc::QueryStatus gpu_meter(cfc::GpuMeter*) override { return cfc::QueryStatus::Failed; }
+    cfc::QueryStatus gpu_clients(const std::vector<std::string>&,
+                                 cfc::GpuProcList*) override {
+        return cfc::QueryStatus::Failed;
+    }
+    std::atomic<int> calls{0};
+};
+
+void test_first_start_hardware_read_runs_off_caller_thread() {
+    const auto cfg = make_config(200);
+    auto curves = cfc::default_curves();
+    curves.interval_sec = 10;
+    curves.show_rpm = false;
+    curves.show_power = false;
+    FakeEc ec;
+    SlowFirstSampleSensors sensors;
+    cfc::Control control(cfg, ec, sensors, &curves);
+    std::string err;
+    check(control.probe(&err), "P2-1 slow-sensor probe succeeds");
+    const auto started = Clock::now();
+    control.start(true);
+    const auto start_elapsed =
+        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started);
+    const bool sampled = wait_until(
+        [&] { return control.snapshot().fans[0].temp == 60; }, 1500ms);
+    check(start_elapsed < std::chrono::milliseconds(100) && sampled,
+          "P2-1 start() returns immediately; the slow first sample runs on the sampler worker");
+    control.stop();
+}
+
+void test_engine_first_start_and_reload_sample_immediately() {
+    const auto base = std::filesystem::temp_directory_path() / "cfc_control_tests" / "engine-p21";
+    std::error_code fs_ec;
+    std::filesystem::remove_all(base, fs_ec);
+    std::filesystem::create_directories(base, fs_ec);
+    const std::string config_path = (base / "config.toml").string();
+    auto curves = cfc::default_curves();
+    curves.interval_sec = 10;
+    curves.show_rpm = false;
+    curves.show_power = false;
+    check(cfc::save_curves((base / "curve.toml").string(), curves),
+          "P2-1 engine fixture writes curve.toml");
+
+    auto fake_ec = std::make_shared<EngineFakeEc>();
+    auto fake_sensors = std::make_shared<EngineFakeSensors>();
+    fake_sensors->temp.store(55);
+    cfc::set_backend_factories(
+        [fake_ec](const std::string&) -> std::shared_ptr<cfc::IEc> { return fake_ec; },
+        [fake_sensors](const std::string&, const std::string&)
+            -> std::shared_ptr<cfc::ISensors> { return fake_sensors; });
+    cfc::Engine engine;
+    std::string err;
+    const auto first_started = Clock::now();
+    const bool started = engine.start(config_path, &err);
+    const auto first_start_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - first_started).count();
+    const bool sampled = started && wait_until(
+        [&] { return engine.snapshot().fans[0].temp == 55; }, 1200ms);
+    const int reads_after_first = fake_sensors->cpu_reads.load();
+    check(sampled && reads_after_first == 2,
+          "P2-1 engine first start samples immediately (probe + one sample) without waiting 10 s");
+
+    const auto reload_started = Clock::now();
+    const bool reloaded = engine.start(config_path, &err);
+    const auto reload_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - reload_started).count();
+    const bool resampled = reloaded && wait_until(
+        [&] { return fake_sensors->cpu_reads.load() >= reads_after_first + 1; }, 1200ms);
+    std::this_thread::sleep_for(60ms);
+    const int reads_after_reload = fake_sensors->cpu_reads.load();
+    const int reload_temp = engine.snapshot().fans[0].temp;
+    const auto stop_started = Clock::now();
+    engine.stop();
+    const auto stop_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - stop_started).count();
+    std::printf("[perf] engine_fake start_ms=%lld reload_ms=%lld stop_ms=%lld "
+                "reads_first=%d reads_after_reload=%d\n",
+                static_cast<long long>(first_start_ms), static_cast<long long>(reload_ms),
+                static_cast<long long>(stop_ms), reads_after_first, reads_after_reload);
+    check(resampled && reload_temp == 55 &&
+              reads_after_reload == reads_after_first + 2,
+          "P2-1 reload also samples once immediately and creates no duplicate sampler");
+    engine.stop();
+    cfc::set_backend_factories({}, {});
+    std::filesystem::remove_all(base, fs_ec);
+}
+
+void test_ui_retry_waiting_pause_and_supersede_rules() {
+    using namespace cfc::ui_retry;
+    State waiting;
+    waiting.auto_retry_waiting = true;
+    const PauseButton pb_wait = pause_button(waiting);
+    check(pb_wait.enabled && std::wcscmp(pb_wait.label, L"暂停调速") == 0,
+          "P2-4 pause button is enabled during auto-retry wait and shows the action it performs");
+    check(decide_pause(waiting) == PauseAction::CancelRetryAndPause,
+          "P2-4 pause during auto-retry wait cancels the pending retry instead of being ignored");
+    check(decide_retry_timer(waiting) == RetryTimerDecision::StartAttempt,
+          "P2-4 armed retry timer starts an attempt when idle");
+
+    State paused = waiting;
+    paused.auto_retry_waiting = false;
+    paused.paused = true;
+    const PauseButton pb_paused = pause_button(paused);
+    check(pb_paused.enabled && std::wcscmp(pb_paused.label, L"开始调速") == 0 &&
+              decide_pause(paused) == PauseAction::Start,
+          "P2-4 after cancelling, the button offers resume and starts the engine");
+    check(decide_retry_timer(paused) == RetryTimerDecision::Ignore,
+          "P2-4 a stale timer callback after pause cancellation never starts the engine");
+
+    State stale_waiting_but_paused = waiting;
+    stale_waiting_but_paused.paused = true;
+    check(decide_retry_timer(stale_waiting_but_paused) == RetryTimerDecision::Ignore &&
+              decide_pause(stale_waiting_but_paused) == PauseAction::Start,
+          "P2-4 paused state blocks a retry even if the waiting flag were still set; resume supersedes it");
+
+    State busy = waiting;
+    busy.engine_busy = true;
+    busy.starting = true;
+    check(decide_retry_timer(busy) == RetryTimerDecision::Reschedule,
+          "P2-4 retry timer reschedules while another engine operation is in flight");
+    check(decide_pause(busy) == PauseAction::None && !pause_button(busy).enabled,
+          "P2-4 pause is disabled and a no-op while a start/stop is in flight");
+
+    State reload = waiting;
+    reload.reload_after_op = true;
+    check(decide_retry_timer(reload) == RetryTimerDecision::Ignore &&
+              start_failure_is_superseded(reload),
+          "P2-4 a reload supersedes the pending retry and its failure handling");
+
+    State exiting = waiting;
+    exiting.shutting_down = true;
+    check(decide_retry_timer(exiting) == RetryTimerDecision::Ignore &&
+              decide_pause(exiting) == PauseAction::None && !pause_button(exiting).enabled &&
+              start_failure_is_superseded(exiting),
+          "P2-4 exit cancels the pending retry, disables pause and ignores late failures");
+
+    State terminal;
+    terminal.error = true;
+    check(!pause_button(terminal).enabled && decide_pause(terminal) == PauseAction::None,
+          "P2-4 a terminal error keeps pause disabled");
+
+    // waiting -> pause cancels -> resume starts once -> in-flight button is disabled.
+    State seq = waiting;
+    const PauseAction act = decide_pause(seq);
+    if (act == PauseAction::CancelRetryAndPause) {
+        seq.auto_retry_waiting = false;
+        seq.paused = true;
+    }
+    const bool cancelled = act == PauseAction::CancelRetryAndPause &&
+                           decide_retry_timer(seq) == RetryTimerDecision::Ignore &&
+                           decide_pause(seq) == PauseAction::Start;
+    seq.paused = false;
+    seq.engine_busy = true;
+    seq.starting = true;
+    check(cancelled && decide_pause(seq) == PauseAction::None,
+          "P2-4 waiting->pause->resume sequence cancels the timer and allows only one start");
+}
+
 void test_control_snapshot_carries_ec_fault_reason() {
     const auto cfg = make_config(200);
     {
@@ -3280,6 +4910,23 @@ int main() {
     test_wmi_ec_ignored_write_latches_verify_mismatch();
     test_wmi_ec_delayed_apply_and_transient_readback_do_not_latch();
     test_wmi_ec_readback_and_write_failures_latch_their_reason();
+    test_wmi_set_auto_retry_never_reports_unconfirmed_as_success();
+    test_wmi_set_auto_normal_paths_are_unchanged();
+    test_unconfirmed_auto_is_reported_and_never_a_hard_failure();
+    test_wmi_timeout_is_classified_as_timeout_not_readback_failure();
+    test_wmi_dual_fan_group_writes_are_coalesced();
+    test_wmi_coalescing_preserves_control_ramp_limits();
+    test_dchu_fan_mode_handoff_state_machine();
+    test_wmi_init_failure_is_retryable_and_releases_resources();
+    test_msr_channels_isolate_blocked_aux_and_serialize_critical();
+    test_msr_timed_sensors_stuck_aux_and_reload_isolation();
+    test_cpu_auto_core_scan_cache_and_hot_refresh();
+    test_cpu_auto_core_scan_scale_by_logical_processors();
+    test_first_start_samples_immediately_and_start_is_idempotent();
+    test_first_start_failure_enters_safe_fault_policy();
+    test_first_start_hardware_read_runs_off_caller_thread();
+    test_engine_first_start_and_reload_sample_immediately();
+    test_ui_retry_waiting_pause_and_supersede_rules();
     test_control_snapshot_carries_ec_fault_reason();
 
     std::printf("\n%s (%d failure%s)\n", g_failures == 0 ? "PASS" : "FAIL", g_failures,

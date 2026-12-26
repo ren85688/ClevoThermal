@@ -5,6 +5,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -28,19 +29,71 @@ using pfn_close = ULONG(WINAPI*)(PVOID);
 constexpr ULONG kExecute = 0x0010;
 constexpr wchar_t kInstance[] = L"ACPI\\PNP0C14\\0_0";
 constexpr std::chrono::milliseconds kNativeTimeout{3000};
+// Retryable init failures back off exponentially (1 s, 2 s, 4 s ... 30 s) so a
+// reload loop or a lazy ensure() cannot hammer WmiOpenBlock. close() resets it.
+constexpr std::chrono::milliseconds kInitRetryBase{1000};
+constexpr std::chrono::milliseconds kInitRetryMax{30000};
 
 GUID kGuid = {0xABBC0F6D, 0x8EA1, 0x11D1, {0x00, 0xA0, 0xC9, 0x06, 0x29, 0x10, 0x00, 0x00}};
 
-// Native WMI state is touched only by the dedicated supervisor worker.
+// WMI init state. Everything below is touched only by the dedicated
+// supervisor worker; callers communicate through invoke() (serialized by
+// Supervisor::caller_mu), so concurrent open()/close()/ensure() calls cannot
+// race inside the native session.
+enum class InitState {
+    Untried,          // no attempt yet (or reset by close())
+    InProgress,       // ensure() is running on the worker
+    Ready,            // g_block is open and usable
+    RetryableFailure, // temporary failure (WmiOpenBlock error), backoff applies
+    FatalFailure,     // advapi32 or its WMI exports are missing; retry is pointless
+};
+
 HMODULE g_lib = nullptr;
 pfn_open g_open = nullptr;
 pfn_exec g_exec = nullptr;
 pfn_close g_close = nullptr;
 PVOID g_block = nullptr;
-bool g_tried = false;
+InitState g_state = InitState::Untried;
+int g_init_failures = 0;
+std::chrono::steady_clock::time_point g_next_init_at{};
 std::string g_error;
 std::atomic<bool> g_available{false};
 std::atomic<bool> g_unresponsive{false};
+NativeHooks g_hooks{};
+
+template <class Fn>
+Fn void_to_fn(void* p) {
+    Fn f = nullptr;
+    static_assert(sizeof(f) == sizeof(p));
+    std::memcpy(&f, &p, sizeof(f));
+    return f;
+}
+
+void* load_library_entry(const wchar_t* name) {
+    if (g_hooks.load_library)
+        return g_hooks.load_library(name);
+    return static_cast<void*>(::LoadLibraryW(name));
+}
+
+void free_library_entry(void* lib) {
+    if (!lib)
+        return;
+    if (g_hooks.free_library) {
+        g_hooks.free_library(lib);
+        return;
+    }
+    ::FreeLibrary(static_cast<HMODULE>(lib));
+}
+
+void* resolve_symbol_entry(void* lib, const char* name) {
+    if (g_hooks.symbol)
+        return g_hooks.symbol(lib, name);
+    const FARPROC proc = ::GetProcAddress(static_cast<HMODULE>(lib), name);
+    void* raw = nullptr;
+    static_assert(sizeof(raw) == sizeof(proc));
+    std::memcpy(&raw, &proc, sizeof(raw));
+    return raw;
+}
 
 struct Supervisor {
     std::mutex caller_mu;
@@ -125,43 +178,89 @@ bool invoke(std::function<void()> task) {
     return true;
 }
 
+// Releases every partially created resource. Must run on the worker between
+// native calls, never while WMI code could still touch the block or exports.
+void release_native_locked() {
+    if (g_block && g_close)
+        g_close(g_block);
+    g_block = nullptr;
+    if (g_lib)
+        free_library_entry(g_lib);
+    g_lib = nullptr;
+    g_open = nullptr;
+    g_exec = nullptr;
+    g_close = nullptr;
+}
+
 bool ensure(std::string* err) {
-    if (g_block) {
+    if (g_state == InitState::Ready && g_block) {
         g_available.store(true, std::memory_order_release);
         return true;
     }
-    if (g_tried) {
+    switch (g_state) {
+    case InitState::FatalFailure:
         if (err)
             *err = g_error;
         return false;
-    }
-    g_tried = true;
-
-    g_lib = ::LoadLibraryW(L"advapi32.dll");
-    if (!g_lib) {
-        g_error = "advapi32 不可用";
-    } else {
-        g_open = cfc::dll_symbol<pfn_open>(g_lib, "WmiOpenBlock");
-        g_exec = cfc::dll_symbol<pfn_exec>(g_lib, "WmiExecuteMethodW");
-        g_close = cfc::dll_symbol<pfn_close>(g_lib, "WmiCloseBlock");
-        if (!g_open || !g_exec || !g_close)
-            g_error = "advapi32 缺少 WMI 入口";
-    }
-
-    if (g_error.empty()) {
-        const ULONG rc = g_open(&kGuid, kExecute, &g_block);
-        if (rc != ERROR_SUCCESS) {
-            g_block = nullptr;
-            g_error = std::format("WmiOpenBlock 失败 ({})，需要管理员运行且 BIOS 提供 WMBB", rc);
+    case InitState::RetryableFailure:
+        if (std::chrono::steady_clock::now() < g_next_init_at) {
+            if (err)
+                *err = g_error;
+            return false;
         }
+        break;
+    case InitState::InProgress:
+        if (err)
+            *err = "ACPI WMI 初始化正在进行中";
+        return false;
+    case InitState::Untried:
+    case InitState::Ready:
+        break;
     }
+    g_state = InitState::InProgress;
+    g_error.clear();
 
-    if (!g_block) {
+    const auto fail = [&](std::string message, bool retryable) -> bool {
+        release_native_locked();
+        g_error = std::move(message);
+        g_available.store(false, std::memory_order_release);
+        if (retryable) {
+            g_state = InitState::RetryableFailure;
+            g_init_failures = std::min(g_init_failures + 1, 16);
+            const int shift = std::min(g_init_failures - 1, 5);
+            auto delay = kInitRetryBase * (1 << shift);
+            if (delay > kInitRetryMax)
+                delay = kInitRetryMax;
+            g_next_init_at = std::chrono::steady_clock::now() + delay;
+        } else {
+            g_state = InitState::FatalFailure;
+            g_next_init_at = {};
+        }
         if (err)
             *err = g_error;
-        g_available.store(false, std::memory_order_release);
         return false;
+    };
+
+    void* lib = load_library_entry(L"advapi32.dll");
+    if (!lib)
+        return fail("advapi32 不可用", false);
+    g_lib = static_cast<HMODULE>(lib);
+    g_open = void_to_fn<pfn_open>(resolve_symbol_entry(lib, "WmiOpenBlock"));
+    g_exec = void_to_fn<pfn_exec>(resolve_symbol_entry(lib, "WmiExecuteMethodW"));
+    g_close = void_to_fn<pfn_close>(resolve_symbol_entry(lib, "WmiCloseBlock"));
+    if (!g_open || !g_exec || !g_close)
+        return fail("advapi32 缺少 WMI 入口", false);
+
+    PVOID block = nullptr;
+    const ULONG rc = g_open(&kGuid, kExecute, &block);
+    if (rc != ERROR_SUCCESS || !block) {
+        return fail(std::format("WmiOpenBlock 失败 ({})，需要管理员运行且 BIOS 提供 WMBB", rc),
+                    true);
     }
+    g_block = block;
+    g_state = InitState::Ready;
+    g_init_failures = 0;
+    g_next_init_at = {};
     g_available.store(true, std::memory_order_release);
     return true;
 }
@@ -181,6 +280,8 @@ bool call_locked(ULONG method, std::uint32_t arg, std::uint8_t* out, ULONG* out_
 }
 
 } // namespace
+
+void set_native_hooks_for_testing(NativeHooks hooks) { g_hooks = hooks; }
 
 bool try_recover_session() {
     if (!g_unresponsive.load(std::memory_order_acquire))
@@ -233,10 +334,12 @@ void close() {
     };
     auto result = std::make_shared<Result>();
     const bool completed = invoke([result] {
-        if (g_block && g_close)
-            g_close(g_block);
-        g_block = nullptr;
-        g_tried = false;
+        // Runs on the supervisor worker, so no native WMI call can be using
+        // the block or the library exports while they are released.
+        release_native_locked();
+        g_state = InitState::Untried;
+        g_init_failures = 0;
+        g_next_init_at = {};
         g_error.clear();
         g_available.store(false, std::memory_order_release);
         result->ok = true;

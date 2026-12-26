@@ -18,6 +18,7 @@
 #include "platform.hpp"
 #include "power.hpp"
 #include "screenshot.hpp"
+#include "ui_retry.hpp"
 
 #include <windows.h>
 #include <commctrl.h>
@@ -286,6 +287,22 @@ int g_auto_retry_stable_ticks = 0;
 bool g_notice_is_auto_retry = false;
 std::wstring g_auto_retry_reason;
 std::wstring g_auto_retry_last_error;
+// Set once at the start of shutdown_app(): no new automatic retry or engine
+// command may be started, and late completions are ignored.
+bool g_shutting_down = false;
+
+cfc::ui_retry::State ui_retry_state() {
+    cfc::ui_retry::State s;
+    s.error = g_error;
+    s.engine_busy = g_engine_busy;
+    s.starting = g_starting;
+    s.stopping = g_stopping;
+    s.paused = g_paused;
+    s.auto_retry_waiting = g_auto_retry_waiting;
+    s.reload_after_op = g_reload_after_op;
+    s.shutting_down = g_shutting_down;
+    return s;
+}
 
 struct Layout {
     RECT cpu;
@@ -981,15 +998,13 @@ void show_window(HWND hwnd) {
 
 void update_pause_button(HWND hwnd) {
     if (HWND b = ::GetDlgItem(hwnd, ID_PAUSE)) {
-        ::SetWindowTextW(b, g_starting  ? L"启动中…"
-                           : g_stopping ? L"正在暂停…"
-                           : g_auto_retry_waiting ? L"重试中…"
-                           : g_paused   ? L"开始调速"
-                                        : L"暂停调速");
-        // Nothing to pause while the engine failed to start, while a start/stop
-        // command is already in flight, or while an automatic re-takeover is
-        // waiting; "重新加载配置" is the way out of the error state.
-        ::EnableWindow(b, !g_error && !g_engine_busy && !g_auto_retry_waiting);
+        const cfc::ui_retry::PauseButton pb = cfc::ui_retry::pause_button(ui_retry_state());
+        ::SetWindowTextW(b, pb.label);
+        // Enabled unless there is a terminal error, an engine command is in
+        // flight or the app is exiting. During an automatic re-takeover wait
+        // (no command in flight) the button stays enabled: pressing "暂停调速"
+        // cancels the pending retry and stays paused.
+        ::EnableWindow(b, pb.enabled);
     }
 }
 
@@ -1073,7 +1088,7 @@ void stop_engine_worker() {
 }
 
 void request_engine_start(HWND hwnd) {
-    if (g_engine_busy)
+    if (g_engine_busy || g_shutting_down)
         return;
     g_engine_busy = true;
     g_starting = true;
@@ -1087,7 +1102,7 @@ void request_engine_start(HWND hwnd) {
 }
 
 void request_engine_stop(HWND hwnd, bool for_fault) {
-    if (g_engine_busy)
+    if (g_engine_busy || g_shutting_down)
         return;
     g_engine_busy = true;
     g_stopping = true;
@@ -1105,11 +1120,14 @@ void auto_retry_update_notice() {
                    std::min(g_auto_retry_attempt + 1, kAutoRetryMaxAttempts), kAutoRetryMaxAttempts);
     if (!g_auto_retry_last_error.empty())
         notice += L"。上次失败：" + g_auto_retry_last_error;
+    notice += L"。点击“暂停调速”可取消自动重试";
     g_notice_text = std::move(notice);
     g_notice_is_auto_retry = true;
 }
 
 void schedule_auto_retry(HWND hwnd) {
+    if (g_shutting_down || g_paused)
+        return;
     const int index = std::min(g_auto_retry_attempt, kAutoRetryMaxAttempts - 1);
     g_auto_retry_delay_ms = kAutoRetryDelaysMs[index];
     g_auto_retry_waiting = true;
@@ -1150,6 +1168,8 @@ void discard_stale_curve_result() {
 }
 
 void on_engine_op_done(HWND hwnd) {
+    if (g_shutting_down)
+        return;
     EngineResult res;
     {
         std::lock_guard lock(g_engine_mu);
@@ -1166,7 +1186,13 @@ void on_engine_op_done(HWND hwnd) {
         if (!res.ok) {
             cfc::errorf("start failed: {}", res.error);
             const std::wstring werr = cfc::to_utf16(res.error);
-            if (g_auto_retry_attempt > 0 && g_auto_retry_attempt < kAutoRetryMaxAttempts) {
+            if (cfc::ui_retry::start_failure_is_superseded(ui_retry_state())) {
+                // A reload, user pause or exit superseded this attempt: the
+                // reload path at the end of this handler starts fresh, and a
+                // paused/exiting UI must not arm another retry or show a
+                // terminal error for an operation the user already cancelled.
+            } else if (g_auto_retry_attempt > 0 &&
+                       g_auto_retry_attempt < kAutoRetryMaxAttempts) {
                 // Automatic re-takeover failed (for example a WMI session latch
                 // still waits for its stuck native call to return): back off and
                 // try again instead of showing a terminal error.
@@ -1431,18 +1457,48 @@ void stop_curve_update_worker() {
 }
 
 void toggle_pause(HWND hwnd) {
-    if (g_engine_busy || g_auto_retry_waiting)
+    const cfc::ui_retry::PauseAction action = cfc::ui_retry::decide_pause(ui_retry_state());
+    switch (action) {
+    case cfc::ui_retry::PauseAction::None:
         return;
-    if (g_paused) {
+    case cfc::ui_retry::PauseAction::Start:
+        // Resuming supersedes any pending automatic re-takeover (including the
+        // defensive paused+timer-armed combination) before the fresh Start.
+        reset_auto_retry(hwnd, true);
         request_engine_start(hwnd);
-    } else {
+        return;
+    case cfc::ui_retry::PauseAction::Stop:
         // A deliberate user pause ends any running retry episode.
         reset_auto_retry(hwnd, true);
         request_engine_stop(hwnd, false);
+        return;
+    case cfc::ui_retry::PauseAction::CancelRetryAndPause: {
+        // Waiting period: kill the timer first so it can never auto-start
+        // later, then record the deliberate paused state. The engine already
+        // stopped and the fans are on EC auto (the fault hand-back was
+        // confirmed before a retry was scheduled), so no Stop command is sent.
+        reset_auto_retry(hwnd, true);
+        g_error = false;
+        g_error_text.clear();
+        if (g_engine.running()) {
+            // Defensive: if the engine is somehow still running, use the
+            // normal stop path so UI and Engine state stay consistent.
+            request_engine_stop(hwnd, false);
+            return;
+        }
+        g_paused = true;
+        cfc::log("automatic re-takeover cancelled by user pause");
+        update_pause_button(hwnd);
+        ::InvalidateRect(hwnd, nullptr, FALSE);
+        tray_update(hwnd);
+        return;
+    }
     }
 }
 
 void reload_config(HWND hwnd) {
+    if (g_shutting_down)
+        return;
     // A manual reload supersedes any pending automatic re-takeover and starts
     // with a fresh retry budget.
     reset_auto_retry(hwnd, true);
@@ -1745,6 +1801,10 @@ void handle_aux_result(HWND hwnd, AuxResult* raw) {
 }
 
 void shutdown_app(HWND hwnd) {
+    g_shutting_down = true;
+    // Kill the automatic re-takeover timer first: no queued/already-posted
+    // WM_TIMER may start the engine after shutdown has begun.
+    reset_auto_retry(hwnd, true);
     finish_curve_updates(hwnd);
     stop_curve_update_worker();
     stop_aux_worker();
@@ -1892,9 +1952,11 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == kAutoRetryTimerId) {
             ::KillTimer(hwnd, kAutoRetryTimerId);
-            if (!g_auto_retry_waiting)
+            const cfc::ui_retry::RetryTimerDecision decision =
+                cfc::ui_retry::decide_retry_timer(ui_retry_state());
+            if (decision == cfc::ui_retry::RetryTimerDecision::Ignore)
                 return 0;
-            if (g_engine_busy || g_starting || g_stopping) {
+            if (decision == cfc::ui_retry::RetryTimerDecision::Reschedule) {
                 // Another engine operation is in flight; try again shortly.
                 ::SetTimer(hwnd, kAutoRetryTimerId, 1000, nullptr);
                 return 0;
@@ -2102,8 +2164,11 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             HMENU menu = ::CreatePopupMenu();
             ::AppendMenuW(menu, MF_STRING, ID_TRAY_SHOW, L"显示主界面");
             ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-            ::AppendMenuW(menu, MF_STRING | (g_paused ? MF_CHECKED : 0), ID_TRAY_PAUSE,
-                          g_paused ? L"开始调速" : L"暂停调速");
+            const cfc::ui_retry::PauseButton tray_pause =
+                cfc::ui_retry::pause_button(ui_retry_state());
+            ::AppendMenuW(menu, MF_STRING | (g_paused ? MF_CHECKED : 0) |
+                                    (tray_pause.enabled ? 0 : MF_GRAYED),
+                          ID_TRAY_PAUSE, tray_pause.label);
             ::AppendMenuW(menu, MF_STRING | (g_autostart ? MF_CHECKED : 0), ID_TRAY_AUTOSTART,
                           L"开机自启");
             ::AppendMenuW(menu, MF_STRING | (!g_show_rpm && !g_show_power ? MF_CHECKED : 0),

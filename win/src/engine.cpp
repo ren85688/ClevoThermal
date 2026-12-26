@@ -147,12 +147,14 @@ bool Engine::start(const std::string& config_path, std::string* err) {
         return false;
     }
 
-    if (have_cache) {
+    if (have_cache)
         control->seed_snapshot(previous);
-        control->start(true);
-    } else {
-        control->start();
-    }
+    // P2-1: always take the first sample immediately. It runs on the new
+    // sampler worker thread (never the UI thread); if the immediate read fails,
+    // sampler_loop keeps the probe() reading, counts the failure and applies the
+    // normal fault policy (3 consecutive failures / frozen-reading limit ->
+    // halt software control and hand both fans back to EC auto).
+    control->start(true);
     const std::string backend = ec->backend();
     const std::string temp_source_name = sensors->temp_source_name();
     {

@@ -23,11 +23,17 @@ struct WmiEcIo {
     bool (*unresponsive)() = nullptr;
 };
 
-// Duty-readback verification timing. Defaults match production; tests shorten
-// them so verification scenarios complete in milliseconds.
+// Duty-readback verification and hand-back timing. Defaults match production;
+// tests shorten them so verification scenarios complete in milliseconds.
 struct WmiEcTiming {
     std::chrono::milliseconds apply_delay{450};
     std::chrono::milliseconds retry_delay{500};
+    // Total budget and readback poll slice for one set_auto() call.
+    std::chrono::milliseconds set_auto_budget{8000};
+    std::chrono::milliseconds set_auto_poll{250};
+    // Short window during which a duty write from the other fan thread joins
+    // the same 0x68 whole-group write instead of issuing a second WMI call.
+    std::chrono::milliseconds coalesce_window{5};
 };
 
 std::unique_ptr<IEc> make_wmi_ec_with_io(WmiEcIo io, WmiEcTiming timing = {});

@@ -157,6 +157,10 @@ void Control::prepare_for_curves_update(const FanAssistConfig& previous_assist,
 }
 
 void Control::start(bool sample_now) {
+    // Idempotent: a repeated start() (e.g. Reload racing the first start) must
+    // not create a second sampler/fan worker set for the same Control.
+    if (!threads_.empty())
+        return;
     fan_exits_.store(0, std::memory_order_release);
     threads_.emplace_back(
         [this, sample_now](std::stop_token s) { sampler_loop(s, sample_now); });
