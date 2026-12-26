@@ -21,6 +21,12 @@ struct WmiEcIo {
     bool (*set_duty)(int, int) = nullptr;
     bool (*set_auto)(unsigned) = nullptr;
     bool (*unresponsive)() = nullptr;
+    // Optional reliable direct Auto/Manual state readback: returns 1 for Auto,
+    // 0 for Manual, -1 when the field is unavailable/unknown. Production WMBB
+    // method 0x63/0x64 (fan info) only exposes duty/local/remote temperature
+    // and method 0x69 returns only a method id, so make_wmi_ec() leaves this
+    // null: presence/absence is the seam used to verify both paths.
+    int (*read_auto_mode)(int fan) = nullptr;
 };
 
 // Duty-readback verification and hand-back timing. Defaults match production;

@@ -13,6 +13,9 @@
 //     restore write is confirmed, even when the Custom readback failed.
 //   * restore_original() only ever writes the captured value; without one it
 //     fails loudly instead of pretending a restore succeeded.
+//   * Release restores retry a bounded number of times and are considered
+//     complete only after a verified readback, never merely after a write was
+//     attempted.
 #pragma once
 
 #include <array>
@@ -87,6 +90,7 @@ public:
         write_attempted_ = true; // before the call: a failed readback must still roll back
         restored_ = false;
         custom_confirmed_ = false;
+        release_restore_attempts_ = 0; // a fresh takeover gets a fresh release budget
         const int r = io_.set(const_cast<unsigned char*>(custom), 4);
         unsigned char check[64] = {};
         const int gr = io_.get(check);
@@ -124,7 +128,7 @@ public:
         if (gr == 0 || std::memcmp(check, saved_mode_.data(), saved_mode_.size()) != 0) {
             last_error_ = std::format(
                 "DCHU fan mode restore failed (set ret={}, get ret={}, want {},{},{},{}, "
-                "readback {},{},{},{})",
+                "readback {},{},{},{}); device may still be in DCHU Custom fan mode",
                 r, gr, saved_mode_[0], saved_mode_[1], saved_mode_[2], saved_mode_[3], check[0],
                 check[1], check[2], check[3]);
             return false;
@@ -136,15 +140,46 @@ public:
         return true;
     }
 
-    // Release/destructor path: at most one restore write attempt per instance,
-    // even if the release path is entered repeatedly. Returns whether the
-    // firmware is back in the saved original mode (false if the one attempt
-    // failed); it never repeats a dangerous write.
+    // Release/destructor path. A failed restore is retried on later calls up
+    // to kMaxReleaseRestoreAttempts total write attempts: release_handled_
+    // used to mark the operation "done" before the readback confirmed it, so a
+    // transient DCHU error permanently left the firmware in Custom mode and
+    // later release calls never tried again. Success is latched only after a
+    // verified readback, after which repeated calls are no-ops with no write.
+    // Once the retry budget is exhausted the explicit diagnostic (including
+    // that the device may still be in Custom mode) is kept and no more writes
+    // are issued, so a destructor can never block or loop forever.
+    static constexpr int kMaxReleaseRestoreAttempts = 3;
+    int release_restore_attempts() const { return release_restore_attempts_; }
+    bool release_restore_exhausted() const {
+        return needs_restore() && release_restore_attempts_ >= kMaxReleaseRestoreAttempts;
+    }
+
     bool restore_on_release() {
-        if (release_handled_)
-            return !needs_restore();
-        release_handled_ = true;
-        return restore_original();
+        if (!needs_restore()) {
+            last_error_.clear();
+            restored_ = true;
+            return true;
+        }
+        if (release_restore_attempts_ >= kMaxReleaseRestoreAttempts) {
+            if (last_error_.find("retry limit") == std::string::npos)
+                last_error_ += std::format(
+                    " (release restore retry limit {} reached; device may still be in DCHU "
+                    "Custom fan mode)",
+                    kMaxReleaseRestoreAttempts);
+            return false;
+        }
+        ++release_restore_attempts_;
+        if (restore_original())
+            return true;
+        if (release_restore_attempts_ >= kMaxReleaseRestoreAttempts &&
+            last_error_.find("retry limit") == std::string::npos) {
+            last_error_ += std::format(
+                " (release restore retry limit {} reached; device may still be in DCHU Custom "
+                "fan mode)",
+                kMaxReleaseRestoreAttempts);
+        }
+        return false;
     }
 
 private:
@@ -153,7 +188,7 @@ private:
     bool write_attempted_ = false;
     bool custom_confirmed_ = false;
     bool restored_ = false;
-    bool release_handled_ = false;
+    int release_restore_attempts_ = 0;
     std::array<unsigned char, 4> saved_mode_{};
     std::string last_error_;
 };

@@ -272,40 +272,57 @@ void Engine::stop_locked() {
 Engine::HandBack Engine::hand_back_auto(IEc& ec) {
     int r1 = -1;
     int r2 = -1;
-    for (int attempt = 1; attempt <= 3 && !(r1 == 0 && r2 == 0); ++attempt) {
-        // 0 = confirmed auto; kEcAutoUnconfirmed = accepted but readback still
-        // matched the manual duty, so retry the hand-back as well.
-        if (r1 != 0)
+    // 0 = directly confirmed auto; kEcAutoUnconfirmed = accepted but readback
+    // still matched manual duty, so retry; kEcAutoInferred = accepted with duty
+    // movement only (no direct Auto field), which cannot become a direct
+    // confirmation by retrying the same command, so it is classified as
+    // unconfirmed without extra writes.
+    const auto needs_retry = [](int r) { return r != 0 && r != kEcAutoInferred; };
+    for (int attempt = 1; attempt <= 3 && (needs_retry(r1) || needs_retry(r2)); ++attempt) {
+        if (needs_retry(r1))
             r1 = ec.set_auto(1);
-        if (r2 != 0)
+        if (needs_retry(r2))
             r2 = ec.set_auto(2);
-        if (!(r1 == 0 && r2 == 0) && attempt < 3)
+        if ((needs_retry(r1) || needs_retry(r2)) && attempt < 3)
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
     const auto text = [](int r) -> const char* {
         if (r == 0)
             return "auto";
+        if (r == kEcAutoInferred)
+            return "INFERRED (duty change only, not confirmed)";
         if (r == kEcAutoUnconfirmed)
             return "UNCONFIRMED";
         if (r == kEcTimeout)
             return "TIMEOUT";
         return "FAILED";
     };
-    const auto hard_failure = [](int r) { return r != 0 && r != kEcAutoUnconfirmed; };
+    const auto hard_failure = [](int r) {
+        return r != 0 && r != kEcAutoUnconfirmed && r != kEcAutoInferred;
+    };
     const bool failed = hard_failure(r1) || hard_failure(r2);
+    const bool inferred = !failed && (r1 == kEcAutoInferred || r2 == kEcAutoInferred);
     const bool unconfirmed =
-        !failed && (r1 == kEcAutoUnconfirmed || r2 == kEcAutoUnconfirmed);
+        !failed && (inferred || r1 == kEcAutoUnconfirmed || r2 == kEcAutoUnconfirmed);
     auto_restore_failed_.store(failed, std::memory_order_release);
     auto_restore_unconfirmed_.store(unconfirmed, std::memory_order_release);
     if (failed) {
-        errorf("failed to hand both fans back to EC auto after 3 attempts (fan1 {}, fan2 {})",
+        errorf("failed to hand both fans back to EC auto (fan1 {}, fan2 {})",
                text(r1), text(r2));
         return HandBack::Failed;
     }
     if (unconfirmed) {
-        errorf("EC auto hand-back accepted but not confirmed by readback after 3 attempts "
-               "(fan1 {}, fan2 {})",
-               text(r1), text(r2));
+        if (inferred) {
+            errorf("EC auto hand-back could not be directly confirmed after up to 3 attempts "
+                   "(fan1 {}, fan2 {}); duty readback is indirect evidence only, and the "
+                   "interface has no direct Auto/Manual state field - firmware Auto mode may "
+                   "not be active",
+                   text(r1), text(r2));
+        } else {
+            errorf("EC auto hand-back accepted but not confirmed by readback after 3 attempts "
+                   "(fan1 {}, fan2 {})",
+                   text(r1), text(r2));
+        }
         return HandBack::Unconfirmed;
     }
     log("fans restored to EC auto");

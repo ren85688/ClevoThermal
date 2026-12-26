@@ -2918,6 +2918,8 @@ struct FakeWmiIo {
     int auto_switch_after_reads = 0;
     bool auto_pending[2] = {false, false};
     int auto_switch_countdown[2] = {0, 0};
+    // Optional direct Auto/Manual state field: -1 unknown, 0 Manual, 1 Auto.
+    int direct_auto_mode[2] = {-1, -1};
     std::atomic<bool> fail_reads{false};
     std::atomic<bool> fail_writes{false};
     std::atomic<bool> timeout_latch{false};
@@ -3041,9 +3043,23 @@ bool fake_wmi_unresponsive() {
     return fake && fake->timeout_latch.load();
 }
 
+int fake_wmi_read_auto_mode(int fan) {
+    FakeWmiIo* fake = FakeWmiIo::current();
+    if (!fake || fan < 1 || fan > 2)
+        return -1;
+    std::lock_guard lock(fake->mu);
+    return fake->direct_auto_mode[fan - 1];
+}
+
 cfc::WmiEcIo fake_wmi_io() {
     return cfc::WmiEcIo{&fake_wmi_open,      &fake_wmi_read_fan_info, &fake_wmi_read_device,
                         &fake_wmi_set_duty,  &fake_wmi_set_auto,      &fake_wmi_unresponsive};
+}
+
+cfc::WmiEcIo fake_wmi_io_with_direct_mode() {
+    cfc::WmiEcIo io = fake_wmi_io();
+    io.read_auto_mode = &fake_wmi_read_auto_mode;
+    return io;
 }
 
 // A slew-limited ramp writes a new duty every control tick. The readback
@@ -3216,7 +3232,8 @@ void test_wmi_set_auto_retry_never_reports_unconfirmed_as_success() {
         const int second = ec->set_auto(1);
         const int third = ec->set_auto(1);
         check(first == cfc::kEcAutoUnconfirmed && second == cfc::kEcAutoUnconfirmed &&
-                  third == cfc::kEcAutoUnconfirmed,
+                  third == cfc::kEcAutoUnconfirmed &&
+                  ec->auto_hand_back_state(1) == cfc::AutoHandBackState::Unconfirmed,
               "P0-1: repeated unconfirmed set_auto calls all return kEcAutoUnconfirmed (never 0)");
         check(fake.auto_calls.load() == 3 && (fake.auto_mask.load() & 0x1u) != 0,
               "P0-1: every retry re-sends the BIOS set_auto command for the fan");
@@ -3244,12 +3261,13 @@ void test_wmi_set_auto_retry_never_reports_unconfirmed_as_success() {
             fake.auto_value[1] = 15;
             fake.auto_switch_after_reads = 4; // 4th readback shows the auto value
         }
-        const int confirmed = ec->set_auto(2);
+        const int inferred = ec->set_auto(2);
         const int afterwards = ec->set_auto(2);
-        check(confirmed == 0 && afterwards == 0,
-              "wmi set_auto confirm: retry returns 0 once the 4th readback shows auto, later calls stay 0");
+        check(inferred == cfc::kEcAutoInferred && afterwards == cfc::kEcAutoInferred &&
+                  ec->auto_hand_back_state(2) == cfc::AutoHandBackState::InferredByDuty,
+              "wmi set_auto infer: duty movement without a direct state field is only inferred, never confirmed");
         check(ec->set_speed(2, 40) == -1,
-              "wmi set_auto confirm: confirmed auto rejects manual writes");
+              "wmi set_auto infer: inferred hand-back keeps the manual-write protection (pending)");
         ec.reset();
     }
 
@@ -3286,8 +3304,10 @@ void test_wmi_set_auto_retry_never_reports_unconfirmed_as_success() {
         const int manual1 = fake.report_of(1);
         const int r1 = ec->set_auto(1);
         const int r2 = ec->set_auto(2);
-        check(r1 == cfc::kEcAutoUnconfirmed && r2 == 0,
-              "P0-1 partial: fan 1 stays unconfirmed while fan 2 confirms auto in the same hand-back");
+        check(r1 == cfc::kEcAutoUnconfirmed && r2 == cfc::kEcAutoInferred &&
+                  ec->auto_hand_back_state(1) == cfc::AutoHandBackState::Unconfirmed &&
+                  ec->auto_hand_back_state(2) == cfc::AutoHandBackState::InferredByDuty,
+              "P0-1 partial: fan 1 stays unconfirmed while fan 2 is only inferred from duty change");
         check(fake.auto_fan_calls[0].load() == 1 && fake.auto_fan_calls[1].load() == 1 &&
                   (fake.auto_mask.load() & 0x3u) == 0x3u,
               "P0-1 partial: each fan sends its own set_auto bit");
@@ -3299,11 +3319,11 @@ void test_wmi_set_auto_retry_never_reports_unconfirmed_as_success() {
             fake.ignore_set_auto_mask = 0;
         }
         const int retry1 = ec->set_auto(1);
-        check(retry1 == 0 && fake.auto_fan_calls[0].load() == 2 &&
+        check(retry1 == cfc::kEcAutoInferred && fake.auto_fan_calls[0].load() == 2 &&
                   fake.auto_fan_calls[1].load() == 1,
-              "P0-1 partial: retrying only fan 1 re-sends set_auto and confirms without touching fan 2");
+              "P0-1 partial: retrying only fan 1 re-sends set_auto and reports inferred without confirming or touching fan 2");
         check(ec->set_speed(1, 50) == -1 && ec->set_speed(2, 50) == -1,
-              "P0-1 partial: after both fans confirm, manual 0x68 writes stay rejected");
+              "P0-1 partial: without direct confirmation, manual 0x68 writes stay rejected");
         ec.reset();
     }
     FakeWmiIo::current() = nullptr;
@@ -3323,9 +3343,14 @@ void test_wmi_set_auto_normal_paths_are_unchanged() {
         FakeWmiIo fake;
         FakeWmiIo::current() = &fake;
         auto ec = cfc::make_wmi_ec_with_io(fake_wmi_io(), {30ms, 20ms});
-        check(ec->init(&err) && ec->set_speed(1, 80) == 0 && ec->set_auto(1) == 0 &&
-                  ec->set_auto(1) == 0,
-              "wmi set_auto normal: immediate confirming readback returns 0 and stays 0");
+        check(ec->init(&err) && ec->set_speed(1, 80) == 0,
+              "wmi set_auto infer: manual duty written");
+        const int first = ec->set_auto(1);
+        const int second = ec->set_auto(1);
+        check(first == cfc::kEcAutoInferred && second == cfc::kEcAutoInferred &&
+                  ec->auto_hand_back_state(1) == cfc::AutoHandBackState::InferredByDuty &&
+                  ec->set_speed(1, 60) == -1,
+              "wmi set_auto normal: duty movement without a direct field is only inferred, never 0; manual writes stay rejected");
         ec.reset();
     }
     {
@@ -3341,6 +3366,100 @@ void test_wmi_set_auto_normal_paths_are_unchanged() {
         ec.reset();
     }
     FakeWmiIo::current() = nullptr;
+}
+
+void test_wmi_set_auto_direct_mode_field_and_conservative_states() {
+    cfc::WmiEcTiming timing;
+    timing.apply_delay = 20ms;
+    timing.set_auto_budget = 120ms;
+    timing.set_auto_poll = 10ms;
+    timing.coalesce_window = 2ms;
+    std::string err;
+
+    {
+        // A real Auto/Manual field confirms Auto even when duty never moved
+        // and the duty-based heuristic would have no evidence at all.
+        FakeWmiIo fake;
+        fake.ignore_set_auto = true; // duty readback stays at the manual value
+        fake.direct_auto_mode[0] = 1;
+        FakeWmiIo::current() = &fake;
+        auto ec = cfc::make_wmi_ec_with_io(fake_wmi_io_with_direct_mode(), timing);
+        check(ec->init(&err) && ec->set_speed(1, 80) == 0,
+              "wmi direct: fake backend opens and takes manual duty");
+        const int rc = ec->set_auto(1);
+        check(rc == 0 && ec->auto_hand_back_state(1) == cfc::AutoHandBackState::DirectConfirmed,
+              "wmi direct: Auto state field returning 1 directly confirms hand-back despite unchanged duty");
+        check(ec->set_speed(1, 50) == -1,
+              "wmi direct: a directly confirmed auto hand-back still refuses manual duty writes");
+        ec.reset();
+    }
+
+    {
+        // Direct field says Manual while duty happens to move: duty movement
+        // must not override the direct field (never reported as confirmed).
+        FakeWmiIo fake;
+        fake.auto_value[0] = 15;
+        fake.direct_auto_mode[0] = 0;
+        FakeWmiIo::current() = &fake;
+        auto ec = cfc::make_wmi_ec_with_io(fake_wmi_io_with_direct_mode(), timing);
+        check(ec->init(&err) && ec->set_speed(1, 80) == 0,
+              "wmi direct manual: backend opens and takes manual duty");
+        const int rc = ec->set_auto(1);
+        check(rc == cfc::kEcAutoUnconfirmed &&
+                  ec->auto_hand_back_state(1) == cfc::AutoHandBackState::Unconfirmed &&
+                  fake.report_of(1) == 15 && ec->set_speed(1, 50) == -1,
+              "wmi direct manual: direct Manual=0 wins over duty movement; hand-back stays unconfirmed with protection");
+        ec.reset();
+    }
+
+    {
+        // Direct field present but unknown (-1), duty moved: still only
+        // indirect evidence, never DirectConfirmed.
+        FakeWmiIo fake;
+        fake.auto_value[0] = 15;
+        fake.direct_auto_mode[0] = -1;
+        FakeWmiIo::current() = &fake;
+        auto ec = cfc::make_wmi_ec_with_io(fake_wmi_io_with_direct_mode(), timing);
+        check(ec->init(&err) && ec->set_speed(1, 80) == 0,
+              "wmi direct unknown: backend opens and takes manual duty");
+        const int rc = ec->set_auto(1);
+        check(rc == cfc::kEcAutoInferred &&
+                  ec->auto_hand_back_state(1) == cfc::AutoHandBackState::InferredByDuty &&
+                  ec->set_speed(1, 50) == -1,
+              "wmi direct unknown: duty movement with an unavailable field is inferred only; pending protection kept");
+        ec.reset();
+    }
+
+    {
+        // No direct field, command accepted, duty stays close to manual:
+        // unconfirmed with explicit state; retries stay unconfirmed; once the
+        // direct field (test seam) reports Auto, the next retry confirms.
+        FakeWmiIo fake;
+        fake.ignore_set_auto = true;
+        FakeWmiIo::current() = &fake;
+        auto ec = cfc::make_wmi_ec_with_io(fake_wmi_io_with_direct_mode(), timing);
+        check(ec->init(&err) && ec->set_speed(1, 80) == 0,
+              "wmi retry direct: backend opens and takes manual duty");
+        {
+            std::lock_guard lock(fake.mu);
+            fake.direct_auto_mode[0] = 0;
+        }
+        const int r1 = ec->set_auto(1);
+        const int r2 = ec->set_auto(1);
+        check(r1 == cfc::kEcAutoUnconfirmed && r2 == cfc::kEcAutoUnconfirmed &&
+                  ec->auto_hand_back_state(1) == cfc::AutoHandBackState::Unconfirmed,
+              "wmi retry direct: repeated retries stay unconfirmed while the direct field reports Manual");
+        {
+            std::lock_guard lock(fake.mu);
+            fake.direct_auto_mode[0] = 1;
+        }
+        const int confirmed = ec->set_auto(1);
+        check(confirmed == 0 &&
+                  ec->auto_hand_back_state(1) == cfc::AutoHandBackState::DirectConfirmed,
+              "wmi retry direct: a later retry is directly confirmed once the field reports Auto");
+        ec.reset();
+        FakeWmiIo::current() = nullptr;
+    }
 }
 
 // ---- P1-1: native WMI timeouts must be classified as Timeout ---------------
@@ -3699,6 +3818,58 @@ void test_unconfirmed_auto_is_reported_and_never_a_hard_failure() {
     }
 }
 
+class InferredAutoEc final : public cfc::IEc {
+public:
+    bool init(std::string*) override { return true; }
+    int set_speed(int, int) override { return 0; }
+    int set_auto(int) override {
+        ++auto_calls;
+        return cfc::kEcAutoInferred;
+    }
+    bool read_rpms(int* fan1_rpm, int* fan2_rpm) override {
+        if (!fan1_rpm || !fan2_rpm)
+            return false;
+        *fan1_rpm = 1000;
+        *fan2_rpm = 1100;
+        return true;
+    }
+    cfc::AutoHandBackState auto_hand_back_state(int) const override {
+        return cfc::AutoHandBackState::InferredByDuty;
+    }
+    const char* backend() const override { return "inferred-auto-fake"; }
+    std::atomic<int> auto_calls{0};
+};
+
+void test_inferred_auto_is_not_retried_or_claimed_confirmed() {
+    const auto base =
+        std::filesystem::temp_directory_path() / "cfc_control_tests" / "engine_inferred";
+    std::error_code ec;
+    std::filesystem::remove_all(base, ec);
+    std::filesystem::create_directories(base, ec);
+    const std::string config_path = (base / "config.toml").string();
+    auto curves = cfc::default_curves();
+    curves.interval_sec = 1;
+    curves.show_rpm = false;
+    curves.show_power = false;
+    check(cfc::save_curves((base / "curve.toml").string(), curves),
+          "auto inferred fixture writes curve.toml");
+    auto fake_ec = std::make_shared<InferredAutoEc>();
+    auto fake_sensors = std::make_shared<EngineFakeSensors>();
+    cfc::set_backend_factories(
+        [fake_ec](const std::string&) -> std::shared_ptr<cfc::IEc> { return fake_ec; },
+        [fake_sensors](const std::string&, const std::string&)
+            -> std::shared_ptr<cfc::ISensors> { return fake_sensors; });
+    cfc::Engine engine;
+    std::string err;
+    const bool started = engine.start(config_path, &err);
+    engine.stop();
+    check(started && engine.auto_restore_unconfirmed() && !engine.auto_restore_failed() &&
+              fake_ec->auto_calls.load() == 2,
+          "P0-1 inferred: duty-only hand-back is reported Unconfirmed but not retried (one call per fan)");
+    cfc::set_backend_factories({}, {});
+    std::filesystem::remove_all(base, ec);
+}
+
 // ---- P1-4: DCHU FanMode hand-off / rollback state machine ------------------
 
 struct FakeDchuStore {
@@ -3706,6 +3877,7 @@ struct FakeDchuStore {
     int set_calls = 0;
     int get_calls = 0;
     bool get_returns_zero = false;
+    bool get_returns_custom = false; // write lands, but readback still shows Custom
     bool set_ignored = false; // Set returns success but the store is unchanged
     std::vector<unsigned char> last_set;
 
@@ -3724,6 +3896,8 @@ struct FakeDchuStore {
             if (get_returns_zero)
                 return 0;
             std::memcpy(out, mode, 4);
+            if (get_returns_custom)
+                out[0] = 6;
             return 1;
         };
         return i;
@@ -3817,13 +3991,91 @@ void test_dchu_fan_mode_handoff_state_machine() {
                   mode.last_error().find("want 2,0,0,1") != std::string::npos,
               "P1-4: failed restore write/readback keeps needs_restore and diagnostic detail");
         const int sets_before_release = store.set_calls;
-        const bool first_release = mode.restore_on_release();
-        const int sets_after_first_release = store.set_calls;
-        const bool second_release = mode.restore_on_release();
-        check(!first_release && !second_release &&
-                  sets_after_first_release == sets_before_release + 1 &&
-                  store.set_calls == sets_after_first_release,
-              "P1-4: repeated release attempts the restore write at most once");
+        const bool r1 = mode.restore_on_release();
+        const bool r2 = mode.restore_on_release();
+        const bool r3 = mode.restore_on_release();
+        const bool r4 = mode.restore_on_release();
+        const bool r5 = mode.restore_on_release();
+        check(!r1 && !r2 && !r3 && !r4 && !r5 &&
+                  store.set_calls == sets_before_release + 3 &&
+                  mode.release_restore_attempts() == cfc::DchuFanMode::kMaxReleaseRestoreAttempts &&
+                  mode.release_restore_exhausted() && !mode.restored() && mode.needs_restore() &&
+                  mode.last_error().find("retry limit") != std::string::npos &&
+                  mode.last_error().find("may still be in DCHU Custom fan mode") !=
+                      std::string::npos,
+              "P1-4: failed release restore retries up to the bounded limit, then stops writing and keeps an explicit Custom warning");
+    }
+}
+
+void test_dchu_fan_mode_release_retries_and_error_states() {
+    {
+        // First release restore fails (transient write ignored), second succeeds.
+        FakeDchuStore store;
+        cfc::DchuFanMode mode(store.io());
+        check(mode.capture_original() &&
+                  mode.enter_custom() == cfc::DchuFanMode::EnterResult::Confirmed,
+              "P1-4 retry: takeover confirmed");
+        store.set_ignored = true;
+        const int sets_before = store.set_calls;
+        check(!mode.restore_on_release() && mode.release_restore_attempts() == 1 &&
+                  mode.needs_restore() && !mode.restored() && store.mode[0] == 6 &&
+                  mode.last_error().find("may still be in DCHU Custom fan mode") !=
+                      std::string::npos,
+              "P1-4 retry: first failed restore keeps needs_restore and warns Custom may remain");
+        store.set_ignored = false;
+        check(mode.restore_on_release() && store.mode[0] == 2 && mode.restored() &&
+                  !mode.needs_restore() && mode.release_restore_attempts() == 2 &&
+                  !mode.release_restore_exhausted() && mode.last_error().empty() &&
+                  store.set_calls == sets_before + 2,
+              "P1-4 retry: second release attempt restores and verifies the saved mode");
+        const int sets_after_success = store.set_calls;
+        const int attempts_after_success = mode.release_restore_attempts();
+        check(mode.restore_on_release() && mode.restore_on_release() &&
+                  store.set_calls == sets_after_success &&
+                  mode.release_restore_attempts() == attempts_after_success &&
+                  mode.last_error().empty(),
+              "P1-4 retry: repeated release calls after success are idempotent no-ops with no error");
+    }
+    {
+        // Write succeeds, but readback still reports Custom: must not report
+        // success; a later call retries and succeeds once readback is valid.
+        FakeDchuStore store;
+        cfc::DchuFanMode mode(store.io());
+        check(mode.capture_original() &&
+                  mode.enter_custom() == cfc::DchuFanMode::EnterResult::Confirmed,
+              "P1-4 readback-custom: takeover confirmed");
+        store.get_returns_custom = true;
+        check(!mode.restore_on_release() && store.mode[0] == 2 &&
+                  mode.release_restore_attempts() == 1 && mode.needs_restore() &&
+                  !mode.restored() &&
+                  mode.last_error().find("device may still be in DCHU Custom fan mode") !=
+                      std::string::npos,
+              "P1-4 readback-custom: write accepted but readback Custom is a verified failure");
+        store.get_returns_custom = false;
+        check(mode.restore_on_release() && mode.restored() && !mode.needs_restore() &&
+                  mode.release_restore_attempts() == 2 && mode.last_error().empty(),
+              "P1-4 readback-custom: next release retry confirms restored mode");
+    }
+    {
+        // Init/enter failure path: the Custom readback failed after the write
+        // was attempted, then the object goes through the release/destructor
+        // path and still attempts restore.
+        FakeDchuStore store;
+        store.set_ignored = true;
+        cfc::DchuFanMode mode(store.io());
+        check(mode.capture_original(),
+              "P1-4 init-fail-release: original mode captured");
+        const auto enter = mode.enter_custom();
+        check(enter == cfc::DchuFanMode::EnterResult::ReadbackFailed &&
+                  mode.write_attempted() && mode.needs_restore() && !mode.restored(),
+              "P1-4 init-fail-release: failed Custom readback still marks takeover for rollback");
+        store.set_ignored = false;
+        bool restored = false;
+        for (int i = 0; i < cfc::DchuFanMode::kMaxReleaseRestoreAttempts && !restored; ++i)
+            restored = mode.restore_on_release();
+        check(restored && store.mode[0] == 2 && mode.restored() && !mode.needs_restore() &&
+                  !mode.write_attempted() && mode.last_error().empty(),
+              "P1-4 init-fail-release: release path after failed initialization restores original mode");
     }
 }
 
@@ -4489,6 +4741,133 @@ void test_cpu_auto_core_scan_cache_and_hot_refresh() {
     cfc::msr::set_test_hooks({});
 }
 
+void test_cpu_auto_core_scan_dynamic_ttl_policy() {
+    auto st = std::make_shared<FakeMsrState>();
+    install_fake_msr(st);
+    cfc::sensors_test::set_test_topology({8});
+    cfc::sensors_test::set_core_scan_ttl(std::chrono::milliseconds(0)); // default 2000 ms
+    cfc::sensors_test::set_disable_gpu_detection_for_test(true);
+    {
+        auto sensors = cfc::make_real_sensors("auto", "pawnio");
+        std::string err;
+        check(sensors->open(&err), "TTL policy: auto sensors open with fake MSR");
+        st->critical_reads.store(0);
+
+        // A) Single core jumps to 80 C while package stays at 60 C. With the
+        // old 5 s TTL the core was hidden for up to 5 s; the new 2 s base TTL
+        // bounds detection to ~2 s.
+        const auto scan_t0 = Clock::now();
+        const auto a0 = sensors->cpu_temp_c();
+        check(a0 && *a0 == 60 && st->critical_reads.load() == 9,
+              "TTL policy: initial cool sample scans package + all 8 cores");
+        st->core_margin.store(20); // hottest core 80 C, package unchanged at 60 C
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        const auto a1 = sensors->cpu_temp_c();
+        check(a1 && *a1 == 60 && st->critical_reads.load() == 10,
+              "TTL policy: within the 2 s cool TTL only package is read (no needless MSR scan)");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1900)); // total > 2.1 s
+        const auto a2 = sensors->cpu_temp_c();
+        const auto detect_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   Clock::now() - scan_t0)
+                                   .count();
+        std::printf("[perf] core_hot_detect_ms=%lld default_ttl_ms=2000 reads=%d\n",
+                    static_cast<long long>(detect_ms), st->critical_reads.load());
+        check(a2 && *a2 == 80 && detect_ms >= 2000 && detect_ms < 3200,
+              "TTL policy: single hot core (package unchanged) is detected at the 2 s TTL boundary, not 5 s");
+
+        // B) With a long configured TTL, a +2 C package rise triggers an
+        // immediate full rescan and finds a core jump too.
+        cfc::sensors_test::set_core_scan_ttl(std::chrono::milliseconds(5000));
+        st->core_margin.store(45); // 55 C
+        st->pkg_margin.store(40);  // 60 C
+        const int before_b0 = st->critical_reads.load();
+        const auto b0 = sensors->cpu_temp_c(); // cached core was hot -> rescans and cools cache
+        const int reads_b0 = st->critical_reads.load();
+        check(b0 && *b0 == 60 && reads_b0 == before_b0 + 9,
+              "TTL policy: cooling rescan stores a cool core reading");
+        st->core_margin.store(20); // core jumps to 80 C again
+        st->pkg_margin.store(38);  // package +2 C (60 -> 62 C), far below hot threshold
+        const auto b1 = sensors->cpu_temp_c();
+        check(b1 && *b1 == 80 && st->critical_reads.load() == reads_b0 + 9,
+              "TTL policy: a small package rise triggers a full core scan before the long TTL");
+
+        // B2) Warm (>= 75 C) shortens the scan TTL to 1 s even when the base
+        // TTL is 5 s: cached 76 C rescans after ~1.1 s, not after 5 s.
+        st->core_margin.store(24); // 76 C
+        st->pkg_margin.store(40);  // 60 C
+        const auto w0 = sensors->cpu_temp_c(); // cached core 80 -> hot -> rescans to 76
+        const int reads_w0 = st->critical_reads.load();
+        check(w0 && *w0 == 76,
+              "TTL policy: warm core (76 C) is observed by a full rescan");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+        const auto w1 = sensors->cpu_temp_c();
+        check(w1 && *w1 == 76 && st->critical_reads.load() == reads_w0 + 9,
+              "TTL policy: warm temperature rescans at ~1 s (warm TTL shorter than 5 s base TTL)");
+
+        // C) Stable cool state with a long TTL keeps the MSR scan cached: each
+        // sample reads only the package MSR.
+        st->core_margin.store(45); // 55 C
+        st->pkg_margin.store(40);  // 60 C
+        cfc::sensors_test::set_core_scan_ttl(std::chrono::milliseconds(200));
+        std::this_thread::sleep_for(std::chrono::milliseconds(220));
+        const auto c0 = sensors->cpu_temp_c(); // cached core was warm -> rescans and cools cache
+        cfc::sensors_test::set_core_scan_ttl(std::chrono::milliseconds(5000));
+        check(c0 && *c0 == 60, "TTL policy: cool stable baseline restored");
+        st->critical_reads.store(0);
+        bool stable_ok = true;
+        for (int i = 0; i < 5; ++i) {
+            const auto t = sensors->cpu_temp_c();
+            if (!t || *t != 60)
+                stable_ok = false;
+        }
+        const int stable_reads = st->critical_reads.load();
+        std::printf("[perf] cool_cached_5_samples_msr_reads=%d (no_cache_would_be=%d)\n",
+                    stable_reads, 5 * 9);
+        check(stable_ok && stable_reads == 5,
+              "TTL policy: 5 stable cool samples issue only 5 package MSR reads, not 5 full scans");
+
+        // D) Topology change (8 -> 4 logical CPUs) invalidates the cache: the
+        // next sample immediately rescans package + 4 cores and uses the new
+        // topology count.
+        cfc::sensors_test::set_test_topology({4});
+        const int before_topo = st->critical_reads.load();
+        const auto d0 = sensors->cpu_temp_c();
+        const int topo_reads = st->critical_reads.load() - before_topo;
+        check(d0 && *d0 == 60 && topo_reads == 5,
+              "TTL policy: topology change invalidates the cached core scan immediately");
+        const int before_after_topo = st->critical_reads.load();
+        const auto d1 = sensors->cpu_temp_c();
+        check(d1 && *d1 == 60 && st->critical_reads.load() == before_after_topo + 1,
+              "TTL policy: after invalidation the new topology cached sample reads package only");
+
+        // E) Failure must never leave an old core value visible: force the
+        // core scan to fail on an expired refresh; result is package-only.
+        cfc::sensors_test::set_core_scan_ttl(std::chrono::milliseconds(150));
+        std::this_thread::sleep_for(std::chrono::milliseconds(180));
+        st->fail_core_reads.store(true);
+        st->pkg_margin.store(38); // 62 C package
+        st->core_margin.store(15); // would be 85 C if stale/read succeeded
+        const int before_fail = st->critical_reads.load();
+        const auto e0 = sensors->cpu_temp_c();
+        const int fail_reads = st->critical_reads.load() - before_fail;
+        check(e0 && *e0 == 62 && fail_reads == 5,
+              "TTL policy: failed core refresh reports package only (62 C), never the old cached core");
+        const int before_fail2 = st->critical_reads.load();
+        const auto e1 = sensors->cpu_temp_c();
+        check(e1 && *e1 == 62 && st->critical_reads.load() > before_fail2,
+              "TTL policy: invalidated cache retries the scan instead of reusing old core data");
+        st->fail_core_reads.store(false);
+        st->core_margin.store(25); // 75 C
+        const auto e2 = sensors->cpu_temp_c();
+        check(e2 && *e2 == 75,
+              "TTL policy: core scan recovers on the next successful read");
+    }
+    cfc::sensors_test::set_core_scan_ttl(std::chrono::milliseconds(0));
+    cfc::sensors_test::set_disable_gpu_detection_for_test(false);
+    cfc::sensors_test::clear_test_topology();
+    cfc::msr::set_test_hooks({});
+}
+
 void test_cpu_auto_core_scan_scale_by_logical_processors() {
     cfc::sensors_test::set_disable_gpu_detection_for_test(true);
     const std::vector<std::vector<std::uint32_t>> topologies = {
@@ -4846,6 +5225,610 @@ void test_control_snapshot_carries_ec_fault_reason() {
     }
 }
 
+// ---- P1-1: auxiliary sensor/EC reads must never block CPU control ----------
+
+struct BlockingAuxState {
+    mutable std::mutex mu;
+    std::condition_variable cv;
+    // 1 = energy, 2 = GPU meter, 3 = GPU clients
+    std::atomic<int> channel{0};
+    std::atomic<int> block_on_call{0};
+    std::atomic<bool> entered{false};
+    std::atomic<bool> release{false};
+    std::atomic<bool> alive{true};
+    std::atomic<bool> saw_alive_after_release{false};
+    std::atomic<int> cpu_reads{0};
+    std::atomic<int> cpu_temp{50};
+    std::atomic<int> presence{0}; // GpuPresence: 0 Absent, 1 Present
+    std::atomic<int> gpu_util{0};
+    std::atomic<int> gpu_initial{60};
+    std::atomic<int> gpu_recovered{67};
+    std::atomic<int> stale_gpu_temp{99};
+    std::atomic<std::uint64_t> energy{0};
+    std::atomic<int> energy_calls{0};
+    std::atomic<int> gpu_meter_calls{0};
+    std::atomic<int> gpu_clients_calls{0};
+
+    bool should_block(int ch, int call) {
+        if (channel.load(std::memory_order_acquire) != ch)
+            return false;
+        int expected = call;
+        return block_on_call.compare_exchange_strong(expected, 0, std::memory_order_acq_rel);
+    }
+
+    void block_now() {
+        entered.store(true, std::memory_order_release);
+        std::unique_lock lock(mu);
+        cv.notify_all();
+        cv.wait_for(lock, std::chrono::milliseconds(8000), [&] { return release.load(); });
+        saw_alive_after_release.store(alive.load(std::memory_order_acquire),
+                                       std::memory_order_release);
+    }
+
+    void unblock() {
+        {
+            std::lock_guard lock(mu);
+            release.store(true, std::memory_order_release);
+        }
+        cv.notify_all();
+    }
+};
+
+class BlockingAuxSensors final : public cfc::ISensors {
+public:
+    explicit BlockingAuxSensors(std::shared_ptr<BlockingAuxState> state)
+        : state_(std::move(state)) {}
+    ~BlockingAuxSensors() override { state_->alive.store(false, std::memory_order_release); }
+
+    bool open(std::string*) override { return true; }
+    std::optional<int> cpu_temp_c() override {
+        state_->cpu_reads.fetch_add(1);
+        return state_->cpu_temp.load(std::memory_order_acquire);
+    }
+    std::optional<std::uint64_t> cpu_energy_uj() override {
+        const int call = state_->energy_calls.fetch_add(1) + 1;
+        if (state_->should_block(1, call)) {
+            const std::uint64_t stale = state_->energy.load(std::memory_order_acquire);
+            state_->energy.fetch_add(5'000'000ULL, std::memory_order_acq_rel);
+            state_->block_now();
+            return stale; // old value captured before the block
+        }
+        return state_->energy.fetch_add(5'000'000ULL, std::memory_order_acq_rel) + 5'000'000ULL;
+    }
+    void detect_gpu() override {}
+    cfc::GpuPresence gpu_presence() const override {
+        return state_->presence.load(std::memory_order_acquire) ? cfc::GpuPresence::Present
+                                                                : cfc::GpuPresence::Absent;
+    }
+    cfc::QueryStatus gpu_meter(cfc::GpuMeter* out) override {
+        if (!out)
+            return cfc::QueryStatus::Failed;
+        const int call = state_->gpu_meter_calls.fetch_add(1) + 1;
+        if (state_->should_block(2, call)) {
+            state_->block_now();
+            *out = {state_->stale_gpu_temp.load(std::memory_order_acquire), 77.0, 0, true};
+            return cfc::QueryStatus::Ok;
+        }
+        const int temp = call == 1 ? state_->gpu_initial.load(std::memory_order_acquire)
+                                   : state_->gpu_recovered.load(std::memory_order_acquire);
+        *out = {temp, 20.0, state_->gpu_util.load(std::memory_order_acquire), true};
+        return cfc::QueryStatus::Ok;
+    }
+    cfc::QueryStatus gpu_clients(const std::vector<std::string>&,
+                                 cfc::GpuProcList* out) override {
+        if (!out)
+            return cfc::QueryStatus::Failed;
+        const int call = state_->gpu_clients_calls.fetch_add(1) + 1;
+        if (state_->should_block(3, call)) {
+            state_->block_now();
+            // Obsolete idle result from before the block: must be discarded.
+            out->names.clear();
+            out->unidentified = false;
+            out->in_use = false;
+            return cfc::QueryStatus::Ok;
+        }
+        out->names = {"test-client.exe"};
+        out->unidentified = false;
+        out->in_use = true;
+        return cfc::QueryStatus::Ok;
+    }
+    std::string temp_source_name() const override { return "blocking-aux"; }
+    std::string cpu_temp_debug() const override { return "fast-debug"; }
+
+private:
+    std::shared_ptr<BlockingAuxState> state_;
+};
+
+struct RpmBlockState {
+    RpmBlockState() {
+        speed[0].store(20);
+        speed[1].store(20);
+    }
+    std::mutex mu;
+    std::condition_variable cv;
+    std::atomic<int> block_on_call{1};
+    std::atomic<bool> entered{false};
+    std::atomic<bool> release{false};
+    std::atomic<bool> alive{true};
+    std::atomic<bool> saw_alive_after_release{false};
+    std::atomic<int> rpm_calls{0};
+    std::atomic<int> speed_calls{0};
+    std::atomic<int> auto_calls{0};
+    std::atomic<int> speed[2];
+
+    bool should_block(int call) {
+        int expected = call;
+        return block_on_call.compare_exchange_strong(expected, 0, std::memory_order_acq_rel);
+    }
+    void block_now() {
+        entered.store(true, std::memory_order_release);
+        std::unique_lock lock(mu);
+        cv.notify_all();
+        cv.wait_for(lock, std::chrono::milliseconds(8000), [&] { return release.load(); });
+        saw_alive_after_release.store(alive.load(std::memory_order_acquire),
+                                       std::memory_order_release);
+    }
+    void unblock() {
+        {
+            std::lock_guard lock(mu);
+            release.store(true, std::memory_order_release);
+        }
+        cv.notify_all();
+    }
+};
+
+class BlockingRpmEc final : public cfc::IEc {
+public:
+    explicit BlockingRpmEc(std::shared_ptr<RpmBlockState> state) : state_(std::move(state)) {}
+    ~BlockingRpmEc() override { state_->alive.store(false, std::memory_order_release); }
+
+    bool init(std::string*) override { return true; }
+    int set_speed(int fan, int percent) override {
+        if (fan != 1 && fan != 2)
+            return -1;
+        state_->speed[fan - 1].store(percent, std::memory_order_release);
+        state_->speed_calls.fetch_add(1);
+        return 0;
+    }
+    int set_auto(int) override {
+        state_->auto_calls.fetch_add(1);
+        return 0;
+    }
+    bool read_rpms(int* fan1_rpm, int* fan2_rpm) override {
+        if (!fan1_rpm || !fan2_rpm)
+            return false;
+        const int call = state_->rpm_calls.fetch_add(1) + 1;
+        if (state_->should_block(call)) {
+            state_->block_now();
+            *fan1_rpm = 111; // stale values from the blocked call
+            *fan2_rpm = 222;
+            return true;
+        }
+        *fan1_rpm = 3333;
+        *fan2_rpm = 4444;
+        return true;
+    }
+    const char* backend() const override { return "blocking-rpm"; }
+
+private:
+    std::shared_ptr<RpmBlockState> state_;
+};
+
+cfc::Curves make_blocking_test_curves(bool show_rpm, bool show_power) {
+    auto curves = cfc::default_curves();
+    curves.interval_sec = 1;
+    curves.transition_c = 0;
+    curves.rate_limit = false;
+    curves.tick_ms = 50;
+    curves.show_rpm = show_rpm;
+    curves.show_power = show_power;
+    curves.cpu.points = {{0, 30}, {100, 80}};
+    curves.gpu.points = {{0, 40}, {100, 80}};
+    return curves;
+}
+
+bool check_cpu_control_during_block(cfc::Control& control, FakeEc& ec,
+                                    const cfc::Curves& curves, std::atomic<int>& cpu_temp,
+                                    const char* label, long long& temp_ms, long long& fan_ms) {
+    const int expected_target = curves.cpu.speed_at(80);
+    const auto started = Clock::now();
+    cpu_temp.store(80, std::memory_order_release);
+    const bool temp_ok = wait_until(
+        [&] { return control.snapshot().fans[0].temp == 80; }, 2400ms);
+    temp_ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count();
+    const bool fan_ok =
+        wait_until([&] { return ec.speed(1) == expected_target; }, 2400ms);
+    fan_ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count();
+    if (!temp_ok || !fan_ok)
+        std::printf("[FAIL detail] %s temp_ok=%d fan_ok=%d temp=%d speed=%d expected=%d\n",
+                    label, temp_ok ? 1 : 0, fan_ok ? 1 : 0, control.snapshot().fans[0].temp,
+                    ec.speed(1), expected_target);
+    return temp_ok && fan_ok;
+}
+
+void test_aux_energy_block_does_not_stall_cpu_control() {
+    const auto cfg = make_config(200);
+    auto curves = make_blocking_test_curves(false, true);
+    auto state = std::make_shared<BlockingAuxState>();
+    state->channel.store(1);
+    state->block_on_call.store(1);
+    state->presence.store(0);
+    auto timed = cfc::make_timed_sensors(std::make_unique<BlockingAuxSensors>(state),
+                                         std::chrono::milliseconds(1200), false);
+    FakeEc ec;
+    std::string err;
+    check(timed->open(&err), "P1-1 energy block: timed sensors open");
+    cfc::Control control(cfg, ec, *timed, &curves);
+    check(control.probe(&err), "P1-1 energy block: probe succeeds");
+    control.start(true);
+    const bool entered = wait_until([&] { return state->entered.load(); }, 1500ms);
+    check(entered, "P1-1 energy block: energy read entered the blocking call");
+    const auto block_started = Clock::now();
+    long long temp_ms = 0;
+    long long fan_ms = 0;
+    const bool cpu_ok =
+        check_cpu_control_during_block(control, ec, curves, state->cpu_temp,
+                                       "P1-1 energy", temp_ms, fan_ms);
+    const std::uint64_t seq_start = control.snapshot_sequence();
+    bool seq_advanced = false;
+    while (std::chrono::steady_clock::now() - block_started < std::chrono::milliseconds(5300)) {
+        if (control.snapshot_sequence() >= seq_start + 3)
+            seq_advanced = true;
+        std::this_thread::sleep_for(30ms);
+    }
+    const auto blocked_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - block_started).count();
+    const auto snap = control.snapshot();
+    std::printf("[perf] aux_block=energy blocked_ms=%lld cpu_update_ms=%lld fan_update_ms=%lld "
+                "snapshot_seq_delta=%llu\n",
+                static_cast<long long>(blocked_ms), temp_ms, fan_ms,
+                static_cast<unsigned long long>(control.snapshot_sequence() - seq_start));
+    check(cpu_ok && temp_ms < 2200 && fan_ms < 2200,
+          "P1-1 energy block: CPU temperature and CPU fan target still update promptly");
+    check(seq_advanced && seq_start > 0 && !control.halted() && !snap.cpu_temp_fault &&
+              !snap.sensor_unresponsive && snap.fans[0].temp == 80,
+          "P1-1 energy block: snapshot publishing continues while energy is blocked");
+    state->unblock();
+    const int calls_before_release = state->energy_calls.load();
+    const bool recovered = wait_until(
+        [&] {
+            const auto s = control.snapshot();
+            return s.fans[0].avg_power > 0.0 && state->energy_calls.load() >= 3;
+        },
+        6500ms);
+    check(recovered && calls_before_release == 1 && !control.halted(),
+          "P1-1 energy block: power display recovers and updates after the blocked read returns");
+    control.stop();
+}
+
+void test_aux_gpu_meter_block_does_not_stall_cpu_control() {
+    const auto cfg = make_config(200);
+    auto curves = make_blocking_test_curves(false, false);
+    auto state = std::make_shared<BlockingAuxState>();
+    state->channel.store(2);
+    state->block_on_call.store(2); // call 1 succeeds and primes the cache; call 2 blocks
+    state->presence.store(1);
+    state->gpu_util.store(100);
+    state->gpu_initial.store(60);
+    state->gpu_recovered.store(67);
+    state->stale_gpu_temp.store(99);
+    auto timed = cfc::make_timed_sensors(std::make_unique<BlockingAuxSensors>(state),
+                                         std::chrono::milliseconds(1200), false);
+    FakeEc ec;
+    std::string err;
+    check(timed->open(&err), "P1-1 gpu meter block: timed sensors open");
+    cfc::Control control(cfg, ec, *timed, &curves);
+    check(control.probe(&err), "P1-1 gpu meter block: probe succeeds");
+    control.start(true);
+    const bool entered = wait_until([&] { return state->entered.load(); }, 4000ms);
+    check(entered, "P1-1 gpu meter block: second GPU meter read entered the blocking call");
+    const bool primed = wait_until(
+        [&] {
+            const auto s = control.snapshot();
+            return s.fans[1].temp == 60 && s.gpu_mode;
+        },
+        1500ms);
+    check(primed, "P1-1 gpu meter block: cached fresh GPU temperature primed before the block");
+    const auto block_started = Clock::now();
+    long long temp_ms = 0;
+    long long fan_ms = 0;
+    const bool cpu_ok =
+        check_cpu_control_during_block(control, ec, curves, state->cpu_temp,
+                                       "P1-1 gpu meter", temp_ms, fan_ms);
+    const std::uint64_t seq_start = control.snapshot_sequence();
+    bool seq_advanced = false;
+    bool saw_stale = false;
+    bool saw_cached_while_blocked = true;
+    while (std::chrono::steady_clock::now() - block_started < std::chrono::milliseconds(5300)) {
+        const auto s = control.snapshot();
+        if (control.snapshot_sequence() >= seq_start + 3)
+            seq_advanced = true;
+        if (s.fans[1].temp == 99)
+            saw_stale = true;
+        if (s.fans[1].temp != 60 || !s.gpu_mode)
+            saw_cached_while_blocked = false;
+        std::this_thread::sleep_for(25ms);
+    }
+    const auto blocked_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - block_started).count();
+    std::printf("[perf] aux_block=gpu_meter blocked_ms=%lld cpu_update_ms=%lld fan_update_ms=%lld\n",
+                static_cast<long long>(blocked_ms), temp_ms, fan_ms);
+    check(cpu_ok && temp_ms < 2200 && fan_ms < 2200,
+          "P1-1 gpu meter block: CPU temperature and CPU fan target still update promptly");
+    check(seq_advanced && saw_cached_while_blocked && !saw_stale && !control.halted(),
+          "P1-1 gpu meter block: fresh cached GPU data is used with timestamp, snapshot keeps publishing");
+    state->unblock();
+    bool recovered = false;
+    bool saw_stale_after_release = false;
+    const bool recovery_checked = wait_until(
+        [&] {
+            const auto s = control.snapshot();
+            if (s.fans[1].temp == 99)
+                saw_stale_after_release = true;
+            if (s.fans[1].temp == 67 && s.gpu_mode && !s.gpu_temp_fault &&
+                !s.fans[1].conservative_full) {
+                recovered = true;
+                return true;
+            }
+            return false;
+        },
+        6000ms);
+    // Keep watching briefly for a late stale write to ever surface.
+    const auto watch_until = Clock::now() + std::chrono::milliseconds(400);
+    while (Clock::now() < watch_until) {
+        if (control.snapshot().fans[1].temp == 99)
+            saw_stale_after_release = true;
+        std::this_thread::sleep_for(20ms);
+    }
+    check(recovery_checked && recovered && !saw_stale_after_release,
+          "P1-1 gpu meter block: fresh reading updates after recovery and stale old result never overwrites it");
+    control.stop();
+}
+
+void test_aux_gpu_clients_block_does_not_stall_cpu_control() {
+    auto cfg = make_config(200);
+    cfg.gpu_detect.enabled = true;
+    cfg.gpu_detect.delay_ms = 30000;
+    cfg.gpu_detect.sleep_temp = 70;
+    auto curves = make_blocking_test_curves(false, false);
+    auto state = std::make_shared<BlockingAuxState>();
+    state->channel.store(3);
+    state->block_on_call.store(1);
+    state->presence.store(1);
+    state->gpu_util.store(0);
+    state->gpu_initial.store(60);
+    state->gpu_recovered.store(60);
+    auto timed = cfc::make_timed_sensors(std::make_unique<BlockingAuxSensors>(state),
+                                         std::chrono::milliseconds(1200), false);
+    FakeEc ec;
+    std::string err;
+    check(timed->open(&err), "P1-1 gpu clients block: timed sensors open");
+    cfc::Control control(cfg, ec, *timed, &curves);
+    check(control.probe(&err), "P1-1 gpu clients block: probe succeeds");
+    control.start(true);
+    const bool entered = wait_until([&] { return state->entered.load(); }, 4500ms);
+    check(entered, "P1-1 gpu clients block: GPU process query entered the blocking call");
+    const auto block_started = Clock::now();
+    long long temp_ms = 0;
+    long long fan_ms = 0;
+    const bool cpu_ok =
+        check_cpu_control_during_block(control, ec, curves, state->cpu_temp,
+                                       "P1-1 gpu clients", temp_ms, fan_ms);
+    const std::uint64_t seq_start = control.snapshot_sequence();
+    bool seq_advanced = false;
+    bool gpu_mode_stayed = true;
+    bool saw_stale_idle_pause = false;
+    while (std::chrono::steady_clock::now() - block_started < std::chrono::milliseconds(5300)) {
+        const auto s = control.snapshot();
+        if (control.snapshot_sequence() >= seq_start + 3)
+            seq_advanced = true;
+        if (!s.gpu_mode || s.fans[1].temp != 60)
+            gpu_mode_stayed = false;
+        if (!s.gpu_mode && s.fans[1].temp == 60)
+            saw_stale_idle_pause = true;
+        std::this_thread::sleep_for(25ms);
+    }
+    const auto blocked_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - block_started).count();
+    std::printf("[perf] aux_block=gpu_clients blocked_ms=%lld cpu_update_ms=%lld fan_update_ms=%lld\n",
+                static_cast<long long>(blocked_ms), temp_ms, fan_ms);
+    check(cpu_ok && temp_ms < 2200 && fan_ms < 2200,
+          "P1-1 gpu clients block: CPU temperature and CPU fan target still update promptly");
+    check(seq_advanced && gpu_mode_stayed && !saw_stale_idle_pause && !control.halted(),
+          "P1-1 gpu clients block: stale idle result does not pause GPU metering; snapshot keeps publishing");
+    state->unblock();
+    const bool recovered = wait_until(
+        [&] {
+            const auto s = control.snapshot();
+            return state->gpu_clients_calls.load() >= 2 && s.gpu_mode && !s.gpu_temp_fault &&
+                   !s.sensor_unresponsive;
+        },
+        8500ms);
+    check(recovered && state->gpu_clients_calls.load() >= 2 && !control.halted(),
+          "P1-1 gpu clients block: process query recovers and GPU mode stays active (no stale idle pause)");
+    control.stop();
+}
+
+void test_aux_rpm_block_does_not_stall_cpu_control() {
+    const auto cfg = make_config(200);
+    auto curves = make_blocking_test_curves(true, false);
+    auto state = std::make_shared<RpmBlockState>();
+    state->block_on_call.store(1);
+    auto timed = cfc::make_timed_ec(std::make_unique<BlockingRpmEc>(state),
+                                    std::chrono::milliseconds(1200));
+    std::string err;
+    check(timed->init(&err), "P1-1 rpm block: timed EC init succeeds");
+    FakeSensors sensors;
+    sensors.gpu_is_present = false;
+    cfc::Control control(cfg, *timed, sensors, &curves);
+    check(control.probe(&err), "P1-1 rpm block: probe succeeds");
+    control.start(true);
+    const bool entered = wait_until([&] { return state->entered.load(); }, 2000ms);
+    check(entered, "P1-1 rpm block: RPM read entered the blocking call");
+    const auto block_started = Clock::now();
+    const int expected_target = curves.cpu.speed_at(80);
+    const auto started = Clock::now();
+    sensors.cpu_temp.store(80);
+    const bool temp_ok = wait_until([&] { return control.snapshot().fans[0].temp == 80; }, 2400ms);
+    const long long temp_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count();
+    const bool fan_ok = wait_until(
+        [&] {
+            return state->speed[0].load(std::memory_order_acquire) == expected_target;
+        },
+        2400ms);
+    const long long fan_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count();
+    const std::uint64_t seq_start = control.snapshot_sequence();
+    bool seq_advanced = false;
+    bool saw_stale_rpm = false;
+    while (std::chrono::steady_clock::now() - block_started < std::chrono::milliseconds(5300)) {
+        const auto s = control.snapshot();
+        if (control.snapshot_sequence() >= seq_start + 3)
+            seq_advanced = true;
+        if (s.fans[0].rpm == 111 || s.fans[1].rpm == 222)
+            saw_stale_rpm = true;
+        std::this_thread::sleep_for(25ms);
+    }
+    const auto blocked_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - block_started).count();
+    std::printf("[perf] aux_block=rpm blocked_ms=%lld cpu_update_ms=%lld fan_update_ms=%lld\n",
+                static_cast<long long>(blocked_ms), temp_ms, fan_ms);
+    check(temp_ok && fan_ok && temp_ms < 2200 && fan_ms < 2200,
+          "P1-1 rpm block: CPU temperature and CPU fan target still update promptly");
+    check(seq_advanced && !control.halted() && !control.snapshot().ec_unresponsive &&
+              state->speed_calls.load() > 0,
+          "P1-1 rpm block: snapshot keeps publishing and EC writes continue while RPM blocks");
+    state->unblock();
+    bool recovered = false;
+    bool saw_stale_rpm_after = false;
+    const bool recovery_checked = wait_until(
+        [&] {
+            const auto s = control.snapshot();
+            if (s.fans[0].rpm == 111 || s.fans[1].rpm == 222)
+                saw_stale_rpm_after = true;
+            if (s.fans[0].rpm == 3333 && s.fans[1].rpm == 4444) {
+                recovered = true;
+                return true;
+            }
+            return false;
+        },
+        5000ms);
+    const auto watch_until = Clock::now() + std::chrono::milliseconds(400);
+    while (Clock::now() < watch_until) {
+        const auto s = control.snapshot();
+        if (s.fans[0].rpm == 111 || s.fans[1].rpm == 222)
+            saw_stale_rpm_after = true;
+        std::this_thread::sleep_for(20ms);
+    }
+    check(recovery_checked && recovered && !saw_stale_rpm && !saw_stale_rpm_after &&
+              !timed->unresponsive() && !control.halted(),
+          "P1-1 rpm block: RPM recovers without tripping EC timeout latch; old result never overwrites new");
+    control.stop();
+}
+
+void test_aux_block_lifecycle_stop_start_reload_destroy() {
+    const auto cfg = make_config(200);
+    {
+        auto curves = make_blocking_test_curves(false, true);
+        auto state = std::make_shared<BlockingAuxState>();
+        state->channel.store(1);
+        state->block_on_call.store(1);
+        state->presence.store(0);
+        auto timed = cfc::make_timed_sensors(std::make_unique<BlockingAuxSensors>(state),
+                                             std::chrono::milliseconds(300), false);
+        FakeEc ec;
+        std::string err;
+        check(timed->open(&err), "P1-1 lifecycle: timed sensors open");
+        {
+            cfc::Control control(cfg, ec, *timed, &curves);
+            check(control.probe(&err), "P1-1 lifecycle: probe succeeds");
+            control.start(true);
+            const bool entered = wait_until([&] { return state->entered.load(); }, 1500ms);
+            const auto stop1_started = Clock::now();
+            control.stop();
+            const auto stop1_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      Clock::now() - stop1_started)
+                                      .count();
+            state->cpu_temp.store(70, std::memory_order_release);
+            control.start(true);
+            const bool restarted = wait_until(
+                [&] { return control.snapshot().fans[0].temp == 70; }, 1200ms);
+            const auto stop2_started = Clock::now();
+            control.stop();
+            const auto stop2_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      Clock::now() - stop2_started)
+                                      .count();
+            check(entered && restarted && stop1_ms < 500 && stop2_ms < 500,
+                  "P1-1 lifecycle: stop and restart remain prompt while an auxiliary read is blocked");
+        }
+        const auto destroy_started = Clock::now();
+        timed.reset();
+        const auto destroy_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - destroy_started)
+                .count();
+        check(destroy_ms < 500 && state->alive.load(),
+              "P1-1 lifecycle: destroying the sensor wrapper does not block or free the backend in use");
+        // A fresh Reload-style instance works independently while the old call is stuck.
+        auto fresh_state = std::make_shared<BlockingAuxState>();
+        fresh_state->presence.store(0);
+        auto fresh = cfc::make_timed_sensors(std::make_unique<BlockingAuxSensors>(fresh_state),
+                                             std::chrono::milliseconds(300), false);
+        FakeEc fresh_ec;
+        std::string fresh_err;
+        check(fresh->open(&fresh_err), "P1-1 lifecycle: fresh sensors open during old block");
+        cfc::Control fresh_control(cfg, fresh_ec, *fresh, &curves);
+        check(fresh_control.probe(&fresh_err), "P1-1 lifecycle: fresh probe succeeds");
+        fresh_control.start(true);
+        const bool fresh_ok = wait_until(
+            [&] { return fresh_control.snapshot().fans[0].temp == 50; }, 1200ms);
+        fresh_control.stop();
+        check(fresh_ok, "P1-1 lifecycle: reload/start works while the old blocked call is still stuck");
+        fresh.reset();
+        state->unblock();
+        const bool freed = wait_until(
+            [&] { return !state->alive.load(std::memory_order_acquire); }, 2500ms);
+        check(freed && state->saw_alive_after_release.load(),
+              "P1-1 lifecycle: blocked sensor call returns to a live backend, then releases it");
+    }
+    {
+        auto curves = make_blocking_test_curves(true, false);
+        auto state = std::make_shared<RpmBlockState>();
+        state->block_on_call.store(1);
+        auto timed = cfc::make_timed_ec(std::make_unique<BlockingRpmEc>(state),
+                                        std::chrono::milliseconds(300));
+        std::string err;
+        check(timed->init(&err), "P1-1 lifecycle rpm: timed EC init succeeds");
+        {
+            FakeSensors sensors;
+            sensors.gpu_is_present = false;
+            cfc::Control control(cfg, *timed, sensors, &curves);
+            check(control.probe(&err), "P1-1 lifecycle rpm: probe succeeds");
+            control.start(true);
+            const bool entered = wait_until([&] { return state->entered.load(); }, 1500ms);
+            const auto stop_started = Clock::now();
+            control.stop();
+            const auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     Clock::now() - stop_started)
+                                     .count();
+            check(entered && stop_ms < 500,
+                  "P1-1 lifecycle rpm: Control::stop stays prompt while RPM worker is blocked");
+        }
+        const auto destroy_started = Clock::now();
+        timed.reset();
+        const auto destroy_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - destroy_started)
+                .count();
+        check(destroy_ms < 500 && state->alive.load(),
+              "P1-1 lifecycle rpm: destroying TimedEc does not block or free the blocked backend");
+        state->unblock();
+        const bool freed = wait_until(
+            [&] { return !state->alive.load(std::memory_order_acquire); }, 2500ms);
+        check(freed && state->saw_alive_after_release.load(),
+              "P1-1 lifecycle rpm: blocked RPM call returns to a live backend, then releases it");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -4911,16 +5894,20 @@ int main() {
     test_wmi_ec_delayed_apply_and_transient_readback_do_not_latch();
     test_wmi_ec_readback_and_write_failures_latch_their_reason();
     test_wmi_set_auto_retry_never_reports_unconfirmed_as_success();
+    test_wmi_set_auto_direct_mode_field_and_conservative_states();
     test_wmi_set_auto_normal_paths_are_unchanged();
     test_unconfirmed_auto_is_reported_and_never_a_hard_failure();
+    test_inferred_auto_is_not_retried_or_claimed_confirmed();
     test_wmi_timeout_is_classified_as_timeout_not_readback_failure();
     test_wmi_dual_fan_group_writes_are_coalesced();
     test_wmi_coalescing_preserves_control_ramp_limits();
     test_dchu_fan_mode_handoff_state_machine();
+    test_dchu_fan_mode_release_retries_and_error_states();
     test_wmi_init_failure_is_retryable_and_releases_resources();
     test_msr_channels_isolate_blocked_aux_and_serialize_critical();
     test_msr_timed_sensors_stuck_aux_and_reload_isolation();
     test_cpu_auto_core_scan_cache_and_hot_refresh();
+    test_cpu_auto_core_scan_dynamic_ttl_policy();
     test_cpu_auto_core_scan_scale_by_logical_processors();
     test_first_start_samples_immediately_and_start_is_idempotent();
     test_first_start_failure_enters_safe_fault_policy();
@@ -4928,6 +5915,11 @@ int main() {
     test_engine_first_start_and_reload_sample_immediately();
     test_ui_retry_waiting_pause_and_supersede_rules();
     test_control_snapshot_carries_ec_fault_reason();
+    test_aux_energy_block_does_not_stall_cpu_control();
+    test_aux_gpu_meter_block_does_not_stall_cpu_control();
+    test_aux_gpu_clients_block_does_not_stall_cpu_control();
+    test_aux_rpm_block_does_not_stall_cpu_control();
+    test_aux_block_lifecycle_stop_start_reload_destroy();
 
     std::printf("\n%s (%d failure%s)\n", g_failures == 0 ? "PASS" : "FAIL", g_failures,
                 g_failures == 1 ? "" : "s");

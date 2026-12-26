@@ -7,8 +7,10 @@
 
 namespace cfc::sensors_test {
 
-// TTL of the cached hottest-core scan used by the "auto" CPU temperature
-// source. Default 5000 ms. Passing <= 0 restores the default.
+// Base TTL of the cached hottest-core scan used by the "auto" CPU temperature
+// source. Default 2000 ms (warm temperatures shorten it to 1 s; hot
+// temperatures and rising package temperatures rescan immediately). Passing
+// <= 0 restores the default.
 void set_core_scan_ttl(std::chrono::milliseconds ttl);
 std::chrono::milliseconds core_scan_ttl();
 

@@ -160,6 +160,7 @@ public:
     int set_auto(int fan) override {
         if (fan != 1 && fan != 2)
             return -1;
+        note_auto_state(fan, AutoHandBackState::NotSent);
         const auto deadline = clock::now() + set_auto_budget_;
         std::unique_lock<std::timed_mutex> lock(mu_, std::defer_lock);
         if (!lock.try_lock_until(deadline)) {
@@ -181,22 +182,26 @@ public:
             errorf("WMI set_auto(fan {}): budget exhausted before the write", fan);
             return -1;
         }
+        // Method 0x69 has no direct Auto state field in the WMBB interface:
+        // io_.read_auto_mode is null in production. Record each stage so
+        // callers can tell "not sent" / "sent but not accepted" / "accepted,
+        // verification pending" from the final verification outcome.
+        note_auto_state(fan, AutoHandBackState::CommandSent);
         const bool ok = io_.set_auto(fan == 1 ? 0x1u : 0x2u);
         if (!ok) {
             wake_cv_.notify_all();
             return -1;
         }
         if (manual_touched_[fan - 1]) {
+            note_auto_state(fan, AutoHandBackState::CommandAccepted);
             // The BIOS returns the method id even when the write was skipped
-            // (ECOK=0), so a successful call proves nothing. The fan was driven
-            // with a manual duty before: auto mode is only confirmed when the
-            // readback no longer matches that manual duty. This is a heuristic
-            // (a fan curve that lands within kDutyTolerance of the last manual
-            // duty looks the same), so an unconfirmed readback leaves the fan in
-            // the explicit pending state: nothing is cleaned up, and every retry
-            // re-sends set_auto and repeats the readback confirmation with the
-            // same saved manual duty. A retry can never report success without
-            // a fresh confirming readback.
+            // (ECOK=0), so a successful interface call proves nothing. A duty
+            // change away from the last manual duty is also NOT direct proof:
+            // an Auto curve can land near the old duty, EC may not have
+            // switched, or another actor may have changed duty. Only a
+            // reliable direct status field (read_auto_mode) can confirm Auto;
+            // without one, duty movement is reported as InferredByDuty with
+            // kEcAutoInferred and the pending hand-back protection is kept.
             const int manual_duty = duty_[fan - 1];
             auto_pending_[fan - 1] = true;
             auto_mode_[fan - 1] = false;
@@ -205,13 +210,26 @@ public:
             // auto value, which is not a manual-write mismatch. The saved duty_
             // baseline is kept for the confirmation comparison above.
             wrote_ = false;
-            bool confirmed = false;
+            bool direct_confirmed = false;
+            bool known_manual = false;
+            bool duty_moved = false;
             for (int attempt = 0; attempt < 5 && clock::now() < deadline; ++attempt) {
+                const int direct_mode = io_.read_auto_mode ? io_.read_auto_mode(fan) : -1;
+                if (direct_mode == 1) {
+                    direct_confirmed = true;
+                    break;
+                }
+                if (direct_mode == 0)
+                    known_manual = true;
                 wmi::FanInfo info;
                 if (io_.read_fan_info(fan, &info)) {
                     if (info.duty >= 0 && std::abs(info.duty - manual_duty) > kDutyTolerance) {
-                        confirmed = true;
-                        break;
+                        duty_moved = true;
+                        // Without a direct status field there is nothing more
+                        // this call can prove: classify as indirect evidence
+                        // now instead of pretending a confirmed hand-back.
+                        if (!io_.read_auto_mode)
+                            break;
                     }
                 } else if (io_.unresponsive && io_.unresponsive()) {
                     break;
@@ -222,33 +240,46 @@ public:
                     std::this_thread::sleep_for(slice);
                 }
             }
-            if (!confirmed) {
+            if (direct_confirmed) {
+                // Confirmed by the direct state field: only now finish the
+                // hand-off and drop the baseline.
+                note_auto_state(fan, AutoHandBackState::DirectConfirmed);
+                manual_touched_[fan - 1] = false;
+                auto_pending_[fan - 1] = false;
+                auto_mode_[fan - 1] = true;
+                duty_[fan - 1] = -1;
+                wrote_ = false;
+                write_failures_ = 0;
+                read_failures_ = 0;
+                strikes_ = 0;
+                repair_attempted_ = false;
                 wake_cv_.notify_all();
-                if (io_.unresponsive && io_.unresponsive()) {
-                    errorf("WMI set_auto(fan {}) accepted but the timeout latch prevented readback "
-                           "confirmation",
-                           fan);
-                    return -1;
-                }
-                errorf("WMI set_auto(fan {}) accepted; readback stayed within {} duty steps of the "
-                       "manual duty {} within the {} ms budget; EC auto hand-back is unconfirmed "
-                       "(pending confirmation on retry)",
-                       fan, kDutyTolerance, manual_duty, set_auto_budget_.count());
-                return kEcAutoUnconfirmed;
+                return 0;
             }
-            // Confirmed: only now finish the hand-off and drop the baseline.
-            manual_touched_[fan - 1] = false;
-            auto_pending_[fan - 1] = false;
-            auto_mode_[fan - 1] = true;
-            duty_[fan - 1] = -1;
-            wrote_ = false;
-            write_failures_ = 0;
-            read_failures_ = 0;
-            strikes_ = 0;
-            repair_attempted_ = false;
             wake_cv_.notify_all();
-            return 0;
+            if (io_.unresponsive && io_.unresponsive()) {
+                note_auto_state(fan, AutoHandBackState::Unconfirmed);
+                errorf("WMI set_auto(fan {}) accepted but the timeout latch prevented readback "
+                       "confirmation; EC auto state is unconfirmed (fan may still be manual)",
+                       fan);
+                return -1;
+            }
+            if (duty_moved && !known_manual) {
+                note_auto_state(fan, AutoHandBackState::InferredByDuty);
+                logf("WMI set_auto(fan {}): duty moved away from manual duty {} within {} steps, "
+                     "but WMBB has no direct Auto/Manual state field; EC auto hand-back is only "
+                     "inferred (not confirmed; hand-back protection kept)",
+                     fan, manual_duty, kDutyTolerance);
+                return kEcAutoInferred;
+            }
+            note_auto_state(fan, AutoHandBackState::Unconfirmed);
+            errorf("WMI set_auto(fan {}) accepted; readback stayed within {} duty steps of the "
+                   "manual duty {} within the {} ms budget; EC auto hand-back is unconfirmed "
+                   "(pending confirmation on retry)",
+                   fan, kDutyTolerance, manual_duty, set_auto_budget_.count());
+            return kEcAutoUnconfirmed;
         }
+        note_auto_state(fan, AutoHandBackState::CommandAccepted);
         auto_pending_[fan - 1] = false;
         auto_mode_[fan - 1] = true;
         duty_[fan - 1] = -1;
@@ -281,6 +312,11 @@ public:
     }
 
     const char* backend() const override { return "WMI"; }
+    AutoHandBackState auto_hand_back_state(int fan) const override {
+        if (fan != 1 && fan != 2)
+            return AutoHandBackState::Unconfirmed;
+        return auto_state_[fan - 1].load(std::memory_order_acquire);
+    }
     bool unresponsive() const override {
         return io_timeout() || failed_latched_.load(std::memory_order_acquire);
     }
@@ -297,6 +333,9 @@ public:
 
 private:
     bool io_timeout() const { return io_.unresponsive && io_.unresponsive(); }
+    void note_auto_state(int fan, AutoHandBackState state) {
+        auto_state_[fan - 1].store(state, std::memory_order_release);
+    }
 
     // A timeout latch belongs to the underlying WMI session: once that session
     // becomes responsive again, the timeout-induced backend stop is cleared so
@@ -476,6 +515,9 @@ private:
     int read_failures_ = 0;
     int write_failures_ = 0;
     bool auto_mode_[2] = {false, false};
+    std::atomic<AutoHandBackState> auto_state_[2]{
+        AutoHandBackState::NotSent,
+        AutoHandBackState::NotSent};
     // True when set_auto was accepted by the BIOS but the readback has not yet
     // confirmed that the fan left manual duty. While pending, set_speed must
     // refuse writes and a retry must repeat the full confirmation.

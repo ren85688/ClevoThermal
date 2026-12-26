@@ -51,7 +51,19 @@ public:
 // unresponsive() reflects ONLY the core temperature channel: a dead GPU query
 // or dead energy counter degrades that feature (returns Timeout/nullopt, fails
 // fast afterwards) while CPU temperature control keeps running.
-class TimedSensors final : public ISensors {
+class TimedSensors final : public ISensors, public IAuxSensorPoller {
+    struct EnergyAsyncResult {
+        std::optional<std::uint64_t> value;
+    };
+    struct GpuMeterAsyncResult {
+        QueryStatus status = QueryStatus::Failed;
+        GpuMeter meter;
+    };
+    struct GpuClientsAsyncResult {
+        QueryStatus status = QueryStatus::Failed;
+        GpuProcList procs;
+    };
+
 public:
     TimedSensors(std::shared_ptr<ISensors> inner, std::chrono::milliseconds timeout,
                  bool process_lifetime_latch)
@@ -173,7 +185,9 @@ public:
     }
 
     std::optional<std::uint64_t> cpu_energy_uj() override {
-        if (core_dead() || !energy_ || energy_->unresponsive())
+        if (core_dead() || !energy_)
+            return std::nullopt;
+        if (energy_->unresponsive() && !energy_->try_recover())
             return std::nullopt;
         struct Result {
             std::optional<std::uint64_t> value;
@@ -205,7 +219,9 @@ public:
         // backend is being torn down; fail fast like before.
         if (core_dead())
             return QueryStatus::Timeout;
-        if (!gpu_ || gpu_->unresponsive())
+        if (!gpu_)
+            return QueryStatus::Timeout;
+        if (gpu_->unresponsive() && !gpu_->try_recover())
             return QueryStatus::Timeout;
         struct Result {
             QueryStatus status = QueryStatus::Failed;
@@ -229,7 +245,9 @@ public:
             return QueryStatus::Failed;
         if (core_dead())
             return QueryStatus::Timeout;
-        if (!clients_ || clients_->unresponsive())
+        if (!clients_)
+            return QueryStatus::Timeout;
+        if (clients_->unresponsive() && !clients_->try_recover())
             return QueryStatus::Timeout;
         struct Result {
             QueryStatus status = QueryStatus::Failed;
@@ -251,6 +269,192 @@ public:
     std::string cpu_temp_debug() const override { return debug_; }
 
     std::string temp_source_name() const override { return source_; }
+
+    // ---- non-blocking auxiliary channels (IAuxSensorPoller) ---------------
+    // Each channel submits at most one task to its own existing executor and
+    // later polls for completion from the sampler loop. Result buffers are
+    // private shared_ptrs per request: a timed-out/abandoned task may keep
+    // writing its own buffer, but it can never overwrite a newer request's
+    // result (the wrapper only reads the buffer belonging to the active call).
+    AuxStartStatus start_energy() override {
+        std::lock_guard lock(aux_mu_);
+        if (energy_active_)
+            return AuxStartStatus::Busy;
+        if (core_dead() || !energy_)
+            return AuxStartStatus::Unavailable;
+        // A timed-out auxiliary call keeps running in its detached worker; once
+        // it actually returns, allow the channel to resume automatically (no
+        // Reload needed) instead of latching display-only data forever.
+        if (energy_->unresponsive() && !energy_->try_recover())
+            return AuxStartStatus::Unavailable;
+        auto result = std::make_shared<EnergyAsyncResult>();
+        const std::shared_ptr<ISensors> inner = inner_;
+        const auto start = energy_->start_async(
+            [inner, result] { result->value = inner->cpu_energy_uj(); });
+        if (start != TimedExecutor::AsyncStart::Started)
+            return start == TimedExecutor::AsyncStart::Busy ? AuxStartStatus::Busy
+                                                            : AuxStartStatus::Unavailable;
+        energy_active_ = true;
+        energy_result_ = std::move(result);
+        return AuxStartStatus::Started;
+    }
+
+    AuxPollStatus poll_energy(std::optional<std::uint64_t>* out) override {
+        std::lock_guard lock(aux_mu_);
+        if (!energy_active_)
+            return AuxPollStatus::Idle;
+        switch (energy_->poll_async()) {
+        case TimedExecutor::AsyncPoll::Idle:
+            energy_active_ = false;
+            energy_result_.reset();
+            return AuxPollStatus::Failed;
+        case TimedExecutor::AsyncPoll::Pending:
+            return AuxPollStatus::Pending;
+        case TimedExecutor::AsyncPoll::Ok: {
+            if (out && energy_result_)
+                *out = energy_result_->value;
+            energy_active_ = false;
+            energy_result_.reset();
+            return AuxPollStatus::Ok;
+        }
+        case TimedExecutor::AsyncPoll::TaskException:
+            energy_active_ = false;
+            energy_result_.reset();
+            return AuxPollStatus::Failed;
+        case TimedExecutor::AsyncPoll::Timeout:
+            energy_active_ = false;
+            energy_result_.reset();
+            errorf("sensor energy executor timed out after {} ms; CPU power display disabled",
+                   timeout_.count());
+            return AuxPollStatus::Timeout;
+        case TimedExecutor::AsyncPoll::Stopped:
+        default:
+            energy_active_ = false;
+            energy_result_.reset();
+            return AuxPollStatus::Failed;
+        }
+    }
+
+    AuxStartStatus start_gpu_meter() override {
+        std::lock_guard lock(aux_mu_);
+        if (gpu_meter_active_)
+            return AuxStartStatus::Busy;
+        if (core_dead() || !gpu_)
+            return AuxStartStatus::Unavailable;
+        if (gpu_->unresponsive() && !gpu_->try_recover())
+            return AuxStartStatus::Unavailable;
+        auto result = std::make_shared<GpuMeterAsyncResult>();
+        const std::shared_ptr<ISensors> inner = inner_;
+        const auto start = gpu_->start_async(
+            [inner, result] { result->status = inner->gpu_meter(&result->meter); });
+        if (start != TimedExecutor::AsyncStart::Started)
+            return start == TimedExecutor::AsyncStart::Busy ? AuxStartStatus::Busy
+                                                            : AuxStartStatus::Unavailable;
+        gpu_meter_active_ = true;
+        gpu_meter_result_ = std::move(result);
+        return AuxStartStatus::Started;
+    }
+
+    AuxPollStatus poll_gpu_meter(GpuMeter* out) override {
+        std::lock_guard lock(aux_mu_);
+        if (!gpu_meter_active_)
+            return AuxPollStatus::Idle;
+        switch (gpu_->poll_async()) {
+        case TimedExecutor::AsyncPoll::Idle:
+            gpu_meter_active_ = false;
+            gpu_meter_result_.reset();
+            return AuxPollStatus::Failed;
+        case TimedExecutor::AsyncPoll::Pending:
+            return AuxPollStatus::Pending;
+        case TimedExecutor::AsyncPoll::Ok: {
+            auto result = std::move(gpu_meter_result_);
+            gpu_meter_active_ = false;
+            if (!result)
+                return AuxPollStatus::Failed;
+            if (result->status == QueryStatus::Ok) {
+                if (out)
+                    *out = result->meter;
+                return AuxPollStatus::Ok;
+            }
+            return result->status == QueryStatus::Timeout ? AuxPollStatus::Timeout
+                                                          : AuxPollStatus::Failed;
+        }
+        case TimedExecutor::AsyncPoll::TaskException:
+            gpu_meter_active_ = false;
+            gpu_meter_result_.reset();
+            return AuxPollStatus::Failed;
+        case TimedExecutor::AsyncPoll::Timeout:
+            gpu_meter_active_ = false;
+            gpu_meter_result_.reset();
+            return AuxPollStatus::Timeout;
+        case TimedExecutor::AsyncPoll::Stopped:
+        default:
+            gpu_meter_active_ = false;
+            gpu_meter_result_.reset();
+            return AuxPollStatus::Failed;
+        }
+    }
+
+    AuxStartStatus start_gpu_clients(const std::vector<std::string>& exclude) override {
+        std::lock_guard lock(aux_mu_);
+        if (gpu_clients_active_)
+            return AuxStartStatus::Busy;
+        if (core_dead() || !clients_)
+            return AuxStartStatus::Unavailable;
+        if (clients_->unresponsive() && !clients_->try_recover())
+            return AuxStartStatus::Unavailable;
+        auto result = std::make_shared<GpuClientsAsyncResult>();
+        const std::shared_ptr<ISensors> inner = inner_;
+        const auto start = clients_->start_async([inner, result, exclude] {
+            result->status = inner->gpu_clients(exclude, &result->procs);
+        });
+        if (start != TimedExecutor::AsyncStart::Started)
+            return start == TimedExecutor::AsyncStart::Busy ? AuxStartStatus::Busy
+                                                            : AuxStartStatus::Unavailable;
+        gpu_clients_active_ = true;
+        gpu_clients_result_ = std::move(result);
+        return AuxStartStatus::Started;
+    }
+
+    AuxPollStatus poll_gpu_clients(GpuProcList* out) override {
+        std::lock_guard lock(aux_mu_);
+        if (!gpu_clients_active_)
+            return AuxPollStatus::Idle;
+        switch (clients_->poll_async()) {
+        case TimedExecutor::AsyncPoll::Idle:
+            gpu_clients_active_ = false;
+            gpu_clients_result_.reset();
+            return AuxPollStatus::Failed;
+        case TimedExecutor::AsyncPoll::Pending:
+            return AuxPollStatus::Pending;
+        case TimedExecutor::AsyncPoll::Ok: {
+            auto result = std::move(gpu_clients_result_);
+            gpu_clients_active_ = false;
+            if (!result)
+                return AuxPollStatus::Failed;
+            if (result->status == QueryStatus::Ok) {
+                if (out)
+                    *out = std::move(result->procs);
+                return AuxPollStatus::Ok;
+            }
+            return result->status == QueryStatus::Timeout ? AuxPollStatus::Timeout
+                                                          : AuxPollStatus::Failed;
+        }
+        case TimedExecutor::AsyncPoll::TaskException:
+            gpu_clients_active_ = false;
+            gpu_clients_result_.reset();
+            return AuxPollStatus::Failed;
+        case TimedExecutor::AsyncPoll::Timeout:
+            gpu_clients_active_ = false;
+            gpu_clients_result_.reset();
+            return AuxPollStatus::Timeout;
+        case TimedExecutor::AsyncPoll::Stopped:
+        default:
+            gpu_clients_active_ = false;
+            gpu_clients_result_.reset();
+            return AuxPollStatus::Failed;
+        }
+    }
 
     // Only the core temperature channel defines "sensors unresponsive": this is
     // what Control checks to halt software fan control. Optional channels have
@@ -282,6 +486,15 @@ private:
     std::string source_;
     std::string debug_;
     std::atomic<GpuPresence> gpu_presence_{GpuPresence::Unknown};
+    // Guard only the lightweight async bookkeeping below; the blocking work
+    // runs on the executors' own workers, never while holding aux_mu_.
+    std::mutex aux_mu_;
+    bool energy_active_ = false;
+    std::shared_ptr<EnergyAsyncResult> energy_result_;
+    bool gpu_meter_active_ = false;
+    std::shared_ptr<GpuMeterAsyncResult> gpu_meter_result_;
+    bool gpu_clients_active_ = false;
+    std::shared_ptr<GpuClientsAsyncResult> gpu_clients_result_;
 };
 
 } // namespace

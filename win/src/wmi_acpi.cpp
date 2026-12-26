@@ -352,6 +352,11 @@ bool available() { return g_available.load(std::memory_order_acquire); }
 
 bool unresponsive() { return g_unresponsive.load(std::memory_order_acquire); }
 
+// WMBB 0x63/0x64 return 4 bytes: [0] duty, [1] local temp, [2] remote temp,
+// [3] unused/reserved. There is no documented Auto/Manual status byte, and
+// 0x69 returns only the method id (even when ECOK=0 skipped the write), so
+// callers must not treat duty movement or a successful 0x69 as direct proof
+// that firmware Auto mode was restored.
 bool read_fan_info(int fan, FanInfo* out) {
     if (!out || fan < 1 || fan > 2)
         return false;

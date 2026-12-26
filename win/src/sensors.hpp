@@ -72,6 +72,37 @@ public:
     virtual bool unresponsive() const { return false; }
 };
 
+// Non-blocking auxiliary polling interface implemented by the timed sensor
+// wrapper used in production. Each channel runs on its existing per-domain
+// TimedExecutor worker; the sampler calls start once and polls from its normal
+// loop, so a blocked energy/GPU/process query never adds a waiting thread or
+// blocks CPU temperature sampling. At most one request per channel is in
+// flight (no queueing / result pile-up). After a timeout the channel returns
+// Unavailable while the detached native call is still running; once it returns,
+// start automatically clears the executor latch and resumes polling.
+enum class AuxStartStatus { Started, Busy, Unavailable };
+enum class AuxPollStatus {
+    Idle,     // no request in flight
+    Pending,  // request still running
+    Ok,       // completed; output holds the task result (energy may be nullopt)
+    Failed,   // task threw or completed without a usable result
+    Timeout,  // deadline expired or channel unavailable
+};
+
+class IAuxSensorPoller {
+public:
+    virtual ~IAuxSensorPoller() = default;
+
+    virtual AuxStartStatus start_energy() = 0;
+    virtual AuxPollStatus poll_energy(std::optional<std::uint64_t>* out) = 0;
+
+    virtual AuxStartStatus start_gpu_meter() = 0;
+    virtual AuxPollStatus poll_gpu_meter(GpuMeter* out) = 0;
+
+    virtual AuxStartStatus start_gpu_clients(const std::vector<std::string>& exclude) = 0;
+    virtual AuxPollStatus poll_gpu_clients(GpuProcList* out) = 0;
+};
+
 std::unique_ptr<ISensors> make_real_sensors(const std::string& cpu_temp_source = "auto",
                                             const std::string& temp_source = "auto");
 std::unique_ptr<ISensors> make_sim_sensors();

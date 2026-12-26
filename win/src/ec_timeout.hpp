@@ -17,10 +17,26 @@ namespace cfc {
 inline constexpr std::chrono::milliseconds kDefaultEcTimeout{15000};
 inline constexpr std::chrono::milliseconds kDefaultEcAutoTimeout{25000};
 
-// All calls are executed by one dedicated I/O thread. A caller waits only for
-// its deadline; if the native backend call hangs, the wrapper returns kEcTimeout
-// and refuses further operations. The stuck state is deliberately detached so a
-// UI shutdown is never made unbounded by an unreturned driver/WMI call.
+// Non-blocking RPM polling support implemented by make_timed_ec(). The RPM
+// query runs on its own worker so a blocked tachometer read never occupies the
+// duty-write/set_auto worker and never blocks the sampler thread. One request
+// per channel may be in flight; start/poll return immediately.
+enum class AsyncRpmStart { Started, Busy, Unavailable };
+enum class AsyncRpmPoll { Idle, Pending, Ok, Failed, Timeout };
+
+class IAsyncRpmEc {
+public:
+    virtual ~IAsyncRpmEc() = default;
+    virtual AsyncRpmStart start_read_rpms() = 0;
+    virtual AsyncRpmPoll poll_read_rpms(int* fan1_rpm, int* fan2_rpm) = 0;
+};
+
+// The ordinary write/auto calls are executed by one dedicated I/O thread (plus
+// a separate RPM worker for non-blocking tachometer polling). A caller waits
+// only for its deadline; if the native backend call hangs, the wrapper returns
+// kEcTimeout and refuses further operations. The stuck state is deliberately
+// detached so a UI shutdown is never made unbounded by an unreturned
+// driver/WMI call.
 std::unique_ptr<IEc> make_timed_ec(std::unique_ptr<IEc> inner,
                                    std::chrono::milliseconds timeout = kDefaultEcTimeout);
 

@@ -48,16 +48,32 @@ struct Reply {
 };
 
 struct State {
-    std::unique_ptr<IEc> inner;
+    // Shared with in-flight workers (including the detached RPM worker): a
+    // blocked inner call keeps its backend alive even after the timed wrapper
+    // is destroyed. State is released when the last worker exits.
+    std::shared_ptr<IEc> inner;
     std::mutex mu;
     std::condition_variable cv;
     bool stop = false;
     bool request_ready = false;
     bool reply_ready = false;
+    bool in_task = false;
     bool worker_exited = false;
     std::uint64_t reply_id = 0;
     Request request{};
     Reply reply{};
+    // Independent one-slot RPM channel (own worker, never queues behind a
+    // blocked duty write / set_auto call and never blocks them).
+    bool rpm_request_ready = false;
+    bool rpm_reply_ready = false;
+    bool rpm_in_task = false;
+    bool rpm_worker_exited = false;
+    bool rpm_reply_success = false;
+    bool rpm_reply_threw = false;
+    std::uint64_t rpm_request_id = 0;
+    std::uint64_t rpm_reply_id = 0;
+    int rpm_reply_fan1 = -1;
+    int rpm_reply_fan2 = -1;
     std::atomic<bool> unresponsive{false};
 };
 
@@ -118,12 +134,12 @@ void io_worker(std::shared_ptr<State> state) {
     struct ExitGuard {
         std::shared_ptr<State> state;
         ~ExitGuard() {
-            // `inner` is read by unresponsive()/transact()/the destructor from
-            // other threads; reset it under the state lock so those reads never
-            // race with the destruction of the backend.
+            // `inner` lives with the shared State until every worker (main and
+            // RPM) has exited, so concurrent unresponsive()/fault_kind() reads
+            // never race with backend destruction.
             {
                 std::lock_guard lock(state->mu);
-                state->inner.reset();
+                state->in_task = false;
                 state->worker_exited = true;
             }
             state->cv.notify_all();
@@ -132,7 +148,7 @@ void io_worker(std::shared_ptr<State> state) {
 
     for (;;) {
         Request request;
-        IEc* inner = nullptr;
+        std::shared_ptr<IEc> inner;
         {
             std::unique_lock lock(state->mu);
             state->cv.wait(lock, [&] { return state->stop || state->request_ready; });
@@ -140,27 +156,99 @@ void io_worker(std::shared_ptr<State> state) {
                 return;
             request = state->request;
             state->request_ready = false;
-            inner = state->inner.get();
+            state->in_task = true;
+            inner = state->inner;
         }
-        Reply reply = inner ? execute(*inner, request) : Reply{};
-        if (!inner) {
-            reply.id = request.id;
+        Reply reply; // default: failed "backend no longer available"
+        reply.id = request.id;
+        if (inner) {
+            reply = execute(*inner, request);
+        } else {
             try {
                 reply.error = "EC backend is no longer available";
             } catch (...) {
             }
         }
+        // Drop the local backend reference before signaling the reply, so a
+        // stopped executor can release the backend as soon as the worker exits.
+        inner.reset();
         {
             std::lock_guard lock(state->mu);
             state->reply = std::move(reply);
             state->reply_id = request.id;
             state->reply_ready = true;
+            state->in_task = false;
         }
         state->cv.notify_all();
     }
 }
 
-class TimedEc final : public IEc {
+// Dedicated RPM polling worker. Runs read_rpms concurrently with duty writes
+// (IEc backends serialize their own native calls where needed); a blocked
+// tachometer read therefore never delays set_speed/set_auto on the main I/O
+// worker and never blocks Control's sampler thread.
+void rpm_worker(std::shared_ptr<State> state) {
+    struct ExitGuard {
+        std::shared_ptr<State> state;
+        ~ExitGuard() {
+            {
+                std::lock_guard lock(state->mu);
+                state->rpm_request_ready = false;
+                state->rpm_in_task = false;
+                state->rpm_worker_exited = true;
+            }
+            state->cv.notify_all();
+        }
+    } exit_guard{state};
+
+    for (;;) {
+        std::uint64_t id = 0;
+        std::shared_ptr<IEc> inner;
+        {
+            std::unique_lock lock(state->mu);
+            state->cv.wait(lock, [&] { return state->stop || state->rpm_request_ready; });
+            if (state->stop)
+                return;
+            id = state->rpm_request_id;
+            state->rpm_request_ready = false;
+            state->rpm_in_task = true;
+            inner = state->inner;
+        }
+        bool success = false;
+        bool threw = false;
+        int rpm1 = -1;
+        int rpm2 = -1;
+        if (inner) {
+            try {
+                success = inner->read_rpms(&rpm1, &rpm2);
+            } catch (const std::exception& e) {
+                threw = true;
+                errorf("EC read_rpms operation threw an exception: {}", e.what());
+            } catch (...) {
+                threw = true;
+                errorf("EC read_rpms operation threw an unknown exception");
+            }
+        }
+        inner.reset();
+        {
+            std::lock_guard lock(state->mu);
+            state->rpm_in_task = false;
+            if (!state->stop) {
+                state->rpm_reply_id = id;
+                state->rpm_reply_success = success;
+                state->rpm_reply_threw = threw;
+                state->rpm_reply_fan1 = rpm1;
+                state->rpm_reply_fan2 = rpm2;
+                state->rpm_reply_ready = true;
+            }
+        }
+        state->cv.notify_all();
+        if (threw && state->stop)
+            return;
+    }
+}
+
+class TimedEc final : public IEc, public IAsyncRpmEc {
 public:
     TimedEc(std::unique_ptr<IEc> inner, std::chrono::milliseconds timeout)
         : timeout_(timeout),
@@ -172,25 +260,38 @@ public:
           auto_timeout_(std::max(timeout, kDefaultEcAutoTimeout)) {
         state_ = std::make_shared<State>();
         backend_ = inner->backend();
-        state_->inner = std::move(inner);
+        state_->inner = std::shared_ptr<IEc>(std::move(inner));
         std::thread([state = state_] { io_worker(state); }).detach();
+        std::thread([state = state_] { rpm_worker(state); }).detach();
     }
 
     ~TimedEc() override {
-        bool inner_unresponsive = false;
+        std::shared_ptr<IEc> inner;
+        bool in_flight = false;
         {
             std::lock_guard lock(state_->mu);
-            inner_unresponsive = state_->inner && state_->inner->unresponsive();
+            inner = state_->inner;
+            in_flight = state_->request_ready || state_->in_task || state_->rpm_request_ready ||
+                        state_->rpm_in_task;
             state_->stop = true;
         }
         state_->cv.notify_all();
-        if (!state_->unresponsive.load(std::memory_order_acquire) && !inner_unresponsive) {
-            // Healthy workers exit in microseconds and release the real backend
-            // (including WMI's watchdog thread) before a reload opens another.
-            std::unique_lock lock(state_->mu);
-            state_->cv.wait_for(lock, timeout_ + std::chrono::milliseconds(250),
-                                [&] { return state_->worker_exited; });
-        }
+        // A still-running backend call keeps the shared State (and its shared
+        // backend reference) alive via the detached worker; never block reload
+        // or process exit waiting for a call that cannot be cancelled. Only a
+        // completely idle wrapper waits briefly so the backend (and WMI's
+        // watchdog thread) is normally released before the next open.
+        if (state_->unresponsive.load(std::memory_order_acquire) || in_flight)
+            return;
+        bool inner_unresponsive = false;
+        if (inner)
+            inner_unresponsive = inner->unresponsive();
+        if (inner_unresponsive)
+            return;
+        std::unique_lock lock(state_->mu);
+        state_->cv.wait_for(lock, std::chrono::milliseconds(250), [&] {
+            return state_->worker_exited && state_->rpm_worker_exited;
+        });
     }
 
     bool init(std::string* err) override {
@@ -244,11 +345,84 @@ public:
         return reply.success;
     }
 
+    // Non-blocking RPM channel: does not take call_mu_ (which may be held for
+    // a long set_speed/set_auto wait) and runs on the dedicated RPM worker.
+    AsyncRpmStart start_read_rpms() override {
+        std::lock_guard async_lock(rpm_mu_);
+        if (rpm_active_)
+            return AsyncRpmStart::Busy;
+        if (state_->unresponsive.load(std::memory_order_acquire))
+            return AsyncRpmStart::Unavailable;
+        std::lock_guard lock(state_->mu);
+        if (state_->stop)
+            return AsyncRpmStart::Unavailable;
+        if (state_->inner && state_->inner->unresponsive())
+            return AsyncRpmStart::Unavailable;
+        if (state_->rpm_request_ready || state_->rpm_in_task)
+            return AsyncRpmStart::Busy;
+        const std::uint64_t id = next_request_id_.fetch_add(1, std::memory_order_relaxed);
+        state_->rpm_request_id = id;
+        state_->rpm_request_ready = true;
+        state_->rpm_reply_ready = false;
+        rpm_active_ = true;
+        rpm_id_ = id;
+        rpm_deadline_ = std::chrono::steady_clock::now() + timeout_;
+        state_->cv.notify_all();
+        return AsyncRpmStart::Started;
+    }
+
+    AsyncRpmPoll poll_read_rpms(int* fan1_rpm, int* fan2_rpm) override {
+        std::lock_guard async_lock(rpm_mu_);
+        if (!rpm_active_)
+            return AsyncRpmPoll::Idle;
+        std::unique_lock lock(state_->mu);
+        if (state_->stop) {
+            rpm_active_ = false;
+            return AsyncRpmPoll::Failed;
+        }
+        if (state_->rpm_reply_ready && state_->rpm_reply_id == rpm_id_) {
+            const bool ok = state_->rpm_reply_success && !state_->rpm_reply_threw;
+            if (fan1_rpm)
+                *fan1_rpm = ok ? state_->rpm_reply_fan1 : -1;
+            if (fan2_rpm)
+                *fan2_rpm = ok ? state_->rpm_reply_fan2 : -1;
+            state_->rpm_reply_ready = false;
+            rpm_active_ = false;
+            return ok ? AsyncRpmPoll::Ok : AsyncRpmPoll::Failed;
+        }
+        if (std::chrono::steady_clock::now() >= rpm_deadline_) {
+            rpm_active_ = false;
+            // RPM is a display-only auxiliary channel. A slow tachometer query
+            // must not latch the whole EC backend (which would halt CPU fan
+            // control and hand both fans to EC auto); the dedicated worker may
+            // still be inside the native call, so start_read_rpms() returns
+            // Busy until it returns and then resumes with a fresh request.
+            errorf("EC read_rpms operation timed out after {} ms; tachometer display "
+                   "temporarily unavailable while the native call finishes",
+                   timeout_.count());
+            return AsyncRpmPoll::Timeout;
+        }
+        return AsyncRpmPoll::Pending;
+    }
+
+    AutoHandBackState auto_hand_back_state(int fan) const override {
+        std::shared_ptr<IEc> inner;
+        {
+            std::lock_guard lock(state_->mu);
+            inner = state_->inner;
+        }
+        return inner ? inner->auto_hand_back_state(fan) : AutoHandBackState::Unconfirmed;
+    }
+
     bool unresponsive() const override {
         if (state_->unresponsive.load(std::memory_order_acquire))
             return true;
-        std::lock_guard lock(state_->mu);
-        return state_->inner && state_->inner->unresponsive();
+        std::shared_ptr<IEc> inner;
+        {
+            std::lock_guard lock(state_->mu);
+            inner = state_->inner;
+        }
+        return inner && inner->unresponsive();
     }
 
     // Only this wrapper's own expired deadline is a timeout; an inner backend
@@ -256,8 +430,12 @@ public:
     EcFault fault_kind() const override {
         if (state_->unresponsive.load(std::memory_order_acquire))
             return EcFault::Timeout;
-        std::lock_guard lock(state_->mu);
-        return state_->inner ? state_->inner->fault_kind() : EcFault::None;
+        std::shared_ptr<IEc> inner;
+        {
+            std::lock_guard lock(state_->mu);
+            inner = state_->inner;
+        }
+        return inner ? inner->fault_kind() : EcFault::None;
     }
 
     const char* backend() const override { return backend_.c_str(); }
@@ -273,7 +451,7 @@ private:
             return false;
         if (!allow_after_unresponsive && state_->inner && state_->inner->unresponsive())
             return false;
-        const std::uint64_t id = ++next_request_id_;
+        const std::uint64_t id = next_request_id_.fetch_add(1, std::memory_order_relaxed);
         Request stamped = request;
         stamped.id = id;
         state_->request = stamped;
@@ -301,8 +479,12 @@ private:
     std::string backend_;
     std::chrono::milliseconds timeout_;
     std::chrono::milliseconds auto_timeout_;
-    std::uint64_t next_request_id_ = 0;
+    std::atomic<std::uint64_t> next_request_id_{1};
     std::mutex call_mu_;
+    std::mutex rpm_mu_;
+    bool rpm_active_ = false;
+    std::uint64_t rpm_id_ = 0;
+    std::chrono::steady_clock::time_point rpm_deadline_{};
 };
 
 } // namespace

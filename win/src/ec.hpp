@@ -17,6 +17,42 @@ inline constexpr int kEcTimeout = -2;
 // hardware state is uncertain: callers must not report the hand-back as done.
 inline constexpr int kEcAutoUnconfirmed = -3;
 
+// Returned when the auto command was accepted by the interface and the duty
+// readback moved away from the last manually written duty, but the interface
+// has no reliable direct Auto/Manual state field. This is indirect evidence
+// only: callers must keep the hand-back protection in place and report the
+// hardware state as unconfirmed, never as a confirmed Auto restore.
+inline constexpr int kEcAutoInferred = -4;
+
+// Explicit hand-back state. Duty movement alone can only ever reach
+// InferredByDuty; DirectConfirmed requires a reliable direct status field.
+enum class AutoHandBackState {
+    NotSent = 0,       // no command sent (no manual takeover, or pre-send failure)
+    CommandSent,       // command was sent but the interface did not accept it
+    CommandAccepted,   // interface accepted the command; not directly confirmed
+    DirectConfirmed,   // direct Auto/Manual state field confirmed Auto
+    InferredByDuty,    // only indirect evidence: duty moved away from manual duty
+    Unconfirmed,       // accepted, but no confirming evidence / readback unavailable
+};
+
+inline const char* auto_hand_back_state_name(AutoHandBackState state) {
+    switch (state) {
+    case AutoHandBackState::NotSent:
+        return "not sent";
+    case AutoHandBackState::CommandSent:
+        return "sent (not accepted)";
+    case AutoHandBackState::CommandAccepted:
+        return "command accepted (not directly confirmed)";
+    case AutoHandBackState::DirectConfirmed:
+        return "directly confirmed";
+    case AutoHandBackState::InferredByDuty:
+        return "inferred from duty change only";
+    case AutoHandBackState::Unconfirmed:
+        return "unconfirmed";
+    }
+    return "unknown";
+}
+
 // Why an EC backend is unresponsive. ONLY Timeout means a native call exceeded
 // its deadline and may still be in flight (hardware state uncertain). The other
 // kinds mean the backend answered but the fan did not follow the written duty,
@@ -56,6 +92,11 @@ public:
     // fan is 1 (CPU) or 2 (GPU); percent is 0-100.
     virtual int set_speed(int fan, int percent) = 0;
     virtual int set_auto(int fan) = 0;
+    // Last hand-back verification state for a fan (1 or 2). Backends without a
+    // state machine keep the conservative default.
+    virtual AutoHandBackState auto_hand_back_state(int /*fan*/) const {
+        return AutoHandBackState::Unconfirmed;
+    }
     virtual bool unresponsive() const { return false; }
     // Cause of unresponsive(); meaningful while unresponsive() is true.
     virtual EcFault fault_kind() const { return EcFault::None; }

@@ -43,12 +43,24 @@ constexpr std::uint32_t kMsrPkgThermStatus = 0x1B1;   // package temperature
 constexpr std::uint32_t kMsrThermStatus = 0x19C;      // per-core temperature
 constexpr std::uint32_t kMsrTempTarget = 0x1A2;       // TjMax in bits 23:16
 
-// Above this temperature the cached hottest-core scan is refreshed on every
-// sample (and a cached hot value is never reused), so fan protection near the
-// thermal limit does not wait for the TTL. Cool machines pay for the full
-// logical-CPU scan only once per TTL.
+// Dynamic refresh policy for the cached "auto" hottest-core scan (see
+// temp_c()). The package thermal status is a socket-level sensor and can lag
+// behind a single hot core, so it cannot replace the per-core scan. The old
+// 5000 ms cool TTL let a single-core spike stay invisible for up to three
+// default 2 s samples; the limits below bound that delay:
+//   * hot (>= 80 C package or cached core): rescan on every sample;
+//   * warm (>= 75 C): shorten the cool TTL to at most 1 s;
+//   * rising package temperature/load: rescan immediately (small step or
+//     accumulated rise since the last core scan);
+//   * stable cool: keep the base TTL (default 2 s) so repeated rapid calls
+//     still reuse the cached scan;
+//   * topology changes immediately invalidate the cache.
 constexpr int kCoreHotRefreshC = 80;
-constexpr long long kDefaultCoreScanTtlMs = 5000;
+constexpr int kCoreWarmRefreshC = 75;
+constexpr long long kCoreWarmScanTtlMs = 1000;
+constexpr int kCorePkgRiseStepC = 2;   // rise between adjacent samples
+constexpr int kCorePkgRiseWindowC = 3; // accumulated rise since last core scan
+constexpr long long kDefaultCoreScanTtlMs = 2000;
 
 std::atomic<long long> g_core_scan_ttl_ms{kDefaultCoreScanTtlMs};
 std::mutex g_test_topology_mu;
@@ -167,20 +179,27 @@ public:
     bool open_msr(std::string* err, const std::string& source) {
         if (!msr_.init(err))
             return false;
-        // Processor topology is fixed for this sensor instance. Cache each
-        // active processor group's logical CPU count once (capped at 64 per
-        // group, the affinity mask width) so every core-temperature scan does
-        // not query the OS topology again. This keeps sampling every core.
-        group_cpu_counts_ = query_cpu_group_counts(
+        // Processor topology is normally fixed for this sensor instance. Cache
+        // each active processor group's logical CPU count once (capped at 64
+        // per group, the affinity mask width) so every core-temperature scan
+        // does not query the OS topology again. refresh_topology_snapshot()
+        // still re-checks it on each sample so an OS topology change (CPU
+        // hot-add/offline or a changed test topology) invalidates the cache.
+        std::vector<DWORD> initial_counts = query_cpu_group_counts(
             [] { return ::GetActiveProcessorGroupCount(); },
             [](WORD g) { return ::GetActiveProcessorCount(g); });
-        synthetic_topology_ = false;
+        bool synthetic = false;
         if (sensors_test::test_topology_active()) {
             const auto fake = sensors_test::test_topology();
             if (!fake.empty()) {
-                group_cpu_counts_.assign(fake.begin(), fake.end());
-                synthetic_topology_ = true;
+                initial_counts.assign(fake.begin(), fake.end());
+                synthetic = true;
             }
+        }
+        {
+            std::lock_guard topo_lock(topology_mu_);
+            group_cpu_counts_ = std::move(initial_counts);
+            synthetic_topology_ = synthetic;
         }
         std::uint64_t unit = 0;
         if (!msr_.read(kMsrRaplPowerUnit, &unit)) {
@@ -293,29 +312,62 @@ public:
         // auto: max(package, hottest core). The package readout is one MSR and
         // is sampled on every call. The hottest-core scan reads one MSR per
         // logical CPU (24+ reads plus affinity switches), so its result is
-        // cached for a bounded TTL while the CPU is cool; at/above
-        // kCoreHotRefreshC (or once the TTL elapsed) a fresh full scan runs in
-        // this call. An expired, failed refresh falls back to package only -
-        // a stale core value is never reported as current.
+        // cached only while the CPU is cool and stable:
+        //   * hot (>= 80 C)        -> scan every call
+        //   * warm (>= 75 C)       -> TTL at most 1 s
+        //   * package rising       -> scan immediately (load change)
+        //   * topology changed     -> invalidate and scan
+        //   * stable cool          -> base TTL (default 2 s)
+        // An expired, failed refresh falls back to package only - a stale core
+        // value is never reported as current.
         const auto pkg = read_package();
         int core = 0;
         if (has_dts_) {
             const auto now = std::chrono::steady_clock::now();
             std::lock_guard cache_lock(core_cache_mu_);
+            std::vector<DWORD> topo_counts;
+            const bool topology_changed = refresh_topology_snapshot(topo_counts);
+            if (topology_changed) {
+                logf("CPU topology changed ({} active processor group(s)); invalidating core "
+                     "temperature scan cache",
+                     topo_counts.size());
+                core_cache_valid_ = false;
+                core_cache_c_ = -1;
+                pkg_at_core_scan_ = -1;
+            }
+            const auto base_ttl = sensors_test::core_scan_ttl();
+            const auto warm_ttl =
+                std::min(base_ttl, std::chrono::milliseconds(kCoreWarmScanTtlMs));
+            const bool warm = (pkg && *pkg >= kCoreWarmRefreshC) ||
+                              (core_cache_valid_ && core_cache_c_ >= kCoreWarmRefreshC);
             const bool hot = (pkg && *pkg >= kCoreHotRefreshC) ||
                              (core_cache_valid_ && core_cache_c_ >= kCoreHotRefreshC);
+            const bool pkg_rising =
+                pkg &&
+                ((last_pkg_valid_ && *pkg - last_pkg_c_ >= kCorePkgRiseStepC) ||
+                 (core_cache_valid_ && pkg_at_core_scan_ >= 0 &&
+                  *pkg - pkg_at_core_scan_ >= kCorePkgRiseWindowC));
             const bool expired =
-                !core_cache_valid_ || now - core_cache_at_ >= sensors_test::core_scan_ttl();
-            if (hot || expired) {
+                !core_cache_valid_ || now - core_cache_at_ >= (warm ? warm_ttl : base_ttl);
+            if (topology_changed || hot || expired || pkg_rising) {
                 const int fresh = read_max_core();
-                core_cache_at_ = now;
+                const auto done = std::chrono::steady_clock::now();
+                core_cache_at_ = done;
                 if (fresh > 0) {
                     core_cache_c_ = fresh;
                     core_cache_valid_ = true;
+                    pkg_at_core_scan_ = pkg ? *pkg : -1;
                 } else {
                     core_cache_c_ = -1;
                     core_cache_valid_ = false;
+                    pkg_at_core_scan_ = -1;
                 }
+            }
+            if (pkg) {
+                last_pkg_c_ = *pkg;
+                last_pkg_valid_ = true;
+            } else {
+                last_pkg_valid_ = false;
             }
             if (core_cache_valid_)
                 core = core_cache_c_;
@@ -429,6 +481,36 @@ private:
         return margin_to_c(static_cast<int>((v >> 16) & 0x7F));
     }
 
+    // Refresh the cached per-group logical CPU counts and report whether the
+    // topology changed. Called with core_cache_mu_ held (before a core scan);
+    // read_max_core() takes topology_mu_ only briefly to copy the snapshot, so
+    // lock order is core_cache_mu_ -> topology_mu_ with no reverse edge.
+    bool refresh_topology_snapshot(std::vector<DWORD>& counts_out) const {
+        std::vector<DWORD> current;
+        bool synthetic = false;
+        if (sensors_test::test_topology_active()) {
+            const auto fake = sensors_test::test_topology();
+            if (!fake.empty()) {
+                current.assign(fake.begin(), fake.end());
+                synthetic = true;
+            }
+        }
+        if (!synthetic) {
+            current = query_cpu_group_counts(
+                [] { return ::GetActiveProcessorGroupCount(); },
+                [](WORD g) { return ::GetActiveProcessorCount(g); });
+        }
+        std::lock_guard topo_lock(topology_mu_);
+        const bool changed =
+            current != group_cpu_counts_ || synthetic != synthetic_topology_;
+        if (changed) {
+            group_cpu_counts_ = std::move(current);
+            synthetic_topology_ = synthetic;
+        }
+        counts_out = group_cpu_counts_;
+        return changed;
+    }
+
     // Reads IA32_THERM_STATUS on every logical CPU and returns the hottest one.
     // Reading it only on the calling thread's core was the reason a lightly
     // loaded machine could report a cold, idle core as "the CPU temperature".
@@ -437,24 +519,26 @@ private:
     int read_max_core(bool aux = false) const {
         HANDLE thread = ::GetCurrentThread();
         GROUP_AFFINITY saved{};
+        std::vector<DWORD> counts;
+        bool synthetic = false;
+        {
+            std::lock_guard topo_lock(topology_mu_);
+            counts = group_cpu_counts_;
+            synthetic = synthetic_topology_;
+        }
         const bool affinity_saved =
-            !synthetic_topology_ && ::GetThreadGroupAffinity(thread, &saved) != 0;
+            !synthetic && ::GetThreadGroupAffinity(thread, &saved) != 0;
 
         int best = -1;
-        // group_cpu_counts_ is filled by open_msr() before any worker starts and
-        // is read-only afterwards, so concurrent temp/debug calls only read it.
-        std::vector<DWORD> local_counts;
-        const std::vector<DWORD>* counts = &group_cpu_counts_;
-        if (counts->empty()) {
-            local_counts = query_cpu_group_counts(
+        if (counts.empty()) {
+            counts = query_cpu_group_counts(
                 [] { return ::GetActiveProcessorGroupCount(); },
                 [](WORD g) { return ::GetActiveProcessorCount(g); });
-            counts = &local_counts;
         }
-        for (std::size_t g = 0; g < counts->size(); ++g) {
-            const DWORD count = (*counts)[g];
+        for (std::size_t g = 0; g < counts.size(); ++g) {
+            const DWORD count = counts[g];
             for (DWORD i = 0; i < count; ++i) {
-                if (!synthetic_topology_) {
+                if (!synthetic) {
                     GROUP_AFFINITY ga{};
                     ga.Group = static_cast<WORD>(g);
                     ga.Mask = static_cast<KAFFINITY>(1) << i;
@@ -485,9 +569,15 @@ private:
     mutable bool core_cache_valid_ = false;
     mutable int core_cache_c_ = -1;
     mutable std::chrono::steady_clock::time_point core_cache_at_{};
-    // Active logical processors per processor group, captured in open_msr().
-    std::vector<DWORD> group_cpu_counts_;
-    bool synthetic_topology_ = false;
+    // Dynamic-refresh trend state (all guarded by core_cache_mu_).
+    mutable bool last_pkg_valid_ = false;
+    mutable int last_pkg_c_ = -1;
+    mutable int pkg_at_core_scan_ = -1;
+    // Active logical processors per processor group, captured in open_msr()
+    // and refreshed by refresh_topology_snapshot() when the OS topology changes.
+    mutable std::mutex topology_mu_;
+    mutable std::vector<DWORD> group_cpu_counts_;
+    mutable bool synthetic_topology_ = false;
     mutable std::mutex energy_mu_;
     unsigned esu_ = 0;
     double uj_per_tick_ = 0.0;

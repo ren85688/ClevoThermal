@@ -50,7 +50,7 @@ bool unresponsive();
 // close() first, as the reload path does).
 bool try_recover_session();
 
-bool read_fan_info(int fan, FanInfo* out);              // fan 1 or 2
+bool read_fan_info(int fan, FanInfo* out);              // fan 1 or 2; duty/temps only, no fan-mode field
 bool read_device(std::uint8_t* out, std::size_t size);  // method 0x0C, 256 bytes
 bool set_duty(int d1, int d2);                          // 0-255; fans 3/4 follow d2
 bool set_auto(unsigned mask);                           // bit0..3 = fans 1..4

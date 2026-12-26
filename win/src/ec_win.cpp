@@ -383,7 +383,11 @@ public:
             return false;
         *fan1_rpm = -1;
         *fan2_rpm = -1;
-        std::lock_guard lock(mu_);
+        std::lock_guard lock(rpm_mu_);
+        // RPM uses only the read-only AcpiBridge handle (duty writes use PawnIO
+        // and DCHU via InsydeDCHU.dll), so it must not take mu_: an async RPM
+        // query blocked in DeviceIoControl would otherwise stop set_speed /
+        // set_auto from updating CPU fan control.
         std::array<unsigned char, kDsmOutSize> out{};
         DWORD got = 0;
         if (!dsm_live(bridge_.get(), out, &got)) {
@@ -524,16 +528,32 @@ private:
     void release_resources() {
         // Destroyed without a finished set_auto() hand-back (e.g. init failed
         // after the Custom write was attempted, or exit while still in Custom):
-        // put the firmware FanMode back exactly once. needs_restore() is true
-        // even when the Custom readback failed after the write was issued.
-        // Resetting dchu_mode_ makes a repeated release a no-op (no extra write).
+        // restore the firmware FanMode with a small bounded retry budget. A
+        // failed readback is not treated as success, and if every attempt fails
+        // the error states explicitly that the device may still be in Custom
+        // mode. Resetting dchu_mode_ makes a repeated release a no-op (no extra
+        // writes and no unbounded work in a destructor).
         if (dchu_mode_) {
             if (dchu_mode_->needs_restore()) {
-                if (dchu_mode_->restore_on_release())
+                bool restored = false;
+                for (int attempt = 0; attempt < DchuFanMode::kMaxReleaseRestoreAttempts;
+                     ++attempt) {
+                    if (dchu_mode_->restore_on_release()) {
+                        restored = true;
+                        break;
+                    }
+                    if (!dchu_mode_->needs_restore())
+                        break;
+                    if (attempt + 1 < DchuFanMode::kMaxReleaseRestoreAttempts)
+                        ::Sleep(10);
+                }
+                if (restored) {
                     log("DCHU fan mode restored on release");
-                else
-                    errorf("DCHU fan mode restore on release failed: {}",
-                           dchu_mode_->last_error());
+                } else {
+                    errorf("DCHU fan mode restore on release failed after {} attempt(s): {}; "
+                           "device may still be in DCHU Custom mode (检查风扇是否被锁定在 Custom)",
+                           dchu_mode_->release_restore_attempts(), dchu_mode_->last_error());
+                }
             }
             dchu_mode_.reset();
         }
@@ -566,6 +586,7 @@ private:
     std::unique_ptr<DchuFanMode> dchu_mode_;
     bool auto_[2] = {false, false};
     std::mutex mu_;
+    std::mutex rpm_mu_; // serializes read-only DCHU _DSM RPM queries only
     bool inited_ = false;
     bool degraded_ = false;
     static constexpr int kMaxWriteFailures = 5;

@@ -1,6 +1,7 @@
 #include "control.hpp"
 
 #include "control_law.hpp"
+#include "ec_timeout.hpp"
 #include "log.hpp"
 
 #include <algorithm>
@@ -29,6 +30,9 @@ constexpr auto kTempFreezeLimit = std::chrono::seconds(8);
 // Display-only power readings outside this range are treated as a counter or
 // scheduling glitch and never enter the averaging window.
 constexpr double kMaxPlausibleCpuPowerW = 500.0;
+// Display-only auxiliary caches (RPM) may briefly cover a slow read, but never
+// present an unboundedly old value as current.
+constexpr auto kAuxCacheMaxAge = std::chrono::seconds(10);
 
 // Process-list queries spawn nvidia-smi even when NVML supplies the GPU meter.
 // While the GPU remains cool and idle, checking every 5 s is frequent enough to
@@ -227,20 +231,37 @@ void Control::halt_for_sensor_fault(bool cpu, const char* sensor, int failures) 
     }
 
     bool all_ok = true;
+    bool any_unconfirmed = false;
+    bool any_hard_failure = false;
     for (int fan = 1; fan <= 2; ++fan) {
-        bool restored = false;
+        int result = -1;
         for (int attempt = 1; attempt <= 3; ++attempt) {
-            if (ec_.set_auto(fan) == 0) {
-                restored = true;
+            result = ec_.set_auto(fan);
+            // kEcAutoInferred only means the duty moved away from the manual
+            // value; without a direct Auto/Manual state field a retry cannot
+            // turn that into direct confirmation, so do not loop on it.
+            if (result == 0 || result == kEcAutoInferred)
                 break;
-            }
             if (attempt < 3)
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
-        if (!restored) {
+        if (result != 0) {
             all_ok = false;
-            errorf("{} fault: fan {} could not be restored to EC auto after 3 attempts",
-                   sensor, fan);
+            if (result == kEcAutoInferred) {
+                any_unconfirmed = true;
+                errorf("{} fault: fan {} EC auto hand-back is only INFERRED from a duty change "
+                       "({}), not directly confirmed; firmware Auto mode may not be active",
+                       sensor, fan, auto_hand_back_state_name(ec_.auto_hand_back_state(fan)));
+            } else if (result == kEcAutoUnconfirmed) {
+                any_unconfirmed = true;
+                errorf("{} fault: fan {} EC auto hand-back is UNCONFIRMED after up to 3 attempts "
+                       "({}); firmware Auto mode may not be active",
+                       sensor, fan, auto_hand_back_state_name(ec_.auto_hand_back_state(fan)));
+            } else {
+                any_hard_failure = true;
+                errorf("{} fault: fan {} could not be restored to EC auto after up to 3 attempts ({})",
+                       sensor, fan, auto_hand_back_state_name(ec_.auto_hand_back_state(fan)));
+            }
         }
     }
     {
@@ -253,9 +274,13 @@ void Control::halt_for_sensor_fault(bool cpu, const char* sensor, int failures) 
         errorf("{} failed {} consecutive reads; software fan control halted and both fans "
                "restored to EC auto",
                sensor, failures);
-    } else {
+    } else if (any_hard_failure) {
         errorf("{} failed {} consecutive reads; software fan control halted but EC auto "
                "restore FAILED for at least one fan",
+               sensor, failures);
+    } else if (any_unconfirmed) {
+        errorf("{} failed {} consecutive reads; software fan control halted but EC auto restore "
+               "could not be confirmed for at least one fan (may still be manual)",
                sensor, failures);
     }
 }
@@ -320,8 +345,18 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
     const int sample_ms = curves_->interval_sec * 1000;
     // RPM and package power are independent readouts with independent costs:
     // RPM is four EC port transactions, power is one MSR. Hiding either stops
+    // the corresponding read.
     const bool want_rpm = curves_->show_rpm;
     const bool want_power = curves_->show_power;
+
+    // Production sensors/EC are wrapped by make_timed_sensors()/make_timed_ec(),
+    // which implement non-blocking auxiliary polling. The sampler never waits
+    // for an energy, GPU or tachometer query: it reads CPU temperature first,
+    // kicks/polls auxiliary work each tick, and uses timestamped caches while a
+    // query is in flight. Lightweight stand-ins without the async seam keep the
+    // direct synchronous path (they have no blocking/timing behavior).
+    IAuxSensorPoller* const aux = dynamic_cast<IAuxSensorPoller*>(&sensors_);
+    IAsyncRpmEc* const async_rpm = dynamic_cast<IAsyncRpmEc*>(&ec_);
 
     // First read establishes the baseline; the first sample inside the loop only
     // refreshes it and must not enter the averaging window. Each sample is
@@ -329,17 +364,30 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
     // energy delta actually covers even when an MSR read is delayed.
     std::optional<std::uint64_t> last_energy;
     std::chrono::steady_clock::time_point last_energy_mid{};
-    if (want_power) {
+    if (want_power && !aux) {
         const auto t0 = std::chrono::steady_clock::now();
         last_energy = sensors_.cpu_energy_uj();
         const auto t1 = std::chrono::steady_clock::now();
         last_energy_mid = t0 + (t1 - t0) / 2;
     }
     bool power_baseline_primed = false;
+    bool energy_request_started = false;
+    std::chrono::steady_clock::time_point energy_started_at{};
+
+    // Timestamped auxiliary caches. They are sampler-thread local state and are
+    // bounded by kAuxCacheMaxAge / kTempFreezeLimit; a pending or timed-out
+    // query can use them only while they are fresh, and a completion always
+    // carries its own request buffer (no older result can overwrite a newer one).
+    int aux_rpm1 = -1;
+    int aux_rpm2 = -1;
+    bool aux_rpm_valid = false;
+    std::chrono::steady_clock::time_point aux_rpm_at{};
+    bool gpu_timed_out_recovering = false;
+    int latest_gpu_util = 100;
+
     bool skip_wait = sample_now;
 
-    while (!stop.stop_requested() &&
-           !halt_requested()) {
+    while (!stop.stop_requested() && !halt_requested()) {
         if (!skip_wait) {
             {
                 std::unique_lock lock(sampler_mu_);
@@ -363,40 +411,9 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
 
         const std::uint64_t now_ns = monotonic_ns();
 
-        bool have_cpu_power = false;
-        double cpu_power = 0.0;
-        if (want_power) {
-            const auto t0 = std::chrono::steady_clock::now();
-            auto energy = sensors_.cpu_energy_uj();
-            const auto t1 = std::chrono::steady_clock::now();
-            if (energy) {
-                const auto mid = t0 + (t1 - t0) / 2;
-                if (!power_baseline_primed) {
-                    // Baseline refresh from the first loop sample; has no
-                    // predecessor to difference against.
-                    power_baseline_primed = true;
-                } else if (last_energy && *energy >= *last_energy) {
-                    const double delta_uj = static_cast<double>(*energy - *last_energy);
-                    const double delta_ms =
-                        std::chrono::duration<double, std::milli>(mid - last_energy_mid).count();
-                    const double power = delta_ms > 0.0 ? delta_uj / delta_ms / 1000.0 : 0.0;
-                    const bool span_ok =
-                        delta_ms >= 0.2 * static_cast<double>(sample_ms) &&
-                        delta_ms <= 5.0 * static_cast<double>(sample_ms) + 2000.0;
-                    if (span_ok && power >= 0.0 && power <= kMaxPlausibleCpuPowerW) {
-                        cpu_power = power;
-                        have_cpu_power = true;
-                    }
-                }
-                last_energy = energy;
-                last_energy_mid = mid;
-            }
-        }
-        if (sensors_.unresponsive()) {
-            latch_sensor_unresponsive();
-            break;
-        }
-
+        // ---- 1) CPU temperature first: highest priority -------------------
+        // No auxiliary read (energy baseline, RPM, GPU meter or GPU process
+        // query) may run before this or delay publishing the CPU snapshot.
         int cpu_temp_now = last_cpu_temp_;
         bool cpu_temp_fresh = false;
         const auto temp_read_at = std::chrono::steady_clock::now();
@@ -423,22 +440,143 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
             halt_for_sensor_fault(true, "CPU temperature", consecutive_cpu_temp_failures_);
             break;
         }
-        if (!want_power)
-            cpu_hist_.clear();
-        else if (have_cpu_power)
-            cpu_hist_.push(cpu_power);
 
-        int rpm1 = -1;
-        int rpm2 = -1;
-        if (want_rpm && !ec_.read_rpms(&rpm1, &rpm2)) {
-            rpm1 = -1;
-            rpm2 = -1;
-            if (ec_.unresponsive()) {
-                latch_ec_unresponsive();
-                break;
+        // ---- 2) CPU energy / power display (display-only, asynchronous) ----
+        bool have_cpu_power = false;
+        double cpu_power = 0.0;
+        if (!want_power) {
+            cpu_hist_.clear();
+            energy_request_started = false;
+            if (aux) {
+                std::optional<std::uint64_t> discard;
+                (void)aux->poll_energy(&discard); // drain an old in-flight request
             }
+        } else if (!aux) {
+            const auto t0 = std::chrono::steady_clock::now();
+            auto energy = sensors_.cpu_energy_uj();
+            const auto t1 = std::chrono::steady_clock::now();
+            if (energy) {
+                const auto mid = t0 + (t1 - t0) / 2;
+                if (!power_baseline_primed) {
+                    // Baseline refresh from the first loop sample; has no
+                    // predecessor to difference against.
+                    power_baseline_primed = true;
+                } else if (last_energy && *energy >= *last_energy) {
+                    const double delta_uj = static_cast<double>(*energy - *last_energy);
+                    const double delta_ms =
+                        std::chrono::duration<double, std::milli>(mid - last_energy_mid).count();
+                    const double power = delta_ms > 0.0 ? delta_uj / delta_ms / 1000.0 : 0.0;
+                    const bool span_ok =
+                        delta_ms >= 0.2 * static_cast<double>(sample_ms) &&
+                        delta_ms <= 5.0 * static_cast<double>(sample_ms) + 2000.0;
+                    if (span_ok && power >= 0.0 && power <= kMaxPlausibleCpuPowerW) {
+                        cpu_power = power;
+                        have_cpu_power = true;
+                    }
+                }
+                last_energy = energy;
+                last_energy_mid = mid;
+            }
+            if (have_cpu_power)
+                cpu_hist_.push(cpu_power);
+        } else {
+            std::optional<std::uint64_t> energy;
+            const auto pst = aux->poll_energy(&energy);
+            if (pst == AuxPollStatus::Ok) {
+                const auto done = std::chrono::steady_clock::now();
+                if (energy) {
+                    auto mid = done;
+                    if (energy_request_started && energy_started_at.time_since_epoch().count() != 0)
+                        mid = energy_started_at + (done - energy_started_at) / 2;
+                    if (!power_baseline_primed) {
+                        power_baseline_primed = true;
+                    } else if (last_energy && *energy >= *last_energy) {
+                        const double delta_uj = static_cast<double>(*energy - *last_energy);
+                        const double delta_ms =
+                            std::chrono::duration<double, std::milli>(mid - last_energy_mid).count();
+                        const double power =
+                            delta_ms > 0.0 ? delta_uj / delta_ms / 1000.0 : 0.0;
+                        const bool span_ok =
+                            delta_ms >= 0.2 * static_cast<double>(sample_ms) &&
+                            delta_ms <= 5.0 * static_cast<double>(sample_ms) + 2000.0;
+                        if (span_ok && power >= 0.0 && power <= kMaxPlausibleCpuPowerW) {
+                            cpu_power = power;
+                            have_cpu_power = true;
+                        }
+                    }
+                    last_energy = energy;
+                    last_energy_mid = mid;
+                }
+                energy_request_started = false;
+            } else if (pst == AuxPollStatus::Timeout || pst == AuxPollStatus::Failed) {
+                // Display-only: keep the last energy baseline so a later
+                // reading can resume, but do not invent power from it.
+                energy_request_started = false;
+            }
+            if (pst != AuxPollStatus::Pending) {
+                const auto started = aux->start_energy();
+                if (started == AuxStartStatus::Started) {
+                    energy_started_at = std::chrono::steady_clock::now();
+                    energy_request_started = true;
+                }
+            }
+            if (have_cpu_power)
+                cpu_hist_.push(cpu_power);
+        }
+        if (sensors_.unresponsive()) {
+            latch_sensor_unresponsive();
+            break;
         }
 
+        // ---- 3) Fan RPM display (synchronous fallback / async poll) --------
+        int rpm1 = -1;
+        int rpm2 = -1;
+        if (want_rpm && async_rpm) {
+            int r1 = -1;
+            int r2 = -1;
+            const auto rst = async_rpm->poll_read_rpms(&r1, &r2);
+            if (rst == AsyncRpmPoll::Ok) {
+                aux_rpm1 = r1;
+                aux_rpm2 = r2;
+                aux_rpm_valid = true;
+                aux_rpm_at = std::chrono::steady_clock::now();
+            } else if (rst == AsyncRpmPoll::Failed || rst == AsyncRpmPoll::Timeout) {
+                aux_rpm_valid = false;
+                if (ec_.unresponsive()) {
+                    latch_ec_unresponsive();
+                    break;
+                }
+            }
+            if (rst != AsyncRpmPoll::Pending) {
+                const auto started = async_rpm->start_read_rpms();
+                if (started == AsyncRpmStart::Unavailable && ec_.unresponsive()) {
+                    latch_ec_unresponsive();
+                    break;
+                }
+            }
+            const auto now_t = std::chrono::steady_clock::now();
+            if (aux_rpm_valid && aux_rpm_at.time_since_epoch().count() != 0 &&
+                now_t - aux_rpm_at <= kAuxCacheMaxAge) {
+                rpm1 = aux_rpm1;
+                rpm2 = aux_rpm2;
+            }
+        } else if (want_rpm) {
+            if (!ec_.read_rpms(&rpm1, &rpm2)) {
+                rpm1 = -1;
+                rpm2 = -1;
+                if (ec_.unresponsive()) {
+                    latch_ec_unresponsive();
+                    break;
+                }
+            }
+        } else if (async_rpm) {
+            // Keep the one-slot channel drained when RPM display is hidden.
+            int d1 = 0;
+            int d2 = 0;
+            (void)async_rpm->poll_read_rpms(&d1, &d2);
+        }
+
+        // ---- 4) GPU temperature / process list -----------------------------
         bool used_real_gpu = false;
         bool fresh_reading = false;
         bool timeout_now = false;
@@ -459,79 +597,224 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
                 pause_until_ns_.reset();
                 log("Force Cooling enabled: resuming nvidia-smi metering");
             }
-            const bool pausing = pause_until_ns_.has_value() && now_ns < *pause_until_ns_;
+            bool pausing = pause_until_ns_.has_value() && now_ns < *pause_until_ns_;
             if (!pausing && pause_until_ns_) {
                 pause_until_ns_.reset();
                 log("GPU idle window over: resuming nvidia-smi polling");
             }
 
-            if (pausing) {
-                // The pause exists to let the dGPU power down, and on Windows any
-                // nvidia-smi call wakes it again: there is no cheap equivalent of
-                // the Linux runtime_status read. So fan 2 temporarily follows the
-                // CPU-only table instead of steering on a frozen GPU reading.
-                used_real_gpu = false;
-                gpu_read_state = have_gpu_ ? TempReadState::IdleKnown : TempReadState::Stale;
-            } else {
-                GpuMeter m{};
-                const auto st = sensors_.gpu_meter(&m);
-                const auto gpu_read_at = std::chrono::steady_clock::now();
-                if (st == QueryStatus::Ok) {
-                    last_gpu_temp_ = m.temp_c;
-                    last_gpu_power_ = m.power_w;
-                    have_gpu_ = true;
-                    fresh_reading = true;
-                    util = m.util_valid ? m.util_pct : 100;
-                    gpu_read_state = TempReadState::Fresh;
-                    last_gpu_good_ = gpu_read_at;
-                    consecutive_gpu_temp_failures_ = 0;
-                } else {
-                    if (st == QueryStatus::Timeout) {
-                        // A timeout reuses the last good display values, but it is
-                        // NOT a fresh power sample. Never append the cached value to
-                        // the GPU power history on a timeout.
-                        timeout_now = true;
-                    } else {
-                        debug("nvidia-smi query failed; keeping last reading");
-                    }
-                    ++consecutive_gpu_temp_failures_;
-                    if (have_gpu_ && last_gpu_good_.time_since_epoch().count() != 0 &&
-                        gpu_read_at - last_gpu_good_ >= kTempFreezeLimit)
-                        consecutive_gpu_temp_failures_ = kGpuTempFailureLimit;
-                    gpu_read_state = TempReadState::Stale;
-                }
-                used_real_gpu = have_gpu_;
-
-                // A hot or busy GPU cannot be about to idle, so the process query
-                // is skipped in those cases.
-                const bool clients_due =
-                    !last_gpu_clients_check_ns_ ||
-                    now_ns - *last_gpu_clients_check_ns_ >= kGpuClientsCheckIntervalNs;
-                if (used_real_gpu && fresh_reading && !force_monitoring && cfg_.gpu_detect.enabled &&
-                    last_gpu_temp_ < cfg_.gpu_detect.sleep_temp && util == 0 && clients_due) {
-                    last_gpu_clients_check_ns_ = now_ns;
-                    GpuProcList procs{};
-                    const auto pst = sensors_.gpu_clients(cfg_.gpu_detect.proc_exclude, &procs);
-                    if (pst == QueryStatus::Timeout) {
-                        timeout_now = true;
-                    } else if (pst == QueryStatus::Ok && !procs.unidentified && !procs.in_use) {
+            if (aux) {
+                // Poll a completed process query first: it may enter the idle
+                // pause for this tick (so no new meter query is started).
+                GpuProcList procs{};
+                const auto cpst = aux->poll_gpu_clients(&procs);
+                if (cpst == AuxPollStatus::Ok) {
+                    const auto clients_done_at = std::chrono::steady_clock::now();
+                    const bool meter_cache_fresh =
+                        have_gpu_ && last_gpu_good_.time_since_epoch().count() != 0 &&
+                        clients_done_at - last_gpu_good_ < kTempFreezeLimit;
+                    // The query may have been in flight for a while. Only use an
+                    // idle result to pause GPU polling if the latest fresh GPU
+                    // reading still says cool and idle; a delayed stale result
+                    // must not override a newer hot/busy reading.
+                    if (!procs.unidentified && !procs.in_use && !force_monitoring &&
+                        cfg_.gpu_detect.enabled && meter_cache_fresh &&
+                        last_gpu_temp_ < cfg_.gpu_detect.sleep_temp && latest_gpu_util == 0) {
                         pause_until_ns_ =
-                            now_ns + static_cast<std::uint64_t>(cfg_.gpu_detect.delay_ms) * 1000000ULL;
+                            now_ns +
+                            static_cast<std::uint64_t>(cfg_.gpu_detect.delay_ms) * 1000000ULL;
                         logf("GPU has no client processes: pausing nvidia-smi for {} s",
                              cfg_.gpu_detect.delay_ms / 1000);
+                        pausing = true;
+                    }
+                } else if (cpst == AuxPollStatus::Timeout) {
+                    timeout_now = true;
+                }
+
+                if (pausing) {
+                    // The pause exists to let the dGPU power down, and on Windows
+                    // any nvidia-smi call wakes it again: there is no cheap
+                    // equivalent of the Linux runtime_status read. Drain/discard
+                    // any in-flight meter request so a pre-pause reading can never
+                    // refresh the cache or look newer than it is; fan 2 follows the
+                    // CPU-only table while paused.
+                    GpuMeter discard{};
+                    (void)aux->poll_gpu_meter(&discard);
+                    used_real_gpu = false;
+                    gpu_read_state =
+                        have_gpu_ ? TempReadState::IdleKnown : TempReadState::Stale;
+                } else {
+                    GpuMeter m{};
+                    const auto pst = aux->poll_gpu_meter(&m);
+                    bool meter_ok = false;
+                    bool meter_failed = false;
+                    bool meter_timeout = false;
+                    bool meter_no_completion = true;
+                    if (pst == AuxPollStatus::Ok) {
+                        meter_ok = true;
+                        meter_no_completion = false;
+                        gpu_timed_out_recovering = false;
+                    } else if (pst == AuxPollStatus::Failed) {
+                        meter_failed = true;
+                        meter_no_completion = false;
+                        gpu_timed_out_recovering = false;
+                    } else if (pst == AuxPollStatus::Timeout) {
+                        meter_timeout = true;
+                        meter_no_completion = false;
+                        gpu_timed_out_recovering = true;
+                    } else if (pst == AuxPollStatus::Pending) {
+                        meter_no_completion = false; // in flight; do not overlap
+                    }
+
+                    // One request per channel at a time; start the next request
+                    // after a completion or when idle. After a timeout the
+                    // wrapper's start retries recovery only once the stuck
+                    // native call has actually returned.
+                    if (pst != AuxPollStatus::Pending && pst != AuxPollStatus::Timeout) {
+                        const auto started = aux->start_gpu_meter();
+                        if (started == AuxStartStatus::Unavailable) {
+                            if (gpu_timed_out_recovering) {
+                                // Still waiting for the timed-out call to return:
+                                // one timeout was already counted for this attempt.
+                                timeout_now = true;
+                            } else if (meter_no_completion) {
+                                meter_timeout = true;
+                                meter_no_completion = false;
+                            }
+                            gpu_timed_out_recovering = true;
+                        }
+                    }
+
+                    const auto gpu_read_at = std::chrono::steady_clock::now();
+                    if (meter_ok) {
+                        last_gpu_temp_ = m.temp_c;
+                        last_gpu_power_ = m.power_w;
+                        have_gpu_ = true;
+                        fresh_reading = true;
+                        latest_gpu_util = m.util_valid ? m.util_pct : 100;
+                        util = latest_gpu_util;
+                        gpu_read_state = TempReadState::Fresh;
+                        last_gpu_good_ = gpu_read_at;
+                        consecutive_gpu_temp_failures_ = 0;
+                    } else if (meter_timeout) {
+                        timeout_now = true;
+                        ++consecutive_gpu_temp_failures_;
+                        gpu_read_state = TempReadState::Stale;
+                    } else if (meter_failed) {
+                        debug("nvidia-smi query failed; keeping last reading");
+                        ++consecutive_gpu_temp_failures_;
+                        if (have_gpu_ && last_gpu_good_.time_since_epoch().count() != 0 &&
+                            gpu_read_at - last_gpu_good_ >= kTempFreezeLimit)
+                            consecutive_gpu_temp_failures_ = kGpuTempFailureLimit;
+                        gpu_read_state = TempReadState::Stale;
+                    } else {
+                        // Request still in flight (or waiting to recover): keep
+                        // the cache only while it is fresh.
+                        gpu_read_state = TempReadState::Stale;
+                    }
+
+                    const bool cache_expired =
+                        have_gpu_ && last_gpu_good_.time_since_epoch().count() != 0 &&
+                        gpu_read_at - last_gpu_good_ >= kTempFreezeLimit;
+                    if (meter_ok) {
+                        used_real_gpu = true;
+                    } else if (have_gpu_ && !cache_expired) {
+                        used_real_gpu = true;
+                    } else {
+                        // Never steer fan 2 on an expired cached GPU reading:
+                        // fall into the conservative 100% guard until fresh data
+                        // arrives. An auxiliary read delay must not halt CPU
+                        // temperature sampling/fan control.
                         used_real_gpu = false;
-                        gpu_read_state = TempReadState::IdleKnown;
+                        gpu_read_state = TempReadState::Stale;
+                    }
+                    util = latest_gpu_util;
+
+                    // A hot or busy GPU cannot be about to idle, so the process
+                    // query is only started after a fresh meter reading.
+                    const bool clients_due =
+                        !last_gpu_clients_check_ns_ ||
+                        now_ns - *last_gpu_clients_check_ns_ >= kGpuClientsCheckIntervalNs;
+                    if (meter_ok && used_real_gpu && fresh_reading && !force_monitoring &&
+                        cfg_.gpu_detect.enabled &&
+                        last_gpu_temp_ < cfg_.gpu_detect.sleep_temp && util == 0 &&
+                        clients_due) {
+                        last_gpu_clients_check_ns_ = now_ns;
+                        const auto cstarted =
+                            aux->start_gpu_clients(cfg_.gpu_detect.proc_exclude);
+                        if (cstarted == AuxStartStatus::Unavailable) {
+                            timeout_now = true;
+                        }
                     }
                 }
+                // Only an explicit Absent (the branch below) or the intentional
+                // idle pause (IdleKnown) may put fan 2 on the CPU-only curve. A
+                // Present/Unknown GPU without a usable temperature reading (no
+                // fresh reading / expired cache) gets the conservative 100% guard.
+                gpu_conservative_full =
+                    !used_real_gpu && gpu_read_state != TempReadState::IdleKnown;
+            } else {
+                // Synchronous fallback for lightweight fake/sim backends.
+                if (pausing) {
+                    used_real_gpu = false;
+                    gpu_read_state =
+                        have_gpu_ ? TempReadState::IdleKnown : TempReadState::Stale;
+                } else {
+                    GpuMeter m{};
+                    const auto st = sensors_.gpu_meter(&m);
+                    const auto gpu_read_at = std::chrono::steady_clock::now();
+                    if (st == QueryStatus::Ok) {
+                        last_gpu_temp_ = m.temp_c;
+                        last_gpu_power_ = m.power_w;
+                        have_gpu_ = true;
+                        fresh_reading = true;
+                        util = m.util_valid ? m.util_pct : 100;
+                        gpu_read_state = TempReadState::Fresh;
+                        last_gpu_good_ = gpu_read_at;
+                        consecutive_gpu_temp_failures_ = 0;
+                    } else {
+                        if (st == QueryStatus::Timeout) {
+                            timeout_now = true;
+                        } else {
+                            debug("nvidia-smi query failed; keeping last reading");
+                        }
+                        ++consecutive_gpu_temp_failures_;
+                        if (have_gpu_ && last_gpu_good_.time_since_epoch().count() != 0 &&
+                            gpu_read_at - last_gpu_good_ >= kTempFreezeLimit)
+                            consecutive_gpu_temp_failures_ = kGpuTempFailureLimit;
+                        gpu_read_state = TempReadState::Stale;
+                    }
+                    used_real_gpu = have_gpu_;
+
+                    const bool clients_due =
+                        !last_gpu_clients_check_ns_ ||
+                        now_ns - *last_gpu_clients_check_ns_ >= kGpuClientsCheckIntervalNs;
+                    if (used_real_gpu && fresh_reading && !force_monitoring &&
+                        cfg_.gpu_detect.enabled &&
+                        last_gpu_temp_ < cfg_.gpu_detect.sleep_temp && util == 0 &&
+                        clients_due) {
+                        last_gpu_clients_check_ns_ = now_ns;
+                        GpuProcList procs{};
+                        const auto pst =
+                            sensors_.gpu_clients(cfg_.gpu_detect.proc_exclude, &procs);
+                        if (pst == QueryStatus::Timeout) {
+                            timeout_now = true;
+                        } else if (pst == QueryStatus::Ok && !procs.unidentified &&
+                                   !procs.in_use) {
+                            pause_until_ns_ =
+                                now_ns +
+                                static_cast<std::uint64_t>(cfg_.gpu_detect.delay_ms) *
+                                    1000000ULL;
+                            logf("GPU has no client processes: pausing nvidia-smi for {} s",
+                                 cfg_.gpu_detect.delay_ms / 1000);
+                            used_real_gpu = false;
+                            gpu_read_state = TempReadState::IdleKnown;
+                        }
+                    }
+                }
+                gpu_conservative_full =
+                    !used_real_gpu && gpu_read_state != TempReadState::IdleKnown;
             }
-            // Only an explicit Absent (the branch below) or the intentional idle
-            // pause (IdleKnown) may put fan 2 on the CPU-only curve. A Present or
-            // Unknown GPU without a usable temperature reading (no successful
-            // sample yet) gets the conservative 100% guard instead of silently
-            // falling back to CPU-only; the existing GPU failure limit still
-            // counts down toward EC auto hand-back or until a reading works.
-            gpu_conservative_full =
-                !used_real_gpu && gpu_read_state != TempReadState::IdleKnown;
         } else {
             consecutive_gpu_temp_failures_ = 0;
         }
