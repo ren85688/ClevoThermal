@@ -135,6 +135,9 @@ private:
     std::atomic<bool> gpu_fault_{false};
     std::atomic<bool> ec_fault_{false};
     std::atomic<bool> sensor_fault_{false};
+    // One-shot notice when RPM display was requested but the EC backend has no
+    // RPM channel isolated from fan control (never spam on every sample/restart).
+    std::atomic<bool> rpm_unsupported_logged_{false};
     int consecutive_cpu_temp_failures_ = 0;
     int consecutive_gpu_temp_failures_ = 0;
     // Wall-clock anchors for the last good temperature. The failure-count limit

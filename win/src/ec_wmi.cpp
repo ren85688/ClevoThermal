@@ -20,11 +20,6 @@ namespace {
 
 using clock = std::chrono::steady_clock;
 
-// Tach counts from method 0x0C are periods: RPM ~= constant / count. The
-// constant was checked against the EC's own RPM readout on NH5xJNX; it only
-// affects the displayed number, never the control law.
-constexpr double kRpmNumerator = 1500000.0;
-
 // A write is considered applied when the readback is within this many duty
 // steps; the EC rounds and refreshes lazily.
 constexpr int kDutyTolerance = 8;
@@ -292,23 +287,21 @@ public:
         return 0;
     }
 
+    // WMI method 0x0C goes through wmi::invoke(), whose single global
+    // supervisor and caller_mu are shared with fan control (0x63/0x64 readback,
+    // 0x68 duty write, 0x69 auto). A slow 0x0C call would stall writes up to the
+    // 3 s native deadline, and a 0x0C timeout latches the whole WMI transport as
+    // unresponsive. RPM is display-only, so this backend does not provide it:
+    // callers show "--" and fan control keeps the transport exclusively.
+    bool supports_rpm() const override { return false; }
+
     bool read_rpms(int* fan1_rpm, int* fan2_rpm) override {
-        if (!fan1_rpm || !fan2_rpm)
-            return false;
-        *fan1_rpm = -1;
-        *fan2_rpm = -1;
-        std::uint8_t buf[256] = {};
-        const bool ok = io_.read_device(buf, sizeof(buf));
-        if (!ok)
-            return false;
-        const auto rpm_from_count = [](int count) {
-            return count <= 0 ? 0 : static_cast<int>(kRpmNumerator / count + 0.5);
-        };
-        const int count1 = (buf[2] << 8) | buf[3];
-        const int count2 = (buf[4] << 8) | buf[5];
-        *fan1_rpm = rpm_from_count(count1);
-        *fan2_rpm = rpm_from_count(count2);
-        return true;
+        if (fan1_rpm)
+            *fan1_rpm = -1;
+        if (fan2_rpm)
+            *fan2_rpm = -1;
+        // Never call io_.read_device here; see supports_rpm().
+        return false;
     }
 
     const char* backend() const override { return "WMI"; }

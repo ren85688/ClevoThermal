@@ -101,6 +101,13 @@ public:
     // Cause of unresponsive(); meaningful while unresponsive() is true.
     virtual EcFault fault_kind() const { return EcFault::None; }
 
+    // True when the backend exposes a tachometer read path that can be polled
+    // without sharing the blocking transport used for fan duty control. A
+    // backend that returns false reports RPM reads as unavailable (outputs -1,
+    // read_rpms() returns false) without issuing any hardware transaction, so
+    // display-only RPM polling can never delay or fault fan control.
+    virtual bool supports_rpm() const { return true; }
+
     // Reads both tachometers in one backend transaction. Some interfaces (WMI
     // 0x0C, DCHU _DSM) return both fans in the same buffer, so querying them
     // separately used to duplicate the EC/ACPI round trip every sample. On

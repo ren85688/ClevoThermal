@@ -331,11 +331,24 @@ public:
         return reply.code;
     }
 
+    bool supports_rpm() const override {
+        std::shared_ptr<IEc> inner;
+        {
+            std::lock_guard lock(state_->mu);
+            inner = state_->inner;
+        }
+        return inner && inner->supports_rpm();
+    }
+
     bool read_rpms(int* fan1_rpm, int* fan2_rpm) override {
+        if (fan1_rpm)
+            *fan1_rpm = -1;
+        if (fan2_rpm)
+            *fan2_rpm = -1;
         if (!fan1_rpm || !fan2_rpm)
             return false;
-        *fan1_rpm = -1;
-        *fan2_rpm = -1;
+        if (!supports_rpm())
+            return false; // backend has no isolated RPM channel; do not touch its transport
         std::lock_guard call_lock(call_mu_);
         Reply reply;
         if (!transact({0, EcOp::ReadRpms, 0, 0}, reply, timeout_, false))
@@ -355,6 +368,8 @@ public:
             return AsyncRpmStart::Unavailable;
         std::lock_guard lock(state_->mu);
         if (state_->stop)
+            return AsyncRpmStart::Unavailable;
+        if (!state_->inner || !state_->inner->supports_rpm())
             return AsyncRpmStart::Unavailable;
         if (state_->inner && state_->inner->unresponsive())
             return AsyncRpmStart::Unavailable;

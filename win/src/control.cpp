@@ -343,11 +343,20 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
     // targets. RPM and package power are optional display readouts with
     // independent costs; hiding either stops just that read.
     const int sample_ms = curves_->interval_sec * 1000;
-    // RPM and package power are independent readouts with independent costs:
-    // RPM is four EC port transactions, power is one MSR. Hiding either stops
-    // the corresponding read.
-    const bool want_rpm = curves_->show_rpm;
+    // RPM and package power are independent display readouts with independent
+    // costs; hiding either stops just that read. A backend without an RPM
+    // channel isolated from fan control (WMI shares its single transport with
+    // duty writes) is treated as "RPM unavailable": never start a poll, show
+    // "--" (-1) and keep the control transport exclusively for fan control.
+    const bool rpm_requested = curves_->show_rpm;
+    const bool want_rpm = rpm_requested && ec_.supports_rpm();
     const bool want_power = curves_->show_power;
+    if (rpm_requested && !want_rpm &&
+        !rpm_unsupported_logged_.exchange(true, std::memory_order_acq_rel)) {
+        logf("EC backend {} does not provide an RPM channel isolated from fan control; "
+             "RPM display is unavailable (showing --)",
+             ec_.backend());
+    }
 
     // Production sensors/EC are wrapped by make_timed_sensors()/make_timed_ec(),
     // which implement non-blocking auxiliary polling. The sampler never waits

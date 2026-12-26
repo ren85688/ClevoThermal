@@ -51,7 +51,7 @@ namespace {
 constexpr wchar_t kClassName[] = L"CfcMainWnd";
 constexpr wchar_t kSimClassName[] = L"CfcMainWndSim";
 constexpr wchar_t kAppName[] = L"Clevo 风扇控制";
-constexpr wchar_t kAppVersion[] = L"2.9.4";
+constexpr wchar_t kAppVersion[] = L"2.9.6";
 constexpr wchar_t kTaskName[] = L"ClevoFanControl";
 // Global\ makes the lock span logon sessions (RDP / fast user switching), so two
 // sessions cannot both drive the same physical EC. If a standard-user token
@@ -2436,7 +2436,9 @@ int run_probe() {
 
     int rpm1 = -1;
     int rpm2 = -1;
-    if (ec->read_rpms(&rpm1, &rpm2))
+    if (!ec->supports_rpm())
+        line(L"风扇转速：当前 EC 后端不提供可安全读取的转速通道（界面显示 --）");
+    else if (ec->read_rpms(&rpm1, &rpm2))
         line(wfmt(L"风扇转速：1 = %d RPM，2 = %d RPM", rpm1, rpm2));
     else
         line(L"风扇转速：读取失败");

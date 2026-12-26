@@ -1,6 +1,29 @@
 # ClevoFanControl Windows 更新记录
 
-当前版本：**v2.9.5**。
+当前版本：**v2.9.6**。
+
+## v2.9.6（2026-12-27）
+
+全面复审问题 1（P1）修复——WMI RPM 轮询与控制通道隔离：
+
+- **WMI 后端禁用 RPM 采样**：`WmiEc` 的 RPM 读取（方法 0x0C）此前与 `read_fan_info`
+  （0x63/0x64）、`set_duty`（0x68）、`set_auto`（0x69）共用全局 WMI supervisor 和
+  `caller_mu`，0x0C 阻塞会延迟控制写入最多 3 s，超时还会置全局 `g_unresponsive`，导致
+  `Control` 误判 EC 故障并停止软件控制。新增 `IEc::supports_rpm()` 能力查询（默认 `true`），
+  `WmiEc` 返回 `false`，`read_rpms()` 直接返回 `-1/-1, false` 且不再调用 0x0C；`TimedEc`
+  透传能力并在同步/异步 RPM 入口短路为不可用，不向 io worker 排队。
+- **Control / UI 处理“不支持 RPM”**：`want_rpm = show_rpm && ec_.supports_rpm()`；WMI 下
+  RPM 显示保持 `-1`（界面显示 `--`），不启动轮询、不进入失败/超时分支、不调用
+  `latch_ec_unresponsive()`、不 halt；每个 `Control` 实例仅记录一条提示日志，避免刷屏；
+  `/probe` 对不支持的后端提示“不提供可安全读取的转速通道”，不再误报读取失败。
+- **保守性保持不变**：真实控制写（0x68）或回读（0x63/0x64）超时仍按原逻辑置 WMI 超时、
+  保守交还并停止控制；`kNativeTimeout = 3000 ms` 与 WMI 控制/自动恢复逻辑未改；非 WMI
+  独立 RPM 通道（如 DCHU/测试后端）同步、异步读取行为不变。
+- **测试与版本**：新增 WMI 生产路径（`FakeWmiNative` 模拟 `WmiExecuteMethodW`）的
+  0x0C 阻塞/同步读取/控制写延迟/Control 集成/`0x68/0x69` 与真实控制超时保守性测试，
+  并补齐非 WMI RPM 回归；`cfc_tests` 255 + `control_tests` 541 共 **796 项断言全部通过
+  （0 失败）**，MinGW-w64 GCC 16.2 主程序与测试构建无警告。统一版本号为 **v2.9.6**
+  （修正 `ui.cpp` 版本字符串此前仍为 2.9.4 的遗漏）。本轮为模拟测试，未进行实机硬件验证。
 
 ## v2.9.5（2026-12-26）
 

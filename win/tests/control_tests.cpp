@@ -34,6 +34,7 @@
 #include <tlhelp32.h>
 #include <cwchar>
 #include <filesystem>
+#include <map>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -4098,6 +4099,17 @@ struct FakeWmiNative {
     bool overlap_seen = false;
     bool close_during_exec = false;
     int exec_delay_ms = 0;
+    // P1 WMI RPM isolation tests: per-method counters, optional blocking of one
+    // method until released, recorded 0x68 duty arguments, and optional duty
+    // echo for 0x63/0x64 so a long-lived WmiEc watchdog sees applied duties.
+    std::map<ULONG, int> method_calls;
+    std::vector<std::uint32_t> duty_args;
+    ULONG block_method = 0;
+    bool block_entered = false;
+    bool block_release = false;
+    bool reflect_written_duty = false;
+    int written_duty[2] = {40, 40};
+    std::condition_variable block_cv;
 
     static FakeWmiNative*& current() {
         static FakeWmiNative* p = nullptr;
@@ -4115,8 +4127,46 @@ struct FakeWmiNative {
         overlap_seen = false;
         close_during_exec = false;
         exec_delay_ms = 0;
+        method_calls.clear();
+        duty_args.clear();
+        block_method = 0;
+        block_entered = false;
+        block_release = false;
+        reflect_written_duty = false;
+        written_duty[0] = written_duty[1] = 40;
     }
 };
+
+void fake_wmi_set_block(FakeWmiNative& f, ULONG method) {
+    std::lock_guard lock(f.mu);
+    f.block_method = method;
+    f.block_entered = false;
+    f.block_release = false;
+}
+
+int fake_wmi_method_calls(FakeWmiNative& f, ULONG method) {
+    std::lock_guard lock(f.mu);
+    auto it = f.method_calls.find(method);
+    return it == f.method_calls.end() ? 0 : it->second;
+}
+
+std::vector<std::uint32_t> fake_wmi_duty_args(FakeWmiNative& f) {
+    std::lock_guard lock(f.mu);
+    return f.duty_args;
+}
+
+bool fake_wmi_worker_idle(FakeWmiNative& f) {
+    std::lock_guard lock(f.mu);
+    return f.active_native_calls == 0;
+}
+
+void fake_wmi_release_block(FakeWmiNative& f) {
+    {
+        std::lock_guard lock(f.mu);
+        f.block_release = true;
+    }
+    f.block_cv.notify_all();
+}
 
 // Stable fake handles (never dereferenced).
 int g_fake_wmi_lib_token = 1;
@@ -4157,26 +4207,60 @@ ULONG WINAPI fake_wmi_open_block(GUID*, ULONG, PVOID* out) {
     return 0;
 }
 
-ULONG WINAPI fake_wmi_exec_method(PVOID, LPCWSTR, ULONG method, ULONG, PVOID, PULONG out_size,
-                                  PVOID out_buf) {
+ULONG WINAPI fake_wmi_exec_method(PVOID, LPCWSTR, ULONG method, ULONG, PVOID in_buf,
+                                  PULONG out_size, PVOID out_buf) {
     FakeWmiNative* f = FakeWmiNative::current();
     if (!f)
         return 1;
+    std::uint32_t in_arg = 0;
+    if (in_buf)
+        std::memcpy(&in_arg, in_buf, sizeof(in_arg));
     int delay = 0;
+    bool block = false;
+    unsigned duty_read = 40;
     {
         std::lock_guard lock(f->mu);
         ++f->exec_calls;
+        ++f->method_calls[method];
         if (f->active_native_calls != 0)
             f->overlap_seen = true;
         ++f->active_native_calls;
         delay = f->exec_delay_ms;
+        if (method == 0x68) {
+            f->duty_args.push_back(in_arg);
+            if (f->reflect_written_duty) {
+                f->written_duty[0] = static_cast<int>(in_arg & 0xFF);
+                f->written_duty[1] = static_cast<int>((in_arg >> 8) & 0xFF);
+            }
+        } else if (method == 0x69) {
+            if (f->reflect_written_duty) {
+                // Simulate the EC leaving manual control: firmware auto duty
+                // moves away from the last manual duty so a readback can
+                // observe an indirect auto hand-back.
+                if (in_arg & 0x1)
+                    f->written_duty[0] = 40;
+                if (in_arg & 0x2)
+                    f->written_duty[1] = 40;
+            }
+        }
+        if (f->reflect_written_duty && (method == 0x63 || method == 0x64))
+            duty_read = static_cast<unsigned>(f->written_duty[method == 0x63 ? 0 : 1]);
+        if (f->block_method == method) {
+            f->block_entered = true;
+            f->block_cv.notify_all();
+            block = true;
+        }
+    }
+    if (block) {
+        std::unique_lock lock(f->mu);
+        f->block_cv.wait(lock, [&] { return f->block_release; });
     }
     if (delay > 0)
         std::this_thread::sleep_for(std::chrono::milliseconds(delay));
     if (out_buf && out_size) {
         auto* bytes = static_cast<unsigned char*>(out_buf);
         if (method == 0x63 || method == 0x64) {
-            const unsigned value = 40u | (45u << 8) | (45u << 16);
+            const unsigned value = duty_read | (45u << 8) | (45u << 16);
             std::memcpy(bytes, &value, 4);
             *out_size = 4;
         } else if (method == 0x68 || method == 0x69) {
@@ -5829,6 +5913,257 @@ void test_aux_block_lifecycle_stop_start_reload_destroy() {
     }
 }
 
+void finish_fake_wmi_session(FakeWmiNative& native, std::unique_ptr<cfc::IEc>& ec) {
+    fake_wmi_release_block(native);
+    wait_until([&] { return fake_wmi_worker_idle(native); }, 2500ms);
+    // A call that queued behind the blocked method may start right after the
+    // block is released; let it run and finish while the fake is still live.
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    wait_until([&] { return fake_wmi_worker_idle(native); }, 2500ms);
+    if (cfc::wmi::unresponsive())
+        wait_until([&] { return cfc::wmi::try_recover_session(); }, 2500ms);
+    ec.reset();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    uninstall_fake_wmi_native();
+}
+
+// P1 (problem 1): WMI method 0x0C shares the single WMI supervisor and
+// caller_mu with fan control (0x63/0x64/0x68/0x69). The production WMI backend
+// must therefore never poll RPM: sync read_rpms / async start_read_rpms report
+// unavailable without calling 0x0C, duty writes stay prompt and byte-for-byte
+// identical to hiding RPM, Control shows rpm=-1 ("--"), and it never latches an
+// EC fault or halts while 0x0C would block.
+void test_wmi_rpm_capability_isolated_from_control_transport() {
+    uninstall_fake_wmi_native();
+    {
+        FakeWmiNative native;
+        FakeWmiNative::current() = &native;
+        native.reflect_written_duty = true;
+        install_fake_wmi_native();
+        fake_wmi_set_block(native, 0x0C);
+        std::string err;
+        auto raw = cfc::make_wmi_ec();
+        check(raw && raw->init(&err), "P1-1 WMI RPM: production WmiEc init succeeds");
+        auto timed = cfc::make_timed_ec(std::move(raw), 1200ms);
+        check(timed && timed->init(&err), "P1-1 WMI RPM: timed wrapper init succeeds");
+        auto* async = dynamic_cast<cfc::IAsyncRpmEc*>(timed.get());
+        check(async != nullptr, "P1-1 WMI RPM: timed wrapper exposes async RPM channel");
+        cfc::AsyncRpmStart start_res = cfc::AsyncRpmStart::Started;
+        if (async)
+            start_res = async->start_read_rpms();
+        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+        const int calls_0c = fake_wmi_method_calls(native, 0x0C);
+        check(start_res == cfc::AsyncRpmStart::Unavailable && calls_0c == 0 &&
+                  !cfc::wmi::unresponsive(),
+              "P1-1 WMI RPM: async RPM start reports Unavailable and never enters blocked 0x0C");
+
+        const auto write_started = Clock::now();
+        const int rc1 = timed->set_speed(1, 60);
+        const auto write_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - write_started)
+                .count();
+        const bool quick_ok = rc1 == 0 && write_ms < 500 &&
+                              fake_wmi_method_calls(native, 0x68) >= 1 &&
+                              !cfc::wmi::unresponsive();
+        std::printf("[perf] p1_wmi_rpm phase=async_during_blocked_0x0c write_ms=%lld rc1=%d "
+                    "calls_0x0c=%d\n",
+                    static_cast<long long>(write_ms), rc1, calls_0c);
+        check(quick_ok,
+              "P1-1 WMI RPM: duty write 0x68 reaches the BIOS promptly while 0x0C would block");
+        std::vector<std::uint32_t> seq_with_rpm;
+        bool with_rpm_seq_ok = false;
+        if (quick_ok) {
+            const int rc2 = timed->set_speed(2, 70);
+            seq_with_rpm = fake_wmi_duty_args(native);
+            const std::uint32_t want1 = 153u | (40u << 8) | (40u << 16) | (40u << 24);
+            const std::uint32_t want2 = 153u | (178u << 8) | (178u << 16) | (178u << 24);
+            with_rpm_seq_ok = rc2 == 0 && seq_with_rpm.size() == 2 &&
+                              seq_with_rpm[0] == want1 && seq_with_rpm[1] == want2;
+            check(with_rpm_seq_ok,
+                  "P1-1 WMI RPM: both fan duty writes use the production 0x68 path");
+        }
+        if (quick_ok) {
+            auto curves = make_blocking_test_curves(true, false);
+            const auto cfg = make_config(200);
+            FakeSensors sensors;
+            sensors.gpu_is_present = false;
+            sensors.cpu_temp.store(80);
+            cfc::Control control(cfg, *timed, sensors, &curves);
+            const bool probed = control.probe(&err);
+            control.start(true);
+            const int expected_target = curves.cpu.speed_at(80);
+            const bool sampled = wait_until(
+                [&] { return probed && control.snapshot().fans[0].temp == 80; }, 1500ms);
+            const bool target_written = wait_until(
+                [&] {
+                    const auto s = control.snapshot();
+                    return s.fans[0].speed == expected_target &&
+                           fake_wmi_method_calls(native, 0x68) >= 3;
+                },
+                2500ms);
+            // Let WmiEc's readback watchdog run at least once (apply_delay 450 ms)
+            // so a wrong claim would surface as a verify-mismatch latch.
+            std::this_thread::sleep_for(std::chrono::milliseconds(800));
+            const auto s = control.snapshot();
+            const bool no_0c = fake_wmi_method_calls(native, 0x0C) == 0;
+            const bool wmi_healthy = !cfc::wmi::unresponsive() && !timed->unresponsive();
+            control.stop();
+            const int a1 = timed->set_auto(1);
+            const int a2 = timed->set_auto(2);
+            const bool auto_ok = (a1 == 0 || a1 == cfc::kEcAutoInferred) &&
+                                 (a2 == 0 || a2 == cfc::kEcAutoInferred);
+            const bool auto_sent =
+                fake_wmi_method_calls(native, 0x69) >= 2 && !cfc::wmi::unresponsive();
+            const bool control_ok = sampled && target_written && no_0c && wmi_healthy &&
+                                    s.fans[0].rpm == -1 && s.fans[1].rpm == -1 &&
+                                    !s.ec_unresponsive && !control.halted() && auto_ok &&
+                                    auto_sent;
+            if (!control_ok) {
+                std::printf("[FAIL detail] P1-1 WMI RPM control: sampled=%d target=%d no_0c=%d "
+                            "healthy=%d rpm=%d/%d ec_unresp=%d halted=%d auto=%d/%d sent=%d\n",
+                            sampled ? 1 : 0, target_written ? 1 : 0, no_0c ? 1 : 0,
+                            wmi_healthy ? 1 : 0, s.fans[0].rpm, s.fans[1].rpm,
+                            s.ec_unresponsive ? 1 : 0, control.halted() ? 1 : 0, a1, a2,
+                            auto_sent ? 1 : 0);
+            }
+            check(control_ok,
+                  "P1-1 WMI RPM: Control shows -- (rpm=-1), never latches EC fault, 0x68/0x69 work");
+        }
+        finish_fake_wmi_session(native, timed);
+
+        if (quick_ok && with_rpm_seq_ok) {
+            FakeWmiNative native2;
+            FakeWmiNative::current() = &native2;
+            native2.reflect_written_duty = true;
+            install_fake_wmi_native();
+            auto timed2 = cfc::make_timed_ec(cfc::make_wmi_ec(), 1200ms);
+            const bool init2 = timed2 && timed2->init(&err);
+            const int w1 = init2 ? timed2->set_speed(1, 60) : -1;
+            const int w2 = w1 == 0 ? timed2->set_speed(2, 70) : -1;
+            const auto seq_no_rpm = fake_wmi_duty_args(native2);
+            const int calls_0c_no_rpm = fake_wmi_method_calls(native2, 0x0C);
+            finish_fake_wmi_session(native2, timed2);
+            check(init2 && w1 == 0 && w2 == 0 && calls_0c_no_rpm == 0 &&
+                      seq_no_rpm == seq_with_rpm,
+                  "P1-1 WMI RPM: hiding RPM produces the same 0x68 write count/duty sequence");
+        }
+    }
+    {
+        // Separate fresh session: the synchronous /probe-style read must also
+        // be refused without touching 0x0C while the method is blocked.
+        FakeWmiNative native;
+        FakeWmiNative::current() = &native;
+        native.reflect_written_duty = true;
+        install_fake_wmi_native();
+        fake_wmi_set_block(native, 0x0C);
+        std::string err;
+        auto raw = cfc::make_wmi_ec();
+        check(raw && raw->init(&err), "P1-1 WMI RPM: sync probe WmiEc init succeeds");
+        int sync1 = 123;
+        int sync2 = 456;
+        const auto sync_started = Clock::now();
+        const bool sync_ok = raw && raw->read_rpms(&sync1, &sync2);
+        const auto sync_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - sync_started)
+                .count();
+        std::printf("[perf] p1_wmi_rpm phase=sync_read_rpms sync_ms=%lld ok=%d rpm=%d/%d "
+                    "calls_0x0c=%d\n",
+                    static_cast<long long>(sync_ms), sync_ok ? 1 : 0, sync1, sync2,
+                    fake_wmi_method_calls(native, 0x0C));
+        check(!sync_ok && sync1 == -1 && sync2 == -1 &&
+                  fake_wmi_method_calls(native, 0x0C) == 0 && !cfc::wmi::unresponsive(),
+              "P1-1 WMI RPM: sync read_rpms is unavailable (-1/-1) without calling WMI 0x0C");
+        finish_fake_wmi_session(native, raw);
+    }
+    uninstall_fake_wmi_native();
+}
+
+// P1 regression guard: real control writes (0x68) must remain conservative. A
+// blocked 0x68 still expires the 3 s native deadline, latches WmiEc's timeout,
+// and drives Control into ec_unresponsive/halted instead of being hidden.
+void test_wmi_control_timeout_still_latches_conservatively() {
+    uninstall_fake_wmi_native();
+    {
+        FakeWmiNative native;
+        FakeWmiNative::current() = &native;
+        native.reflect_written_duty = true;
+        install_fake_wmi_native();
+        fake_wmi_set_block(native, 0x68);
+        auto raw = cfc::make_wmi_ec();
+        std::string err;
+        check(raw && raw->init(&err), "P1-1 WMI control timeout: WmiEc init succeeds");
+        const auto started = Clock::now();
+        const int rc = raw ? raw->set_speed(1, 60) : 0;
+        const auto elapsed =
+            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count();
+        check(rc != 0 && elapsed >= 2800 && elapsed < 4800,
+              "P1-1 WMI control timeout: blocked 0x68 hits the 3 s native deadline and fails");
+        check(raw && raw->unresponsive() && raw->fault_kind() == cfc::EcFault::Timeout &&
+                  cfc::wmi::unresponsive() && fake_wmi_method_calls(native, 0x68) == 1,
+              "P1-1 WMI control timeout: duty-write timeout still latches WMI timeout conservatively");
+        finish_fake_wmi_session(native, raw);
+    }
+    {
+        FakeWmiNative native;
+        FakeWmiNative::current() = &native;
+        native.reflect_written_duty = true;
+        install_fake_wmi_native();
+        fake_wmi_set_block(native, 0x68);
+        auto timed = cfc::make_timed_ec(cfc::make_wmi_ec());
+        std::string err;
+        check(timed && timed->init(&err), "P1-1 WMI control timeout: timed WMI init succeeds");
+        auto curves = make_blocking_test_curves(true, false);
+        const auto cfg = make_config(200);
+        FakeSensors sensors;
+        sensors.gpu_is_present = false;
+        cfc::Control control(cfg, *timed, sensors, &curves);
+        check(control.probe(&err), "P1-1 WMI control timeout: probe succeeds");
+        control.start(true);
+        const bool latched = wait_until(
+            [&] {
+                const auto s = control.snapshot();
+                return s.ec_unresponsive && control.halted();
+            },
+            5000ms);
+        const auto s = control.snapshot();
+        check(latched && s.ec_unresponsive && s.ec_fault_reason == cfc::EcFault::Timeout &&
+                  control.halted(),
+              "P1-1 WMI control timeout: real 0x68 timeout still halts Control as EC timeout");
+        const auto stop_started = Clock::now();
+        control.stop();
+        const auto stop_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - stop_started)
+                .count();
+        check(stop_ms < 1500, "P1-1 WMI control timeout: stop returns promptly after the fault");
+        finish_fake_wmi_session(native, timed);
+    }
+    uninstall_fake_wmi_native();
+}
+
+// P1 regression guard: a backend with a genuinely isolated RPM channel keeps
+// its async and sync RPM behavior unchanged.
+void test_non_wmi_rpm_capability_is_unchanged() {
+    auto state = std::make_shared<RpmBlockState>();
+    state->block_on_call.store(0);
+    auto timed = cfc::make_timed_ec(std::make_unique<BlockingRpmEc>(state), 400ms);
+    std::string err;
+    check(timed && timed->init(&err), "P1-1 non-WMI RPM: timed fake init succeeds");
+    auto* async = dynamic_cast<cfc::IAsyncRpmEc*>(timed.get());
+    check(async != nullptr && async->start_read_rpms() == cfc::AsyncRpmStart::Started,
+          "P1-1 non-WMI RPM: isolated RPM channel still starts async polling");
+    int r1 = -1;
+    int r2 = -1;
+    const bool got = async && wait_until(
+        [&] { return async->poll_read_rpms(&r1, &r2) == cfc::AsyncRpmPoll::Ok; }, 1000ms);
+    check(got && r1 == 3333 && r2 == 4444 && !timed->unresponsive(),
+          "P1-1 non-WMI RPM: async RPM results still flow unchanged");
+    int s1 = 0;
+    int s2 = 0;
+    check(timed->read_rpms(&s1, &s2) && s1 == 3333 && s2 == 4444,
+          "P1-1 non-WMI RPM: sync read_rpms still returns values on a non-WMI backend");
+    timed.reset();
+}
+
 } // namespace
 
 int main() {
@@ -5920,6 +6255,9 @@ int main() {
     test_aux_gpu_clients_block_does_not_stall_cpu_control();
     test_aux_rpm_block_does_not_stall_cpu_control();
     test_aux_block_lifecycle_stop_start_reload_destroy();
+    test_wmi_rpm_capability_isolated_from_control_transport();
+    test_wmi_control_timeout_still_latches_conservatively();
+    test_non_wmi_rpm_capability_is_unchanged();
 
     std::printf("\n%s (%d failure%s)\n", g_failures == 0 ? "PASS" : "FAIL", g_failures,
                 g_failures == 1 ? "" : "s");
