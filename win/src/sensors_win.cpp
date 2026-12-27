@@ -14,6 +14,8 @@
 
 #include <windows.h>
 #include <shlobj.h>
+#include <setupapi.h>
+#include <cwchar>
 
 #include <algorithm>
 #include <atomic>
@@ -97,6 +99,61 @@ std::wstring find_nvidia_smi() {
             return p;
     }
     return {};
+}
+
+// Enumerate present PCI devices rather than installed display drivers. A
+// driverless display controller still advertises the PCI class 03 compatible
+// ID. Any incomplete enumeration, non-Intel display device, or multiple
+// display controllers must keep GPU presence Unknown unless a meter works.
+PciGpuEvidence pci_gpu_evidence() {
+    HDEVINFO devices = ::SetupDiGetClassDevsW(nullptr, L"PCI", nullptr,
+                                             DIGCF_PRESENT | DIGCF_ALLCLASSES);
+    if (devices == INVALID_HANDLE_VALUE)
+        return PciGpuEvidence::Unknown;
+    struct Cleanup {
+        HDEVINFO h;
+        ~Cleanup() { ::SetupDiDestroyDeviceInfoList(h); }
+    } cleanup{devices};
+    int displays = 0;
+    bool intel_only = true;
+    for (DWORD index = 0;; ++index) {
+        SP_DEVINFO_DATA dev{};
+        dev.cbSize = sizeof(dev);
+        if (!::SetupDiEnumDeviceInfo(devices, index, &dev)) {
+            if (::GetLastError() != ERROR_NO_MORE_ITEMS)
+                return PciGpuEvidence::Unknown;
+            break;
+        }
+        wchar_t ids[2048]{};
+        DWORD type = 0, size = 0;
+        if (!::SetupDiGetDeviceRegistryPropertyW(devices, &dev, SPDRP_COMPATIBLEIDS,
+                &type, reinterpret_cast<PBYTE>(ids), sizeof(ids) - sizeof(wchar_t), &size) ||
+            type != REG_MULTI_SZ || size > sizeof(ids) - sizeof(wchar_t))
+            return PciGpuEvidence::Unknown;
+        bool display = false;
+        // Buffer is zero-initialized; a spare terminating wchar_t is retained.
+        for (const wchar_t* p = ids; *p; p += std::wcslen(p) + 1) {
+            if (std::wstring_view(p).starts_with(L"PCI\\CC_03")) {
+                display = true;
+                break;
+            }
+        }
+        if (!display)
+            continue;
+        ++displays;
+        wchar_t hardware[2048]{};
+        if (!::SetupDiGetDeviceRegistryPropertyW(devices, &dev, SPDRP_HARDWAREID,
+                &type, reinterpret_cast<PBYTE>(hardware), sizeof(hardware) - sizeof(wchar_t), &size) ||
+            type != REG_MULTI_SZ || size > sizeof(hardware) - sizeof(wchar_t))
+            return PciGpuEvidence::Unknown;
+        if (!std::wstring_view(hardware).starts_with(L"PCI\\VEN_8086&"))
+            intel_only = false;
+    }
+    if (displays == 1 && intel_only)
+        return PciGpuEvidence::IntegratedOnly;
+    if (displays > 0)
+        return PciGpuEvidence::DiscreteCandidate;
+    return PciGpuEvidence::Unknown;
 }
 
 enum class System32FileState { Missing, Present, Unknown };
@@ -228,6 +285,13 @@ public:
         __cpuid(6, eax, ebx, ecx, edx);
         has_dts_ = (eax & 0x1) != 0;
         has_pts_ = (eax & 0x40) != 0;
+        if (sensors_test::test_topology_active()) {
+            // Synthetic test topology: the fake MSR hooks supply both package
+            // and core thermal status, so do not let the host CPUID (for
+            // example a CI VM that masks DTS/PTS) skip the core scan paths.
+            has_dts_ = true;
+            has_pts_ = true;
+        }
 
         std::uint64_t target = 0;
         if (msr_.read(kMsrTempTarget, &target))
@@ -630,7 +694,8 @@ public:
         }
 
         const GpuPresence presence =
-            classify_gpu_detection(nvml, smi_found, smi_query_ok, smi_has_name);
+            classify_gpu_detection(nvml, smi_found, smi_query_ok, smi_has_name,
+                                   pci_gpu_evidence());
         if (presence == GpuPresence::Absent)
             log("no NVIDIA GPU confirmed; fan 2 uses the CPU-only curve");
         else if (presence == GpuPresence::Unknown)

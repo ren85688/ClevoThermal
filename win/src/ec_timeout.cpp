@@ -15,7 +15,7 @@
 namespace cfc {
 namespace {
 
-enum class EcOp { Init, SetSpeed, SetAuto, ReadRpms };
+enum class EcOp { Init, SetSpeed, SetSpeedPair, SetAuto, ReadRpms };
 
 const char* op_name(EcOp op) {
     switch (op) {
@@ -23,6 +23,8 @@ const char* op_name(EcOp op) {
         return "init";
     case EcOp::SetSpeed:
         return "set_speed";
+    case EcOp::SetSpeedPair:
+        return "set_speed_pair";
     case EcOp::SetAuto:
         return "set_auto";
     case EcOp::ReadRpms:
@@ -92,6 +94,10 @@ Reply execute(IEc& inner, const Request& request) {
             break;
         case EcOp::SetSpeed:
             reply.code = inner.set_speed(request.fan, request.value);
+            reply.success = reply.code == 0;
+            break;
+        case EcOp::SetSpeedPair:
+            reply.code = inner.set_speed_pair(request.fan, request.value);
             reply.success = reply.code == 0;
             break;
         case EcOp::SetAuto:
@@ -260,6 +266,7 @@ public:
           auto_timeout_(std::max(timeout, kDefaultEcAutoTimeout)) {
         state_ = std::make_shared<State>();
         backend_ = inner->backend();
+        grouped_writes_ = inner->supports_speed_pair();
         state_->inner = std::shared_ptr<IEc>(std::move(inner));
         std::thread([state = state_] { io_worker(state); }).detach();
         std::thread([state = state_] { rpm_worker(state); }).detach();
@@ -313,10 +320,49 @@ public:
     }
 
     int set_speed(int fan, int percent) override {
+        if (fan < 1 || fan > 2 || percent < 0 || percent > 100)
+            return -1;
+        if (!grouped_writes_)
+            return speed_transaction(EcOp::SetSpeed, fan, percent);
+
+        // Coalesce before taking call_mu_: the serialized I/O worker otherwise
+        // cannot see two concurrent fan requests in the backend's own window.
+        std::unique_lock lock(speed_mu_);
+        while (speed_batch_ && (speed_batch_->sealed ||
+                               speed_batch_->values[fan - 1] >= 0))
+            speed_cv_.wait(lock, [&] { return !speed_batch_; });
+        const bool leader = !speed_batch_;
+        if (leader)
+            speed_batch_ = std::make_shared<SpeedBatch>();
+        const auto batch = speed_batch_;
+        batch->values[fan - 1] = percent;
+        speed_cv_.notify_all();
+        if (!leader) {
+            speed_cv_.wait(lock, [&] { return batch->done; });
+            return batch->result;
+        }
+        speed_cv_.wait_for(lock, std::chrono::milliseconds(5), [&] {
+            return batch->values[0] >= 0 && batch->values[1] >= 0;
+        });
+        batch->sealed = true;
+        const int first = batch->values[0], second = batch->values[1];
+        lock.unlock();
+        const int result = first >= 0 && second >= 0
+                               ? speed_transaction(EcOp::SetSpeedPair, first, second)
+                               : speed_transaction(EcOp::SetSpeed, fan, percent);
+        lock.lock();
+        batch->result = result;
+        batch->done = true;
+        speed_batch_.reset();
+        speed_cv_.notify_all();
+        return result;
+    }
+
+    int speed_transaction(EcOp op, int first, int second) {
         std::lock_guard call_lock(call_mu_);
         Reply reply;
-        return transact({0, EcOp::SetSpeed, fan, percent}, reply, timeout_, false) ? reply.code
-                                                                                 : kEcTimeout;
+        return transact({0, op, first, second}, reply, timeout_, false) ? reply.code
+                                                                       : kEcTimeout;
     }
 
     int set_auto(int fan) override {
@@ -495,6 +541,16 @@ private:
     std::chrono::milliseconds timeout_;
     std::chrono::milliseconds auto_timeout_;
     std::atomic<std::uint64_t> next_request_id_{1};
+    struct SpeedBatch {
+        int values[2] = {-1, -1};
+        bool sealed = false;
+        bool done = false;
+        int result = -1;
+    };
+    bool grouped_writes_ = false;
+    std::mutex speed_mu_;
+    std::condition_variable speed_cv_;
+    std::shared_ptr<SpeedBatch> speed_batch_;
     std::mutex call_mu_;
     std::mutex rpm_mu_;
     bool rpm_active_ = false;

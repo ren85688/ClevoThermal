@@ -49,23 +49,21 @@ inline NvmlProbe classify_nvml_handle_result(int rc, bool handle_valid) {
     return NvmlProbe::Failed;
 }
 
-// Pure decision table shared by the real backend and its unit tests.
-// Only two cases are conclusive absence:
-//   1. NVML initialized successfully and reported no device at index 0.
-//   2. No NVIDIA driver interface exists at all (neither nvml.dll nor
-//      nvidia-smi.exe), i.e. the machine has no NVIDIA driver stack to read.
-// Timeouts, a present-but-broken driver, missing exports and init failures are
-// Unknown so callers keep the GPU-aware safe fan policy instead of silently
-// switching to the CPU-only curve.
+// Driver availability is not hardware presence. On the supported Intel
+// laptop platform, a complete PCI enumeration with exactly one Intel display
+// controller and no other display controller is evidence of an iGPU-only
+// configuration. All other/inconclusive cases remain conservative.
+enum class PciGpuEvidence { Unknown, IntegratedOnly, DiscreteCandidate };
+
 inline GpuPresence classify_gpu_detection(NvmlProbe nvml, bool smi_found, bool smi_query_ok,
-                                          bool smi_has_name) {
+                                          bool smi_has_name,
+                                          PciGpuEvidence pci = PciGpuEvidence::Unknown) {
     if (nvml == NvmlProbe::Present)
         return GpuPresence::Present;
     if (smi_found && smi_query_ok && smi_has_name)
         return GpuPresence::Present;
-    if (nvml == NvmlProbe::NoDevice)
-        return GpuPresence::Absent;
-    if (!smi_found && nvml == NvmlProbe::NoLibrary)
+    if (pci == PciGpuEvidence::IntegratedOnly &&
+        (nvml == NvmlProbe::NoDevice || (!smi_found && nvml == NvmlProbe::NoLibrary)))
         return GpuPresence::Absent;
     return GpuPresence::Unknown;
 }

@@ -125,14 +125,9 @@ void Control::prepare_for_curves_update(const FanAssistConfig& previous_assist,
         have_curve_target_[i] = false;
         curve_up_pending_[i] = false;
     }
-    // A hot settings update is not a sensor recovery, but the failure streak
-    // belongs to the old settings: start the new configuration with a fresh
-    // window instead of tripping on the first miss.
-    consecutive_cpu_temp_failures_ = 0;
-    consecutive_gpu_temp_failures_ = 0;
-    last_cpu_good_ = std::chrono::steady_clock::now();
-    if (have_gpu_)
-        last_gpu_good_ = std::chrono::steady_clock::now();
+    // A settings update is not a new sensor reading. Preserve fault streaks
+    // and the actual timestamps so repeatedly editing curves cannot extend
+    // the lifetime of cached temperature data.
     std::lock_guard lock(mu_);
     const bool assist_enabled = curves_ && curves_->fan_assist.enabled;
     if (!assist_enabled || !(previous_assist == curves_->fan_assist)) {
@@ -220,6 +215,10 @@ void Control::start(bool sample_now) {
     // startup data is available. The sampler runs independently and publishes
     // the complete first snapshot; fan threads only take over after that.
     prime_startup_gpu();
+    {
+        std::lock_guard lock(mu_);
+        start_snapshot_seq_ = snapshot_seq_;
+    }
     fan_exits_.store(0, std::memory_order_release);
     threads_.emplace_back(
         [this, sample_now](std::stop_token s) { sampler_loop(s, sample_now); });
@@ -397,7 +396,9 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
     // There is one control law now: curve.toml supplies both the period and the
     // targets. RPM and package power are optional display readouts with
     // independent costs; hiding either stops just that read.
-    const int sample_ms = curves_->interval_sec * 1000;
+    // Keep the physical safety sampling cadence bounded even when an older
+    // configuration requests a longer display/control period.
+    const int sample_ms = std::min(curves_->interval_sec * 1000, 2000);
     // RPM and package power are independent display readouts with independent
     // costs; hiding either stops just that read. A backend without an RPM
     // channel isolated from fan control (WMI shares its single transport with
@@ -686,9 +687,9 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
                         last_gpu_temp_ < cfg_.gpu_detect.sleep_temp && latest_gpu_util == 0) {
                         pause_until_ns_ =
                             now_ns +
-                            static_cast<std::uint64_t>(cfg_.gpu_detect.delay_ms) * 1000000ULL;
+                            static_cast<std::uint64_t>(std::min<std::int64_t>(cfg_.gpu_detect.delay_ms, 5000)) * 1000000ULL;
                         logf("GPU has no client processes: pausing nvidia-smi for {} s",
-                             cfg_.gpu_detect.delay_ms / 1000);
+                             std::min<std::int64_t>(cfg_.gpu_detect.delay_ms, 5000) / 1000);
                         pausing = true;
                     }
                 } else if (cpst == AuxPollStatus::Timeout) {
@@ -867,10 +868,10 @@ void Control::sampler_loop(std::stop_token stop, bool sample_now) {
                                    !procs.in_use) {
                             pause_until_ns_ =
                                 now_ns +
-                                static_cast<std::uint64_t>(cfg_.gpu_detect.delay_ms) *
+                                static_cast<std::uint64_t>(std::min<std::int64_t>(cfg_.gpu_detect.delay_ms, 5000)) *
                                     1000000ULL;
                             logf("GPU has no client processes: pausing nvidia-smi for {} s",
-                                 cfg_.gpu_detect.delay_ms / 1000);
+                                 std::min<std::int64_t>(cfg_.gpu_detect.delay_ms, 5000) / 1000);
                             used_real_gpu = false;
                             gpu_read_state = TempReadState::IdleKnown;
                         }
@@ -1034,9 +1035,10 @@ void Control::fan_loop(std::stop_token stop, int fan) {
         const int max_speed = snap_.fans[index].params->max_speed;
         seeded_takeover = seeded_;
         cur_speed = seeded_ ? std::clamp(snap_.fans[index].speed, 0, max_speed) : 0;
-        // If the sampler already published before this thread started, treat that
-        // snapshot as new instead of sleeping for an entire sample period.
-        seen_seq = snapshot_seq_ > 0 ? snapshot_seq_ - 1 : 0;
+        // Wait for an actual sample from this start, not a cached snapshot
+        // from before a hot update. If the sampler has already published,
+        // its sequence differs from the captured starting generation.
+        seen_seq = start_snapshot_seq_;
     }
 
     // No EC write happens before the sampler publishes the first complete
@@ -1213,11 +1215,10 @@ void Control::fan_loop(std::stop_token stop, int fan) {
 
         const bool initial_takeover = takeover_pending;
         if (initial_takeover) {
-            if (seeded_takeover) {
-                // Pause/resume, reload, or hot update: re-take the EC at the
-                // previous duty first, then let the normal loop move to the new
-                // target (an in-flight emergency target follows on the next
-                // immediate iteration).
+            if (seeded_takeover && !policy.force_cooling && !curve_safety &&
+                !in.conservative_full) {
+                // Preserve prior duty only for normal continuity, never before
+                // a newly observed emergency/unknown GPU condition.
                 target = cur_speed;
             } else {
                 // Cold start: the first EC write is the already-computed target

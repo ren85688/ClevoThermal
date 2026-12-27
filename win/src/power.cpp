@@ -85,6 +85,18 @@ bool write_index(const GUID& scheme, bool ac, DWORD value) {
 // indexes. Unlike switching to another plan and back, this never activates a
 // different plan, so only the current one is touched.
 bool reapply(const GUID& scheme, std::string* why) {
+    // Recheck immediately before applying. A stale snapshot of the active plan
+    // must never deliberately switch the user back to a different plan.
+    GUID* current = active_scheme();
+    if (!current) {
+        if (why)
+            *why = "无法重新确认当前电源计划";
+        return false;
+    }
+    const bool same = ::IsEqualGUID(*current, scheme) != FALSE;
+    ::LocalFree(current);
+    if (!same)
+        return true; // indexes are saved, plan is currently inactive
     const DWORD rc = ::PowerSetActiveScheme(nullptr, &scheme);
     ::Sleep(150);
     if (rc != ERROR_SUCCESS) {
@@ -123,7 +135,7 @@ bool save_backup(const std::vector<PowerBackupEntry>& entries) {
 // previous values are put back so the plan is never left half-changed. Only the
 // currently active plan is re-activated: PowerSetActiveScheme on a plan that is
 // not active would switch the user's active power plan.
-bool apply_pair(const GUID& scheme, DWORD ac, DWORD dc, bool is_active, std::string* why) {
+bool apply_pair(const GUID& scheme, DWORD ac, DWORD dc, std::string* why) {
     DWORD prev_ac = 0;
     DWORD prev_dc = 0;
     if (!read_index(scheme, true, &prev_ac) || !read_index(scheme, false, &prev_dc)) {
@@ -133,21 +145,31 @@ bool apply_pair(const GUID& scheme, DWORD ac, DWORD dc, bool is_active, std::str
     }
     const bool wrote_ac = write_index(scheme, true, ac);
     const bool wrote_dc = wrote_ac && write_index(scheme, false, dc);
-    bool applied = false;
-    if (wrote_ac && wrote_dc)
-        applied = is_active ? reapply(scheme, why) : true;
-    if (!applied) {
-        if (wrote_ac)
-            write_index(scheme, true, prev_ac);
-        if (wrote_dc)
-            write_index(scheme, false, prev_dc);
-        if (is_active)
-            reapply(scheme, nullptr);
-        if (why && why->empty())
-            *why = "无法写入 PCIe 电源设置";
-        return false;
+    const auto matches = [&](DWORD expected_ac, DWORD expected_dc) {
+        DWORD actual_ac = 0, actual_dc = 0;
+        return read_index(scheme, true, &actual_ac) &&
+               read_index(scheme, false, &actual_dc) &&
+               actual_ac == expected_ac && actual_dc == expected_dc;
+    };
+    if (wrote_ac && wrote_dc && reapply(scheme, why) && matches(ac, dc))
+        return true;
+
+    // A failed write may have partially taken effect. Attempt both originals,
+    // verify the saved values, and never claim the rollback succeeded if any
+    // step failed. The caller retains the persisted backup for another attempt.
+    const bool restored_ac = write_index(scheme, true, prev_ac);
+    const bool restored_dc = write_index(scheme, false, prev_dc);
+    const bool reapplied = reapply(scheme, nullptr);
+    const bool verified = matches(prev_ac, prev_dc);
+    if (why && why->empty())
+        *why = "无法写入或验证 PCIe 电源设置";
+    if (!restored_ac || !restored_dc || !reapplied || !verified) {
+        if (why)
+            *why += "；回滚未确认，请检查电源计划；原始备份已保留";
+        errorf("PCIe ASPM rollback failed or could not be verified (AC {}, DC {}, reapply {}, readback {})",
+               restored_ac, restored_dc, reapplied, verified);
     }
-    return true;
+    return false;
 }
 
 } // namespace
@@ -211,7 +233,7 @@ bool set_pcie_saving(bool on, std::string* why) {
                 return false;
             }
         }
-        if (!apply_pair(active_guid, kMaxPowerSavings, kMaxPowerSavings, true, why))
+        if (!apply_pair(active_guid, kMaxPowerSavings, kMaxPowerSavings, why))
             return false; // backup file stays for a later restore attempt
         logf("PCIe ASPM set to max power savings (AC/DC {})", kMaxPowerSavings);
         return true;
@@ -244,8 +266,7 @@ bool set_pcie_saving(bool on, std::string* why) {
             continue;
         }
         std::string err;
-        const bool is_active = ::IsEqualGUID(scheme, active_guid) != FALSE;
-        if (!apply_pair(scheme, e.ac, e.dc, is_active, &err)) {
+        if (!apply_pair(scheme, e.ac, e.dc, &err)) {
             ok = false;
             remaining.push_back(e); // keep so the next attempt can retry
             if (why && why->empty())
@@ -253,12 +274,16 @@ bool set_pcie_saving(bool on, std::string* why) {
         }
     }
     if (ok) {
-        // Originals restored; the backup is no longer needed. A failure to
-        // delete it is harmless: the same values would just be rewritten.
-        save_backup({});
+        // If deletion fails, a later enable might reuse stale originals.
+        if (!save_backup({})) {
+            if (why)
+                *why = "原 PCIe 设置已恢复，但无法删除旧备份；请先处理备份文件";
+            return false;
+        }
         logf("PCIe ASPM restored for {} power plan(s)", entries.size());
     } else if (!remaining.empty()) {
-        save_backup(remaining);
+        if (!save_backup(remaining) && why)
+            *why += "；无法保存剩余备份，保留原备份";
     }
     return ok;
 }

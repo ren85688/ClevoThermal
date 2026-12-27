@@ -261,15 +261,10 @@ public:
         else
             log("hybrid EC: PawnIO duty + DCHU _DSM RPM");
 
-        // 0x99 manual duty only takes effect in the EC's Custom fan mode.
-        // Without this, a fresh boot stays in Auto and every 0x99 write is
-        // ignored (high temperature, still 0 RPM). The firmware's current
-        // FanMode (data item 121) is captured first and Custom is only entered
-        // when that capture succeeded and the Custom readback confirms it:
-        // a Custom switch without a saved original mode could never be rolled
-        // back on set_auto(), init failure, Reload or exit. A failed Custom
-        // readback still counts as an attempted takeover, so release_resources
-        // rolls the saved original mode back.
+        // Read the original FanMode before a later takeover. Do not enter
+        // Custom during init: /probe and startup temperature preflight must
+        // leave the existing firmware control untouched. The first set_speed
+        // confirms Custom and release_resources rolls back attempted writes.
         dchu_.reset(::LoadLibraryW(L"C:\\Program Files (x86)\\ControlCenter\\InsydeDCHU.dll"));
         if (dchu_) {
             dchu_set_ = cfc::dll_symbol<pfn_dchu_set>(dchu_.get(), "SetDCHU_Data");
@@ -292,26 +287,20 @@ public:
             } else {
                 errorf("DCHU fan mode capture failed: {}", dchu_mode_->last_error());
             }
-            if (dchu_set_) {
-                const auto res = dchu_mode_->enter_custom();
-                if (res == DchuFanMode::EnterResult::Confirmed)
-                    log("DCHU fan mode -> custom (readback confirmed)");
-                else
-                    errorf("DCHU fan mode -> custom failed: {}", dchu_mode_->last_error());
-            }
+            // Initialization is read-only. Do not change the firmware mode
+            // until a valid temperature snapshot requests the first duty.
         } else {
             log("InsydeDCHU.dll 不可用，无法切 Custom 模式");
         }
 
-        // 0x99 duty writes are only honoured in the EC's Custom fan mode. If
-        // that mode could not be confirmed, every later set_speed would be
-        // silently ignored by the EC while returning success - refuse to init
-        // instead of pretending the backend is healthy.
-        if (!dchu_mode_ || !dchu_mode_->custom_confirmed()) {
+        // Only validate that takeover can be attempted and rolled back.
+        // set_speed() below actually enters and confirms Custom before writing.
+        if (!dchu_mode_ || !dchu_mode_->original_saved() ||
+            !dchu_mode_->has_setter() || !dchu_mode_->has_getter()) {
             if (err)
-                *err = "无法确认 EC 已进入 DCHU Custom 风扇模式（0x99 手动占空比会被忽略）；"
+                *err = "无法读取原始 DCHU 风扇模式或缺少控制接口；"
                        "请确认 ControlCenter/InsydeDCHU 可用后重试";
-            errorf("HybridEc init: DCHU Custom fan mode not confirmed; refusing to start");
+            errorf("HybridEc init: DCHU takeover prerequisites unavailable; refusing to start");
             release_resources();
             return false;
         }

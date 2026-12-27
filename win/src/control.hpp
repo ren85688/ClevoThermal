@@ -112,6 +112,7 @@ private:
     // this sequence with mu_; condition_variable_any lets the same wait also
     // observe std::stop_token, so stop() never waits for a sampling period.
     std::uint64_t snapshot_seq_ = 0;
+    std::uint64_t start_snapshot_seq_ = 0; // require a new sample on every restart
     std::condition_variable_any data_cv_;
     bool seeded_ = false;
     std::atomic<int> fan_exits_{0};

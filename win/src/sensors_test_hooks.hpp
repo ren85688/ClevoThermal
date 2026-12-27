@@ -16,7 +16,9 @@ std::chrono::milliseconds core_scan_ttl();
 
 // Replaces the processor topology captured by open_msr() and makes the core
 // scan skip SetThreadGroupAffinity (no real logical CPU needs to exist at the
-// simulated index). Call before opening the sensor; clear after destroying it.
+// simulated index). It also makes the opened sensor treat DTS/PTS as present
+// so core-scan tests do not depend on the host CPU's CPUID (CI VMs may hide
+// them). Call before opening the sensor; clear after destroying it.
 void set_test_topology(std::vector<std::uint32_t> logical_per_group);
 void clear_test_topology();
 bool test_topology_active();

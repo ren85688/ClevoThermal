@@ -91,6 +91,13 @@ public:
 
     // fan is 1 (CPU) or 2 (GPU); percent is 0-100.
     virtual int set_speed(int fan, int percent) = 0;
+    // Optional grouped duty update. Backends which cannot write atomically keep
+    // the sequential fallback; the WMI backend overrides with one EC write.
+    virtual int set_speed_pair(int first, int second) {
+        const int r1 = set_speed(1, first);
+        return r1 == 0 ? set_speed(2, second) : r1;
+    }
+    virtual bool supports_speed_pair() const { return false; }
     virtual int set_auto(int fan) = 0;
     // Last hand-back verification state for a fan (1 or 2). Backends without a
     // state machine keep the conservative default.

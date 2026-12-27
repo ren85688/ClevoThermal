@@ -79,9 +79,28 @@ public:
             return -1;
         if (percent < 0 || percent > 100)
             return -1;
+        return set_speed_impl(fan, percent, -1);
+    }
+
+    bool supports_speed_pair() const override { return true; }
+
+    int set_speed_pair(int first, int second) override {
+        if (first < 0 || first > 100 || second < 0 || second > 100)
+            return -1;
+        return set_speed_impl(0, first, second);
+    }
+
+    int set_speed_impl(int fan, int percent, int second) {
         std::unique_lock<std::timed_mutex> lock(mu_);
         clear_recovered_timeout_locked();
-        if (failed_)
+        // After a bounded write burst, stop accepting newer targets until the
+        // last duty has had time to settle and its readback is checked. This
+        // retains the quiet-window comparison without starving verification.
+        if (wrote_ && clock::now() >= verify_by_) {
+            wake_cv_.notify_all();
+            wake_cv_.wait(lock, [&] { return !running_ || failed_ || !wrote_; });
+        }
+        if (!running_ || failed_)
             return -1;
         if (auto_mode_[0] || auto_mode_[1] || auto_pending_[0] || auto_pending_[1])
             return -1; // a partial/pending auto hand-off cannot be safely mixed with 0x68
@@ -103,7 +122,12 @@ public:
             batch_deadline_ = clock::now() + coalesce_window_;
         }
         const std::uint64_t my_gen = batch_generation_;
-        batch_want_[fan - 1] = raw;
+        if (fan == 0) {
+            batch_want_[0] = raw;
+            batch_want_[1] = second * 255 / 100;
+        } else {
+            batch_want_[fan - 1] = raw;
+        }
         if (batch_want_[0] < 0 || batch_want_[1] < 0) {
             if (leader) {
                 batch_active_ = false;
@@ -122,7 +146,6 @@ public:
             batch_cv_.wait_until(lock, batch_deadline_);
         const int next0 = batch_want_[0];
         const int next1 = batch_want_[1];
-        const auto now = clock::now();
         const bool ok = io_.set_duty(next0, next1);
         batch_active_ = false;
         batch_done_gen_ = my_gen;
@@ -139,6 +162,8 @@ public:
         manual_touched_[0] = true;
         manual_touched_[1] = true;
         read_failures_ = 0;
+        if (!wrote_)
+            verify_by_ = clock::now() + std::chrono::seconds(2);
         wrote_ = true;
         strikes_ = 0;
         repair_attempted_ = false;
@@ -146,7 +171,8 @@ public:
         // only compared with the latest duty once no write has happened for
         // apply_delay_ (see watchdog()). That keeps a slew-limited ramp, which
         // writes every tick, from being compared against a stale duty.
-        next_check_at_ = now + apply_delay_;
+        // Measure settling from completed I/O, not from before a slow write.
+        next_check_at_ = clock::now() + apply_delay_;
         batch_cv_.notify_all();
         wake_cv_.notify_all();
         return 0;
@@ -430,6 +456,7 @@ private:
                 // A fan was handed back to auto while a write was pending:
                 // there is no manual duty left to verify.
                 wrote_ = false;
+                wake_cv_.notify_all();
                 continue;
             }
             const int want1 = duty_[0];
@@ -461,6 +488,7 @@ private:
                 strikes_ = 0;
                 repair_attempted_ = false;
                 wrote_ = false;
+                wake_cv_.notify_all();
                 continue;
             }
             if (++strikes_ < 2) {
@@ -489,6 +517,7 @@ private:
     }
 
     WmiEcIo io_;
+    clock::time_point verify_by_{};
     std::chrono::milliseconds apply_delay_;
     std::chrono::milliseconds retry_delay_;
     std::chrono::milliseconds set_auto_budget_;

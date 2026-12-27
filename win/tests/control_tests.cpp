@@ -24,6 +24,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -1198,6 +1199,12 @@ void test_gpu_idle_pause_does_not_count_as_failure() {
     check(paused && sensors.gpu_meter_calls.load() == 1 && !snap.gpu_temp_fault &&
               !snap.cpu_temp_fault && !ec.is_auto(1),
           "intentional idle pause skips GPU metering without counting failures or faulting");
+    // A legacy 30 s configuration must not leave the GPU blind for 30 s.
+    sensors.gpu_temp = 95;
+    sensors.gpu_util = 100;
+    check(wait_until([&] { return ec.speed(2) == 100 &&
+                                  control.snapshot().fans[1].temp == 95; }, 7500ms),
+          "idle GPU wake resumes metering and emergency cooling within bounded pause");
     control.stop();
 }
 
@@ -1607,15 +1614,22 @@ void test_gpu_detection_classification() {
     check(cfc::classify_gpu_detection(NvmlProbe::Failed, true, true, true) ==
               GpuPresence::Present,
           "GPU classification: nvidia-smi fallback with a name is Present");
+    using cfc::PciGpuEvidence;
     check(cfc::classify_gpu_detection(NvmlProbe::NoLibrary, false, false, false) ==
-              GpuPresence::Absent,
-          "GPU classification: no nvml.dll and no nvidia-smi is Absent");
+              GpuPresence::Unknown,
+          "GPU classification: missing driver interfaces alone do not prove absence");
+    check(cfc::classify_gpu_detection(NvmlProbe::NoLibrary, false, false, false,
+                                     PciGpuEvidence::DiscreteCandidate) == GpuPresence::Unknown,
+          "GPU classification: driverless PCI display device remains guarded");
+    check(cfc::classify_gpu_detection(NvmlProbe::NoLibrary, false, false, false,
+                                     PciGpuEvidence::IntegratedOnly) == GpuPresence::Absent,
+          "GPU classification: integrated-only PCI evidence permits CPU-only mode");
     check(cfc::classify_gpu_detection(NvmlProbe::NoDevice, false, false, false) ==
-              GpuPresence::Absent,
-          "GPU classification: NVML initialized with no device is Absent");
-    check(cfc::classify_gpu_detection(NvmlProbe::NoDevice, true, false, false) ==
-              GpuPresence::Absent,
-          "GPU classification: NVML-confirmed absence is not overturned by a failed nvidia-smi probe");
+              GpuPresence::Unknown,
+          "GPU classification: NVML no-device alone is not hardware absence");
+    check(cfc::classify_gpu_detection(NvmlProbe::NoDevice, true, false, false,
+                                     PciGpuEvidence::IntegratedOnly) == GpuPresence::Absent,
+          "GPU classification: integrated-only hardware and NVML no-device confirm absence");
     check(cfc::classify_gpu_detection(NvmlProbe::Failed, false, false, false) ==
               GpuPresence::Unknown,
           "GPU classification: nvmlInit failure without nvidia-smi is Unknown");
@@ -1654,8 +1668,8 @@ void test_nvml_raw_return_code_mapping() {
               cfc::classify_nvml_handle_result(999, false) == NvmlProbe::Failed,
           "NVML success without a handle and other NVML error codes classify as Failed");
     check(cfc::classify_gpu_detection(cfc::classify_nvml_handle_result(6, false), false, false,
-                                      false) == GpuPresence::Absent,
-          "raw NVML code 6 reaches Absent when nvidia-smi is not available");
+                                      false, cfc::PciGpuEvidence::IntegratedOnly) == GpuPresence::Absent,
+          "raw NVML code 6 with integrated-only PCI evidence reaches Absent");
     check(cfc::classify_gpu_detection(cfc::classify_nvml_handle_result(5, false), false, false,
                                       false) == GpuPresence::Unknown,
           "raw NVML code 5 reaches Unknown (conservative side), never Absent");
@@ -1677,7 +1691,8 @@ void test_nvml_load_failure_and_required_exports() {
                                       false) == GpuPresence::Unknown,
           "present nvml.dll with a missing dependency stays Unknown (never CPU-only)");
     check(cfc::classify_nvml_load_failure(false, true) == NvmlProbe::NoLibrary &&
-              cfc::classify_gpu_detection(NvmlProbe::NoLibrary, false, false, false) ==
+              cfc::classify_gpu_detection(NvmlProbe::NoLibrary, false, false, false,
+                                           cfc::PciGpuEvidence::IntegratedOnly) ==
                   GpuPresence::Absent,
           "only a confirmed absent nvml.dll without nvidia-smi becomes NoLibrary/Absent");
     check(cfc::classify_nvml_load_failure(false, false) == NvmlProbe::Failed &&
@@ -1854,8 +1869,8 @@ void test_reload_seeded_gpu_cache_does_not_bypass_guard() {
           "failed first GPU read after reload forces fan 2 to 100% despite old cache and 50% cap");
     check(ec.wait_for_speed(1, 20, 1500ms) && ec.speed(1) == 20,
           "reloaded GPU guard leaves fan 1 on its CPU curve");
-    check(ec.history(2) == std::vector<int>({20, 100}),
-          "fan 2 never receives the stale GPU curve duty (30%) after reload");
+    check(ec.history(2) == std::vector<int>({100}),
+          "fan 2 immediately receives emergency 100%, never the stale seeded duty");
 
     sensors.gpu_temp = 70;
     sensors.gpu_util = 30;
@@ -2602,12 +2617,20 @@ void test_cpu_topology_cache_helper() {
     check(real_ok, "CPU topology helper matches the host's active processor groups");
 }
 
+std::wstring test_executable_path() {
+    wchar_t path[32768]{};
+    const DWORD length = ::GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
+    if (!length || length >= std::size(path))
+        throw std::runtime_error("cannot locate test executable");
+    return std::wstring(path, length);
+}
+
 void test_process_capture_helper() {
     wchar_t sys[MAX_PATH]{};
     const UINT n = ::GetSystemDirectoryW(sys, MAX_PATH);
     const std::wstring sysdir = n ? std::wstring(sys, n) : std::wstring();
     const std::wstring cmd_exe = sysdir + L"\\cmd.exe";
-    const std::wstring ping_exe = sysdir + L"\\ping.exe";
+    const std::wstring ping_exe = test_executable_path(); // deterministic sleep child, no network
     check(::GetFileAttributesW(cmd_exe.c_str()) != INVALID_FILE_ATTRIBUTES &&
               ::GetFileAttributesW(ping_exe.c_str()) != INVALID_FILE_ATTRIBUTES,
           "process capture test helpers cmd.exe and ping.exe exist");
@@ -2639,7 +2662,7 @@ void test_process_capture_helper() {
               out.find("stale") == std::string::npos && overflow_ms < 3000,
           "process capture stops a child whose output exceeds the 1 MiB cap");
 
-    const std::wstring timeout_cmd = L"\"" + ping_exe + L"\" -n 20 127.0.0.1";
+    const std::wstring timeout_cmd = L"\"" + ping_exe + L"\" --cfc-test-sleep";
     out.assign("stale");
     t0 = std::chrono::steady_clock::now();
     st = cfc::run_process_capture(timeout_cmd, 400ms, &out);
@@ -2788,7 +2811,7 @@ void test_process_capture_reap_confirmation_and_fault_injection() {
     wchar_t sys[MAX_PATH]{};
     const UINT n = ::GetSystemDirectoryW(sys, MAX_PATH);
     const std::wstring sysdir = n ? std::wstring(sys, n) : std::wstring();
-    const std::wstring ping_exe = sysdir + L"\\ping.exe";
+    const std::wstring ping_exe = test_executable_path(); // deterministic sleep child, no network
     const std::wstring cmd_exe = sysdir + L"\\cmd.exe";
 
     // Unique copies let the test verify child exit through the system process
@@ -2818,7 +2841,7 @@ void test_process_capture_reap_confirmation_and_fault_injection() {
         }
         return true;
     };
-    const std::wstring ping_long = L"\"" + ping_copy.wstring() + L"\" -n 20 127.0.0.1";
+    const std::wstring ping_long = L"\"" + ping_copy.wstring() + L"\" --cfc-test-sleep";
     const std::wstring overflow_cmd =
         L"\"" + cmd_copy.wstring() +
         L"\" /d /s /c \"for /l %i in (1,1,30000) do @echo 0123456789abcdef0123456789abcdef0123456789\"";
@@ -2864,7 +2887,7 @@ void test_process_capture_reap_confirmation_and_fault_injection() {
                                  std::chrono::steady_clock::now() - t0)
                                  .count();
     cfc::set_process_capture_hooks(real_hooks);
-    // ping -n 20 runs for ~19 s on its own, so disappearing within 1 s proves
+    // The test sleep child runs for 20 s on its own, so disappearing within 1 s proves
     // the kill-on-close job terminated it after TerminateProcess was denied.
     check(st == cfc::ProcessStatus::ReapFailed && termfail_ms < 1500,
           "failed TerminateProcess is reported as ReapFailed, not a normal Timeout");
@@ -3318,6 +3341,57 @@ void test_wmi_ec_ramp_follows_latest_write_without_latch() {
 
 // A fan that ignores manual writes must still latch - but as a readback
 // mismatch, with one repair re-send first, and never as an EC timeout.
+void test_wmi_continuous_writes_are_checked() {
+    FakeWmiIo fake;
+    fake.ignore_writes = true;
+    FakeWmiIo::current() = &fake;
+    auto ec = cfc::make_wmi_ec_with_io(fake_wmi_io(), {60ms, 30ms});
+    std::string err;
+    check(ec->init(&err), "continuous write verification: WMI init succeeds");
+    const auto deadline = Clock::now() + 4500ms;
+    int i = 0;
+    while (Clock::now() < deadline && !ec->unresponsive()) {
+        if (ec->set_speed(1, 70 + (i++ % 20)) != 0)
+            break;
+        std::this_thread::sleep_for(20ms);
+    }
+    check(ec->unresponsive() && ec->fault_kind() == cfc::EcFault::VerifyMismatch,
+          "continuous accepted but ignored writes cannot starve verification");
+    ec.reset();
+    FakeWmiIo::current() = nullptr;
+}
+
+void test_timed_wmi_grouped_writes() {
+    FakeWmiIo fake;
+    FakeWmiIo::current() = &fake;
+    auto ec = cfc::make_timed_ec(cfc::make_wmi_ec_with_io(fake_wmi_io(), {}));
+    std::string err;
+    check(ec->init(&err), "timed WMI group: init succeeds");
+    std::atomic<int> ready{0};
+    std::atomic<bool> go{false};
+    std::atomic<int> first{-1}, second{-1};
+    std::thread a([&] {
+        ++ready;
+        while (!go.load()) std::this_thread::yield();
+        first.store(ec->set_speed(1, 60));
+    });
+    std::thread b([&] {
+        ++ready;
+        while (!go.load()) std::this_thread::yield();
+        second.store(ec->set_speed(2, 70));
+    });
+    while (ready.load() != 2) std::this_thread::yield();
+    go.store(true);
+    a.join();
+    b.join();
+    check(first.load() == 0 && second.load() == 0 &&
+              fake.set_duty_calls.load() == 1 &&
+              fake.report_of(1) == 60 * 255 / 100 && fake.report_of(2) == 70 * 255 / 100,
+          "timed WMI group: two simultaneous requests produce one group write");
+    ec.reset();
+    FakeWmiIo::current() = nullptr;
+}
+
 void test_wmi_ec_ignored_write_latches_verify_mismatch() {
     FakeWmiIo fake;
     fake.ignore_writes = true;
@@ -6402,7 +6476,11 @@ void test_non_wmi_rpm_capability_is_unchanged() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--cfc-test-sleep") == 0) {
+        ::Sleep(20000);
+        return 0;
+    }
     const auto dir = std::filesystem::temp_directory_path() / "cfc_control_tests";
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
@@ -6432,7 +6510,10 @@ int main() {
     test_control_latches_ec_timeout_without_hanging();
     test_timed_sensors_bounds_hung_msr_or_nvml_call();
     test_timed_sensors_keep_backend_alive_after_timeout();
-    test_screenshot_capture_and_failure_paths();
+    if (!std::getenv("CFC_SKIP_SCREENSHOT_TESTS"))
+        test_screenshot_capture_and_failure_paths();
+    else
+        std::printf("[skip] live desktop screenshot tests (CFC_SKIP_SCREENSHOT_TESTS)\n");
     test_gpu_detection_classification();
     test_nvml_raw_return_code_mapping();
     test_nvml_load_failure_and_required_exports();
@@ -6465,6 +6546,8 @@ int main() {
     test_safety_temperature_bypasses_max_speed();
     test_wmi_ec_ramp_follows_latest_write_without_latch();
     test_wmi_ec_ignored_write_latches_verify_mismatch();
+    test_wmi_continuous_writes_are_checked();
+    test_timed_wmi_grouped_writes();
     test_wmi_ec_delayed_apply_and_transient_readback_do_not_latch();
     test_wmi_ec_readback_and_write_failures_latch_their_reason();
     test_wmi_set_auto_retry_never_reports_unconfirmed_as_success();

@@ -51,7 +51,7 @@ namespace {
 constexpr wchar_t kClassName[] = L"CfcMainWnd";
 constexpr wchar_t kSimClassName[] = L"CfcMainWndSim";
 constexpr wchar_t kAppName[] = L"Clevo 风扇控制";
-constexpr wchar_t kAppVersion[] = L"2.9.8";
+constexpr wchar_t kAppVersion[] = L"2.9.9";
 constexpr wchar_t kTaskName[] = L"ClevoFanControl";
 // Global\ makes the lock span logon sessions (RDP / fast user switching), so two
 // sessions cannot both drive the same physical EC. If a standard-user token
@@ -2309,11 +2309,8 @@ struct ScopeExit {
     }
 };
 
-// /probe: read every sensor once and report, without touching fan duty. This is
-// the safe first run on a machine whose EC differs from the one the project was
-// verified on: it proves the driver loads, the EC answers and the MSRs read, and
-// it never writes a duty value (after init it explicitly hands both fans back to
-// EC auto, because some backends switch the EC into a manual fan mode on init).
+// /probe: read sensors and validate backend prerequisites without changing fan
+// settings. Backend init is read-only; do not send restore commands either.
 // It only runs while holding the single-instance mutex, so it can never race a
 // running tray instance over the EC.
 int run_probe() {
@@ -2348,28 +2345,12 @@ int run_probe() {
         return 1;
     }
     line(L"[通过] 驱动/EC：" + cfc::to_utf16(ec->backend()));
-    const auto restore_probe_auto = [&] {
-        const int r1 = ec->set_auto(1);
-        const int r2 = ec->set_auto(2);
-        if (r1 == 0 && r2 == 0) {
-            line(L"[信息] 已恢复 EC 自动控制");
-            return true;
-        }
-        const auto accepted = [](int r) { return r == 0 || r == cfc::kEcAutoUnconfirmed; };
-        if (accepted(r1) && accepted(r2)) {
-            line(L"[警告] 探测后 EC 已接受自动控制指令，但读回仍是手动占空比，"
-                 L"未能确认已恢复自动；请检查风扇转速/噪音");
-            return false;
-        }
-        line(L"[失败] 探测后恢复 EC 自动控制失败，请立即检查风扇");
-        return false;
-    };
+    bool sensor_ok = true;
 
     auto sensors = cfc::simulation_mode() ? cfc::make_sim_sensors()
                                           : cfc::make_real_sensors(cpu_source, temp_backend);
     if (!sensors->open(&err)) {
         line(L"[失败] 传感器：" + cfc::to_utf16(err));
-        restore_probe_auto();
         ::MessageBoxW(nullptr, report.c_str(), kAppName, MB_ICONERROR | MB_OK);
         return 1;
     }
@@ -2407,6 +2388,8 @@ int run_probe() {
     auto e2 = sensors->cpu_energy_uj();
     const int temp = sensors->cpu_temp_c().value_or(-1);
     line(L"CPU 温度：" + (temp >= 0 ? wfmt(L"%d °C", temp) : std::wstring(L"不可用")));
+    if (temp < 0)
+        sensor_ok = false;
     if (e1 && e2 && *e2 > *e1)
         line(wfmt(L"CPU 功耗：%.1f W", static_cast<double>(*e2 - *e1) / 1e6));
     else
@@ -2429,8 +2412,10 @@ int run_probe() {
             line(prefix + wfmt(L"%d °C / %.1f W / %d%%", meter.temp_c, meter.power_w, meter.util_pct));
         } else if (gpu_status == cfc::QueryStatus::Timeout) {
             line(L"[失败] GPU：读数超时（底层驱动调用可能卡死）");
+            sensor_ok = false;
         } else {
             line(L"[失败] GPU：读数失败");
+            sensor_ok = false;
         }
     }
 
@@ -2442,11 +2427,11 @@ int run_probe() {
         line(wfmt(L"风扇转速：1 = %d RPM，2 = %d RPM", rpm1, rpm2));
     else
         line(L"风扇转速：读取失败");
-    line(L"自检不写入风扇占空比，程序即将退出。");
+    line(L"自检未更改风扇模式或占空比；不代表写入风扇控制已验证。");
 
-    const bool restored = restore_probe_auto();
-    ::MessageBoxW(nullptr, report.c_str(), kAppName, MB_ICONINFORMATION | MB_OK);
-    return restored ? 0 : 1;
+    ::MessageBoxW(nullptr, report.c_str(), kAppName,
+                  (sensor_ok ? MB_ICONINFORMATION : MB_ICONWARNING) | MB_OK);
+    return sensor_ok ? 0 : 1;
 }
 
 } // namespace
