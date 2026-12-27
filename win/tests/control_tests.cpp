@@ -563,6 +563,64 @@ void test_curve_ramp_continues_until_target() {
     control.stop();
 }
 
+void test_curve_upward_confirmation_ignores_short_spikes() {
+    const auto cfg = make_config(200);
+    auto curves = cfc::default_curves();
+    curves.interval_sec = 1;
+    curves.transition_c = 3;
+    curves.up_confirm_sec = 2;
+    curves.rate_limit = false;
+    curves.tick_ms = 50;
+    curves.show_rpm = false;
+    curves.show_power = false;
+    curves.cpu.points = {{0, 20}, {40, 20}, {60, 60}, {100, 60}};
+    curves.gpu.points = curves.cpu.points;
+
+    FakeEc ec;
+    FakeSensors sensors;
+    sensors.cpu_temp = 40;
+    cfc::Control control(cfg, ec, sensors, &curves);
+    std::string err;
+    check(control.probe(&err), "probe for upward confirmation case");
+    control.start(true);
+    const bool initial = wait_until(
+        [&] {
+            const auto snap = control.snapshot();
+            return snap.fans[0].temp == 40 && ec.speed(1) == 20;
+        },
+        1500ms);
+    check(initial, "upward confirmation: initial target applies immediately");
+
+    // A one-sample spike that ends before up_confirm_sec must not start a ramp.
+    sensors.cpu_temp = 60;
+    const bool spike_seen = wait_until(
+        [&] { return control.snapshot().fans[0].temp == 60; }, 2000ms);
+    std::this_thread::sleep_for(300ms);
+    sensors.cpu_temp = 40;
+    const bool back = wait_until(
+        [&] { return control.snapshot().fans[0].temp == 40; }, 2000ms);
+    std::this_thread::sleep_for(300ms);
+    bool ramped = false;
+    for (const int speed : ec.history(1)) {
+        if (speed > 20)
+            ramped = true;
+    }
+    check(spike_seen && back && !ramped && control.snapshot().fans[0].base_target == 20,
+          "short temperature spike never raises the fan target or starts a ramp");
+
+    // The same temperature held beyond up_confirm_sec is a real load and applies.
+    sensors.cpu_temp = 60;
+    const bool confirmed = wait_until([&] { return ec.speed(1) == 60; }, 4500ms);
+    check(confirmed && control.snapshot().fans[0].base_target == 60,
+          "sustained temperature rise is applied after the confirmation window");
+
+    // Cooling is never delayed by the upward confirmation rule.
+    sensors.cpu_temp = 40;
+    const bool cooled = wait_until([&] { return ec.speed(1) == 20; }, 2000ms);
+    check(cooled, "temperature drop returns to the lower curve target immediately");
+    control.stop();
+}
+
 void test_force_cooling_checks_target_before_starting() {
     const auto cfg = make_config(200);
     auto curves = cfc::default_curves();
@@ -5502,6 +5560,7 @@ cfc::Curves make_blocking_test_curves(bool show_rpm, bool show_power) {
     auto curves = cfc::default_curves();
     curves.interval_sec = 1;
     curves.transition_c = 0;
+    curves.up_confirm_sec = 0; // isolated-aux tests want the raw target immediately
     curves.rate_limit = false;
     curves.tick_ms = 50;
     curves.show_rpm = show_rpm;
@@ -6177,6 +6236,7 @@ int main() {
     test_rpm_reads_follow_display_setting();
     test_gpu_process_queries_are_throttled();
     test_curve_ramp_continues_until_target();
+    test_curve_upward_confirmation_ignores_short_spikes();
     test_force_cooling_checks_target_before_starting();
     test_force_cooling_overrides_rate_limit();
     test_curve_hot_update_keeps_snapshot_and_duties();

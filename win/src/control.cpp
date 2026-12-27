@@ -121,6 +121,7 @@ void Control::prepare_for_curves_update(const FanAssistConfig& previous_assist,
         curve_safety_active_[i] = false;
         have_curve_temp_[i] = false;
         have_curve_target_[i] = false;
+        curve_up_pending_[i] = false;
     }
     // A hot settings update is not a sensor recovery, but the failure streak
     // belongs to the old settings: start the new configuration with a fresh
@@ -1069,6 +1070,7 @@ void Control::fan_loop(std::stop_token stop, int fan) {
             curve_safety_active_[index] = false;
             have_curve_temp_[index] = false;
             have_curve_target_[index] = false;
+            curve_up_pending_[index] = false;
         }
         if (in.conservative_full) {
             base_target = 100;
@@ -1086,6 +1088,7 @@ void Control::fan_loop(std::stop_token stop, int fan) {
                 curve_safety_active_[index] = false;
                 have_curve_temp_[index] = false;
                 have_curve_target_[index] = false;
+                curve_up_pending_[index] = false;
             }
             // The temperature selects the duty directly. The slew rate is
             // time-based (%/s); safety_temp jumps to 100% without any limiting
@@ -1095,19 +1098,56 @@ void Control::fan_loop(std::stop_token stop, int fan) {
             curve_safety = in.temp >= in.curve->safety_temp;
             const bool safety_changed = curve_safety != curve_safety_active_[index];
             curve_safety_active_[index] = curve_safety;
-            const bool big_enough = !have_curve_temp_[index] || hysteresis == 0 || safety_changed ||
-                                    std::abs(in.temp - last_curve_temp_[index]) >= hysteresis;
 
-            if (curve_safety || big_enough) {
-                base_target = curve_safety ? 100 : in.curve->speed_at(in.temp);
-                last_curve_temp_[index] = in.temp;
+            const auto apply_curve_target = [&](int temp, int target) {
+                base_target = target;
+                last_curve_temp_[index] = temp;
                 have_curve_temp_[index] = true;
-                curve_target_[index] = base_target;
+                curve_target_[index] = target;
                 have_curve_target_[index] = true;
-            } else if (have_curve_target_[index]) {
-                // Inside the hysteresis band keep moving toward the last target
-                // instead of freezing for a whole transition band.
-                base_target = curve_target_[index];
+                curve_up_pending_[index] = false;
+            };
+
+            if (!have_curve_temp_[index] || safety_changed) {
+                apply_curve_target(in.temp, curve_safety ? 100 : in.curve->speed_at(in.temp));
+            } else if (curve_safety) {
+                apply_curve_target(in.temp, 100);
+            } else {
+                const bool falling =
+                    hysteresis == 0 ? in.temp < last_curve_temp_[index]
+                                    : last_curve_temp_[index] - in.temp >= hysteresis;
+                const bool rising =
+                    hysteresis == 0 ? in.temp > last_curve_temp_[index]
+                                    : in.temp - last_curve_temp_[index] >= hysteresis;
+                if (falling) {
+                    // Cooling is never delayed: only upward moves can be a short
+                    // spike, and waiting to spin down would just prolong noise.
+                    apply_curve_target(in.temp, in.curve->speed_at(in.temp));
+                } else if (rising && curves_->up_confirm_sec > 0) {
+                    if (!curve_up_pending_[index]) {
+                        curve_up_pending_[index] = true;
+                        curve_up_since_[index] = now;
+                        debugf("fan {}: temp rise to {} C pending confirmation ({} s)",
+                               fan, in.temp, curves_->up_confirm_sec);
+                    }
+                    if (now - curve_up_since_[index] >=
+                        std::chrono::seconds(curves_->up_confirm_sec)) {
+                        apply_curve_target(in.temp, in.curve->speed_at(in.temp));
+                    } else if (have_curve_target_[index]) {
+                        // Keep pushing toward the last confirmed target; a
+                        // window-open style spike should not start a ramp.
+                        base_target = curve_target_[index];
+                    }
+                } else if (rising) {
+                    apply_curve_target(in.temp, in.curve->speed_at(in.temp));
+                } else {
+                    if (curve_up_pending_[index])
+                        debugf("fan {}: short temperature rise ignored (temp {} C)", fan,
+                               in.temp);
+                    curve_up_pending_[index] = false;
+                    if (have_curve_target_[index])
+                        base_target = curve_target_[index];
+                }
             }
             if (curve_safety)
                 base_target = 100; // emergency cooling is not capped by max_speed

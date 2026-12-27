@@ -159,6 +159,11 @@ private:
     // moving toward this value instead of freezing at its current duty.
     int curve_target_[2] = {0, 0};
     bool have_curve_target_[2] = {false, false};
+    // Upward confirmation state: a temperature rise must persist for
+    // up_confirm_sec before the curve target is allowed to increase. Safety
+    // temperature, downward changes and a curve-source switch bypass it.
+    bool curve_up_pending_[2] = {false, false};
+    std::chrono::steady_clock::time_point curve_up_since_[2]{};
 
     // Monotonic ns until which nvidia-smi is skipped so the dGPU can power down.
     std::optional<std::uint64_t> pause_until_ns_;

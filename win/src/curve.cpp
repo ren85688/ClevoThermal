@@ -328,6 +328,7 @@ Curves default_curves() {
     Curves c;
     c.interval_sec = 2;
     c.transition_c = 3;
+    c.up_confirm_sec = 6;
     c.up_rate = 10;
     c.down_rate = 10;
     c.rate_limit = true;
@@ -384,6 +385,7 @@ std::optional<Curves> load_curves(const std::string& path, std::string* migratio
     }
     if (!read_optional_int(root, "interval", 1, 10, c.interval_sec) ||
         !read_optional_int(root, "transition", 0, 20, c.transition_c) ||
+        !read_optional_int(root, "up_confirm_sec", 0, 60, c.up_confirm_sec) ||
         !read_optional_int(root, "up_rate", 1, 100, c.up_rate) ||
         !read_optional_int(root, "down_rate", 1, 100, c.down_rate) ||
         !read_optional_bool(root, "rate_limit", c.rate_limit) ||
@@ -521,6 +523,10 @@ bool validate_curves(const Curves& curves) {
         logf("curve: transition {} is outside 0-20 C", curves.transition_c);
         return false;
     }
+    if (curves.up_confirm_sec < 0 || curves.up_confirm_sec > 60) {
+        logf("curve: up_confirm_sec {} is outside 0-60 s", curves.up_confirm_sec);
+        return false;
+    }
     if (curves.up_rate < 1 || curves.up_rate > 100 || curves.down_rate < 1 ||
         curves.down_rate > 100) {
         logf("curve: up_rate/down_rate {}/{} is outside 1-100 %/s", curves.up_rate,
@@ -556,9 +562,10 @@ bool save_curves(const std::string& path, const Curves& curves) {
     out << "# ClevoFanControl 风扇曲线（由界面保存，也可手动编辑）\n"
            "# points = [[温度 °C, 转速 %], ...]，温度必须严格升序；\n"
            "# 温度达到 safety_temp 时强制 100%。\n";
-    out << "settings_version = 4\n";
+    out << "settings_version = 5\n";
     out << "interval = " << curves.interval_sec << "\n";
     out << "transition = " << curves.transition_c << "\n";
+    out << "up_confirm_sec = " << curves.up_confirm_sec << "\n";
     out << "up_rate = " << curves.up_rate << "\n";
     out << "down_rate = " << curves.down_rate << "\n";
     out << "rate_limit = " << (curves.rate_limit ? "true" : "false") << "\n";

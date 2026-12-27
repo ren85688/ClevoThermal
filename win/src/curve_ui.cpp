@@ -48,6 +48,7 @@ constexpr int ID_FAN_ASSIST = 4017;
 constexpr int ID_FORCE_COOLING = 4018;
 constexpr int ID_ASSIST_CPU_GPU = 4019;
 constexpr int ID_ASSIST_GPU_CPU = 4020;
+constexpr int ID_UP_CONFIRM = 4021;
 constexpr int ID_TABLE_BASE = 6000; // + row*2 + column (0 = CPU, 1 = GPU)
 constexpr int ID_POLICY_BASE = 7000;
 
@@ -121,6 +122,7 @@ struct Editor {
     HWND edit_safety = nullptr;
     HWND edit_interval = nullptr;
     HWND edit_transition = nullptr;
+    HWND edit_up_confirm = nullptr;
     HWND edit_up = nullptr;
     HWND edit_down = nullptr;
     HWND chk_rpm = nullptr;
@@ -672,6 +674,13 @@ void paint(HDC dc, Editor& ed, const RECT& rc) {
     text(dc, L"%/秒", down_unit, ed.font_small, kMuted,
          DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
 
+    RECT confirm_label{s(744), s(532), s(820), s(556)};
+    text(dc, L"升温确认", confirm_label, ed.font_small, kText,
+         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    RECT confirm_unit{s(876), s(532), s(900), s(556)};
+    text(dc, L"秒", confirm_unit, ed.font_small, kMuted,
+         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+
     for (int tab = 0; tab < 2; tab++) {
         const RECT r = tab_rect(tab);
         const bool active = ed.tab == tab;
@@ -803,6 +812,13 @@ bool save(Editor& ed) {
         return false;
     }
     ed.curves.transition_c = transition;
+    const int up_confirm = get_edit_int(ed.edit_up_confirm);
+    if (up_confirm < 0 || up_confirm > 60) {
+        ::MessageBoxW(ed.hwnd, L"升温确认需要在 0-60 秒之间（0 = 关闭）。", kTitle,
+                      MB_ICONWARNING | MB_OK);
+        return false;
+    }
+    ed.curves.up_confirm_sec = up_confirm;
     const int up = get_edit_int(ed.edit_up);
     const int down = get_edit_int(ed.edit_down);
     if (up < 1 || up > 100 || down < 1 || down > 100) {
@@ -874,6 +890,7 @@ void sync_edits(Editor& ed) {
     update_safety_edit(ed);
     set_edit_int(ed.edit_interval, ed.curves.interval_sec);
     set_edit_int(ed.edit_transition, ed.curves.transition_c);
+    set_edit_int(ed.edit_up_confirm, ed.curves.up_confirm_sec);
     set_edit_int(ed.edit_up, ed.curves.up_rate);
     set_edit_int(ed.edit_down, ed.curves.down_rate);
     ::SendMessageW(ed.chk_rpm, BM_SETCHECK, ed.curves.show_rpm ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -906,8 +923,8 @@ void apply_page(Editor& ed) {
         if (hwnd)
             ::ShowWindow(hwnd, visible ? SW_SHOW : SW_HIDE);
     };
-    for (HWND hwnd : {ed.edit_safety, ed.edit_interval, ed.edit_transition, ed.edit_up,
-                      ed.edit_down, ed.chk_rpm, ed.chk_power, ed.chk_rate,
+    for (HWND hwnd : {ed.edit_safety, ed.edit_interval, ed.edit_transition, ed.edit_up_confirm,
+                      ed.edit_up, ed.edit_down, ed.chk_rpm, ed.chk_power, ed.chk_rate,
                       ed.chk_pch, ed.chk_disk, ed.edit_pch, ed.edit_disk, ed.static_pch_unit,
                       ed.static_disk_unit, ed.chk_force})
         show(hwnd, curves);
@@ -956,6 +973,9 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         ed->edit_transition =
             mk_child(L"EDIT", L"2", WS_BORDER | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL, s(128),
                      s(532), s(60), s(24), ID_TRANSITION);
+        ed->edit_up_confirm =
+            mk_child(L"EDIT", L"6", WS_BORDER | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL, s(824),
+                     s(532), s(48), s(24), ID_UP_CONFIRM);
         ed->edit_up =
             mk_child(L"EDIT", L"60", WS_BORDER | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL, s(298),
                      s(532), s(48), s(24), ID_UP);

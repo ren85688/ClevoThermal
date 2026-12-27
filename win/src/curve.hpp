@@ -70,6 +70,12 @@ struct Curves {
     int interval_sec = 2;  // temperature sampling / control period, seconds
     int transition_c = 3;  // hysteresis: keep the current duty until the
                            // temperature moves by at least this many degrees
+    // Upward temperature confirmation, seconds. A rise has to stay above the
+    // hysteresis band this long before the curve target is allowed to increase;
+    // brief spikes (opening a window, short foreground task) are ignored.
+    // Downward changes still apply immediately and safety_temp never waits.
+    // 0 disables the confirmation and restores the old immediate-rise behaviour.
+    int up_confirm_sec = 6;
     // Fan slew rates in percent per second.
     int up_rate = 10;   // %/s while increasing
     int down_rate = 10; // %/s while decreasing

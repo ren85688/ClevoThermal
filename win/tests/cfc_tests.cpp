@@ -322,6 +322,7 @@ void test_curves(const std::filesystem::path& dir) {
     check(defaults.rate_limit, "rate limiting is on by default");
     check(defaults.tick_ms == 200, "default curve tick");
     check(defaults.transition_c == 3, "default transition temperature");
+    check(defaults.up_confirm_sec == 6, "default upward confirmation window");
     check(!defaults.show_rpm && !defaults.show_power, "detail rows default to hidden");
     check(!defaults.fan_assist.enabled && !defaults.force_cooling.enabled,
           "Fan Assist and Force Cooling default to off");
@@ -364,6 +365,7 @@ void test_curves(const std::filesystem::path& dir) {
     cfc::Curves custom = defaults;
     custom.interval_sec = 3;
     custom.transition_c = 4;
+    custom.up_confirm_sec = 9;
     custom.up_rate = 80;
     custom.down_rate = 30;
     custom.rate_limit = false;
@@ -388,6 +390,7 @@ void test_curves(const std::filesystem::path& dir) {
     if (loaded) {
         check(loaded->interval_sec == 3, "interval round-trips");
         check(loaded->transition_c == 4, "transition round-trips");
+        check(loaded->up_confirm_sec == 9, "upward confirmation window round-trips");
         check(loaded->up_rate == 80 && loaded->down_rate == 30, "slew rates round-trip");
         check(!loaded->rate_limit, "rate_limit round-trips");
         check(loaded->tick_ms == 150, "curve tick round-trips");
@@ -406,6 +409,33 @@ void test_curves(const std::filesystem::path& dir) {
         check(loaded->force_cooling.enabled && loaded->force_cooling.target_temp == 92,
               "Force Cooling single target round-trips");
     }
+
+    // A curve.toml written before up_confirm_sec existed gets the new default
+    // (6 s) instead of silently disabling transient-spike suppression.
+    std::string raw_without_confirm;
+    {
+        std::ifstream in(path, std::ios::binary);
+        raw_without_confirm.assign(std::istreambuf_iterator<char>(in),
+                                   std::istreambuf_iterator<char>());
+    }
+    {
+        const auto p = raw_without_confirm.find("up_confirm_sec");
+        check(p != std::string::npos, "saved curve includes up_confirm_sec");
+        if (p != std::string::npos) {
+            const auto line_start = raw_without_confirm.rfind('\n', p);
+            const auto line_end = raw_without_confirm.find('\n', p);
+            raw_without_confirm.erase(line_start == std::string::npos ? 0 : line_start + 1,
+                                      (line_end == std::string::npos
+                                           ? raw_without_confirm.size()
+                                           : line_end + 1) -
+                                          (line_start == std::string::npos ? 0 : line_start + 1));
+        }
+    }
+    const auto no_confirm = dir / L"curve_no_confirm.toml";
+    write_file(no_confirm, raw_without_confirm);
+    auto no_confirm_loaded = cfc::load_curves(no_confirm.string());
+    check(no_confirm_loaded && no_confirm_loaded->up_confirm_sec == 6,
+          "old curve.toml without up_confirm_sec defaults to 6 s confirmation");
 
     // An old file (no settings_version) had the rows shown by default; the new
     // default is hidden, applied once on load.
@@ -1013,6 +1043,12 @@ void test_curve_validation() {
     bad = ok;
     bad.transition_c = 50;
     check(!cfc::validate_curves(bad), "transition hysteresis outside 0-20 C is rejected");
+    bad = ok;
+    bad.up_confirm_sec = -1;
+    check(!cfc::validate_curves(bad), "negative upward confirmation window is rejected");
+    bad = ok;
+    bad.up_confirm_sec = 61;
+    check(!cfc::validate_curves(bad), "upward confirmation window above 60 s is rejected");
     bad = ok;
     bad.cpu.points.clear();
     check(!cfc::validate_curves(bad), "an empty fan curve is rejected");
