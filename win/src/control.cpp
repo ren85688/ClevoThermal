@@ -14,9 +14,11 @@ namespace {
 
 using namespace std::chrono_literals;
 
-// Startup speed: the EC cannot be asked for its current duty, so the software
-// picks one. 20% matches the Linux build and the old v2 default.
-constexpr int kInitialSpeed = 20;
+// Startup GPU preflight is bounded by the nvidia-smi child timeout plus a
+// small scheduling margin. While it is in progress no fan thread is running,
+// so the EC keeps controlling the fans with its current mode/duty.
+constexpr auto kStartupGpuReadTimeout =
+    std::chrono::milliseconds(kNvidiaSmiTimeoutMs + 500);
 // Power is display-only now; average the newest optional readings.
 constexpr std::size_t kPowerDisplaySamples = kMaxPowerSamples;
 // Keep the last good reading through brief sensor glitches, but never steer the
@@ -161,11 +163,63 @@ void Control::prepare_for_curves_update(const FanAssistConfig& previous_assist,
     seeded_ = true;
 }
 
+void Control::prime_startup_gpu() {
+    // Keep the fans under the EC's existing control until the first usable GPU
+    // reading is available. Only asynchronous backends need this preflight;
+    // lightweight synchronous backends answer inside the sampler's immediate
+    // first sample (and the fan threads wait for that snapshot before writing).
+    if (have_gpu_ || sensors_.gpu_presence() == GpuPresence::Absent)
+        return;
+    IAuxSensorPoller* const aux = dynamic_cast<IAuxSensorPoller*>(&sensors_);
+    if (!aux)
+        return;
+
+    const AuxStartStatus started = aux->start_gpu_meter();
+    if (started == AuxStartStatus::Unavailable) {
+        log("GPU startup temperature preflight could not start a meter query");
+        return;
+    }
+    // Busy means an earlier request is still in flight and can be polled here.
+
+    const auto deadline = std::chrono::steady_clock::now() + kStartupGpuReadTimeout;
+    GpuMeter meter{};
+    for (;;) {
+        const AuxPollStatus status = aux->poll_gpu_meter(&meter);
+        if (status == AuxPollStatus::Ok) {
+            last_gpu_temp_ = meter.temp_c;
+            last_gpu_power_ = meter.power_w;
+            have_gpu_ = true;
+            last_gpu_good_ = std::chrono::steady_clock::now();
+            consecutive_gpu_temp_failures_ = 0;
+            logf("GPU startup temperature preflight ready ({} C); starting fan takeover",
+                 last_gpu_temp_);
+            return;
+        }
+        if (status != AuxPollStatus::Pending) {
+            // Failed, Timeout, or no request in flight: take over with the
+            // existing conservative GPU guard as the failure fallback.
+            log("GPU startup temperature preflight failed; starting control without a GPU reading");
+            return;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            logf("GPU startup temperature preflight timed out after {} ms; starting control "
+                 "without a GPU reading",
+                 kStartupGpuReadTimeout.count());
+            return;
+        }
+        std::this_thread::sleep_for(10ms);
+    }
+}
+
 void Control::start(bool sample_now) {
     // Idempotent: a repeated start() (e.g. Reload racing the first start) must
     // not create a second sampler/fan worker set for the same Control.
     if (!threads_.empty())
         return;
+    // No fan thread (and therefore no EC duty write) exists until the required
+    // startup data is available. The sampler runs independently and publishes
+    // the complete first snapshot; fan threads only take over after that.
+    prime_startup_gpu();
     fan_exits_.store(0, std::memory_order_release);
     threads_.emplace_back(
         [this, sample_now](std::stop_token s) { sampler_loop(s, sample_now); });
@@ -973,47 +1027,24 @@ void Control::fan_loop(std::stop_token stop, int fan) {
     } exit_counter{fan_exits_};
     const int index = fan - 1;
     int cur_speed = 0;
+    bool seeded_takeover = false;
     std::uint64_t seen_seq = 0;
     {
         std::lock_guard lock(mu_);
         const int max_speed = snap_.fans[index].params->max_speed;
-        cur_speed = seeded_ ? std::clamp(snap_.fans[index].speed, 0, max_speed)
-                            : std::min(kInitialSpeed, max_speed);
+        seeded_takeover = seeded_;
+        cur_speed = seeded_ ? std::clamp(snap_.fans[index].speed, 0, max_speed) : 0;
         // If the sampler already published before this thread started, treat that
         // snapshot as new instead of sleeping for an entire sample period.
         seen_seq = snapshot_seq_ > 0 ? snapshot_seq_ - 1 : 0;
     }
 
-    // Initialisation uses the same backoff-and-retry policy as runtime writes.
-    // An EC that is momentarily resetting must not permanently kill the fan
-    // controller thread; keep the error visible in the snapshot until a write
-    // succeeds.
-    while (!stop.stop_requested() &&
-           !halt_requested()) {
-        const int result = ec_.set_speed(fan, cur_speed);
-        {
-            std::lock_guard lock(mu_);
-            snap_.fans[index].write_error = result != 0;
-        }
-        if (result == 0)
-            break;
-        if (ec_.unresponsive()) {
-            latch_ec_unresponsive();
-            return;
-        }
-        errorf("fan {}: initial EC write failed; retrying in 1 s", fan);
-        std::unique_lock lock(mu_);
-        data_cv_.wait_for(lock, stop, std::chrono::seconds(1), [] { return false; });
-    }
-    if (stop.stop_requested() ||
-        halt_requested())
-        return;
-    {
-        std::lock_guard lock(mu_);
-        snap_.fans[index].speed = cur_speed;
-        snap_.fans[index].base_target = cur_speed;
-    }
-
+    // No EC write happens before the sampler publishes the first complete
+    // snapshot (CPU + GPU startup data ready). On a cold start the first write
+    // goes straight to the computed curve target; on a seeded start/restart the
+    // previous duty is re-asserted first so pause/resume and reload keep their
+    // existing slew/continuity behavior.
+    bool takeover_pending = true;
     auto last_tick = std::chrono::steady_clock::now();
     // Set after a failed EC write: retrying immediately would collide with the
     // ACPI EC driver while it is resetting the controller.
@@ -1180,18 +1211,43 @@ void Control::fan_loop(std::stop_token stop, int fan) {
             }
         }
 
+        const bool initial_takeover = takeover_pending;
+        if (initial_takeover) {
+            if (seeded_takeover) {
+                // Pause/resume, reload, or hot update: re-take the EC at the
+                // previous duty first, then let the normal loop move to the new
+                // target (an in-flight emergency target follows on the next
+                // immediate iteration).
+                target = cur_speed;
+            } else {
+                // Cold start: the first EC write is the already-computed target
+                // from the complete temperature snapshot. No 20% placeholder and
+                // no slew ramp before the real curve applies.
+                target = final_desired;
+            }
+            slew.reset();
+            slew_limited = false;
+        }
+
         if (in.curve != nullptr && target != cur_speed)
             debugf("fan {}: {} -> {} curve-driven (temp {}, safety {}, dt {:.2f}s, assist +{}, "
                    "force {})",
                    fan, cur_speed, target, in.temp, in.curve->safety_temp, dt,
                    policy.assist_add[index], policy.force_cooling);
 
-        if (target != cur_speed && now >= write_pause_until) {
+        const bool need_write = takeover_pending || target != cur_speed;
+        bool immediate_followup = false;
+        if (need_write && now >= write_pause_until) {
             // Only advance the applied speed after the EC accepted the write.
             // If ACPI is resetting the EC, hammering it with retries makes the
             // outage longer; back off for a second and try the same target again.
             if (ec_.set_speed(fan, target) == 0) {
                 cur_speed = target;
+                if (takeover_pending) {
+                    takeover_pending = false;
+                    immediate_followup =
+                        seeded_takeover && initial_takeover && final_desired != cur_speed;
+                }
                 slew.commit();
                 std::lock_guard lock(mu_);
                 snap_.fans[index].write_error = false;
@@ -1212,7 +1268,7 @@ void Control::fan_loop(std::stop_token stop, int fan) {
         } else {
             if (target != cur_speed && slew_limited)
                 slew.refund(); // computed while backing off; not sent to the EC
-            if (target == cur_speed) {
+            if (!takeover_pending && target == cur_speed) {
                 // A previous target write may have failed, but the current desired
                 // speed is the duty that is already applied. No retry is pending and
                 // the controller is healthy again.
@@ -1227,7 +1283,9 @@ void Control::fan_loop(std::stop_token stop, int fan) {
             snap_.fans[index].base_target = base_target;
         }
 
-        if (final_desired == cur_speed) {
+        if (immediate_followup) {
+            periodic_wait = std::chrono::milliseconds(1);
+        } else if (!takeover_pending && final_desired == cur_speed) {
             periodic_wait.reset();
         } else if (now < write_pause_until) {
             periodic_wait = std::max(
@@ -1236,7 +1294,8 @@ void Control::fan_loop(std::stop_token stop, int fan) {
         } else {
             // Continue a slew-limited ramp at tick_ms without needing a new
             // temperature sample; a new sample still wakes the wait early.
-            periodic_wait = std::chrono::milliseconds(curves_->tick_ms);
+            periodic_wait = std::max(std::chrono::milliseconds(curves_->tick_ms),
+                                     std::chrono::milliseconds(1));
         }
     }
 }

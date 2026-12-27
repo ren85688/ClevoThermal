@@ -537,28 +537,45 @@ void test_curve_ramp_continues_until_target() {
     auto curves = cfc::default_curves();
     curves.interval_sec = 3;
     curves.transition_c = 0;
+    curves.up_confirm_sec = 0; // test the raw slew ramp without upward confirmation
     curves.rate_limit = true;
     curves.up_rate = 100;
     curves.down_rate = 100;
     curves.tick_ms = 50;
     curves.show_rpm = false;
     curves.show_power = false;
-    curves.cpu.points = {{0, 80}, {100, 80}};
+    curves.cpu.points = {{0, 20}, {20, 20}, {90, 80}, {100, 80}};
     curves.gpu.points = curves.cpu.points;
 
     FakeEc ec;
     FakeSensors sensors;
+    sensors.cpu_temp = 20;
     cfc::Control control(cfg, ec, sensors, &curves);
     std::string err;
     check(control.probe(&err), "probe for timed curve-ramp case");
     const int reads_after_probe = sensors.cpu_reads.load();
-    control.start();
-    const bool reached = ec.wait_for_speed(1, 80, 6500ms);
+    control.start(true);
+    const bool initial = wait_until(
+        [&] {
+            const auto s = control.snapshot();
+            return s.fans[0].temp == 20 && ec.speed(1) == 20;
+        },
+        1200ms);
+    check(initial && sensors.cpu_reads.load() == reads_after_probe + 1,
+          "timed curve-ramp case starts directly at the initial curve target");
+    check(ec.history(1) == std::vector<int>({20}),
+          "cold-start first write is the computed curve target, not a 20% placeholder");
+
+    sensors.cpu_temp = 90;
+    const bool sampled = wait_until(
+        [&] { return control.snapshot().fans[0].temp == 90; }, 4000ms);
+    const int reads_at_target = sensors.cpu_reads.load();
+    const bool reached = sampled && ec.wait_for_speed(1, 80, 6500ms);
     check(reached, "timed ticks finish the curve ramp before the next sample");
-    check(reached && sensors.cpu_reads.load() == reads_after_probe + 1,
+    check(reached && sensors.cpu_reads.load() == reads_at_target,
           "curve ramp reaches its target without waiting for another temperature sample");
     const auto history = ec.history(1);
-    check(history.size() >= 3 && history.front() == 20 && history[1] < 80,
+    check(history.size() >= 4 && history.front() == 20 && history[1] > 20 && history[1] < 80,
           "first step after a stable wait is slew-limited instead of jumping to the target");
     control.stop();
 }
@@ -1955,8 +1972,8 @@ void test_gpu_state_matrix_present_first_read_failure_recovers() {
               ec.speed(1) == 25 && ec.speed(2) == 45,
           "after recovery no guard or fault state lingers and fan 1 stays on its CPU curve");
     const auto fan1_hist = ec.history(1);
-    check(fan1_hist == std::vector<int>({20, 25}),
-          "fan 1 is never disturbed by the guard or its release (history 20 -> 25 only)");
+    check(fan1_hist == std::vector<int>({25}),
+          "fan 1 is never disturbed by the guard or its release (cold-start history is only 25)");
     control.stop();
 }
 
@@ -2010,8 +2027,8 @@ void test_gpu_state_matrix_present_cache_then_failure_hands_back_to_ec() {
         3000ms);
     check(halted && ec.speed(1) == 25 && ec.speed(2) == 45,
           "third consecutive GPU meter failure halts software control and returns both fans to EC auto");
-    check(ec.history(2) == std::vector<int>({20, 45}),
-          "fan 2 never saw a 100% guard or CPU-only duty before the EC hand-back (history 20 -> 45)");
+    check(ec.history(2) == std::vector<int>({45}),
+          "fan 2 never saw a 100% guard or CPU-only duty before the EC hand-back (cold-start history is only 45)");
     control.stop();
 }
 
@@ -2046,7 +2063,157 @@ void test_gpu_state_matrix_present_readable_uses_gpu_curve() {
         1500ms);
     check(gpu_mode && ec.wait_for_speed(1, 25, 1500ms) && ec.wait_for_speed(2, 45, 1500ms),
           "Present GPU with a working meter uses the GPU curve for fan 2 (45%) and keeps fan 1 on its CPU curve (25%)");
+    check(ec.history(1) == std::vector<int>({25}) &&
+              ec.history(2) == std::vector<int>({45}),
+          "sync cold start writes each fan's curve target directly (no 20% placeholder)");
     control.stop();
+}
+
+// Minimal asynchronous sensor backend whose first GPU meter query stays
+// pending until released, used to verify startup takeover gating.
+class StartupGateSensors final : public cfc::ISensors, public cfc::IAuxSensorPoller {
+public:
+    bool open(std::string*) override { return true; }
+    std::optional<int> cpu_temp_c() override { return 45; }
+    std::optional<std::uint64_t> cpu_energy_uj() override { return std::nullopt; }
+    cfc::GpuPresence gpu_presence() const override { return cfc::GpuPresence::Present; }
+    cfc::QueryStatus gpu_meter(cfc::GpuMeter* out) override {
+        if (out)
+            *out = {60, 20.0, 100, true};
+        return cfc::QueryStatus::Ok;
+    }
+    cfc::QueryStatus gpu_clients(const std::vector<std::string>&,
+                                 cfc::GpuProcList*) override {
+        return cfc::QueryStatus::Failed;
+    }
+    std::string temp_source_name() const override { return "startup-gate"; }
+
+    cfc::AuxStartStatus start_energy() override { return cfc::AuxStartStatus::Unavailable; }
+    cfc::AuxPollStatus poll_energy(std::optional<std::uint64_t>*) override {
+        return cfc::AuxPollStatus::Idle;
+    }
+    cfc::AuxStartStatus start_gpu_meter() override {
+        std::lock_guard lock(mu_);
+        if (gpu_started_)
+            return cfc::AuxStartStatus::Busy;
+        gpu_started_ = true;
+        entered.store(true, std::memory_order_release);
+        return cfc::AuxStartStatus::Started;
+    }
+    cfc::AuxPollStatus poll_gpu_meter(cfc::GpuMeter* out) override {
+        std::lock_guard lock(mu_);
+        if (!gpu_started_)
+            return cfc::AuxPollStatus::Idle;
+        if (!release.load(std::memory_order_acquire))
+            return cfc::AuxPollStatus::Pending;
+        if (out)
+            *out = {60, 20.0, 100, true};
+        gpu_started_ = false;
+        return cfc::AuxPollStatus::Ok;
+    }
+    cfc::AuxStartStatus start_gpu_clients(const std::vector<std::string>&) override {
+        return cfc::AuxStartStatus::Unavailable;
+    }
+    cfc::AuxPollStatus poll_gpu_clients(cfc::GpuProcList*) override {
+        return cfc::AuxPollStatus::Idle;
+    }
+
+    std::atomic<bool> entered{false};
+    std::atomic<bool> release{false};
+
+private:
+    std::mutex mu_;
+    bool gpu_started_ = false;
+};
+
+// Startup pause: while the first asynchronous GPU temperature read is still in
+// flight, neither fan thread exists and no EC duty is written. Once the reading
+// arrives, the first writes are the actual curve targets, not 20% then 100%.
+void test_async_gpu_startup_pauses_ec_until_temperature_ready() {
+    const auto cfg = make_config(200);
+    auto curves = cfc::default_curves();
+    curves.interval_sec = 5;
+    curves.transition_c = 0;
+    curves.up_confirm_sec = 0;
+    curves.rate_limit = false;
+    curves.show_rpm = false;
+    curves.show_power = false;
+    curves.cpu.points = {{0, 25}, {100, 25}};
+    curves.gpu.points = {{0, 45}, {100, 45}};
+
+    StartupGateSensors sensors;
+    FakeEc ec;
+    cfc::Control control(cfg, ec, sensors, &curves);
+    std::string err;
+    check(control.probe(&err), "startup pause: probe succeeds");
+    std::thread starter([&] { control.start(true); });
+    const bool blocked = wait_until([&] { return sensors.entered.load(); }, 1500ms);
+    std::this_thread::sleep_for(150ms);
+    const auto waiting_snap = control.snapshot();
+    check(blocked && ec.history(1).empty() && ec.history(2).empty() && ec.is_auto(1) &&
+              ec.is_auto(2) && control.snapshot_sequence() == 0 &&
+              waiting_snap.fans[0].speed == 0,
+          "startup pause: no EC duty write or snapshot occurs while the first GPU read is pending");
+
+    sensors.release.store(true, std::memory_order_release);
+    starter.join();
+    const bool ready = wait_until(
+        [&] {
+            const auto s = control.snapshot();
+            return s.gpu_mode && s.fans[1].temp == 60 && ec.speed(1) == 25 && ec.speed(2) == 45;
+        },
+        2000ms);
+    check(ready, "startup pause: takeover starts once the GPU temperature is ready");
+    check(ec.history(1) == std::vector<int>({25}) &&
+              ec.history(2) == std::vector<int>({45}),
+          "startup pause: first writes go straight to the curve targets (no 20% placeholder or 100% guard)");
+    control.stop();
+}
+
+// Failure fallback: if the asynchronous startup GPU read fails, the existing
+// conservative guard still takes over (fan 2 100%, fan 1 on its CPU curve).
+void test_async_gpu_startup_failure_falls_back_to_conservative_guard() {
+    const auto cfg = make_config(200);
+    cfc::Config limited = cfg;
+    limited.gpu.max_speed = 50;
+    limited.gpu_cpu_only.max_speed = 50;
+    auto curves = cfc::default_curves();
+    curves.interval_sec = 1;
+    curves.transition_c = 0;
+    curves.up_confirm_sec = 0;
+    curves.rate_limit = true;
+    curves.show_rpm = false;
+    curves.show_power = false;
+    curves.cpu.points = {{0, 20}, {100, 20}};
+    curves.gpu.points = {{0, 30}, {100, 30}};
+
+    auto inner = std::make_unique<OkSensors>();
+    inner->presence = cfc::GpuPresence::Present;
+    inner->fail_gpu = true;
+    auto timed = cfc::make_timed_sensors(std::move(inner), std::chrono::milliseconds(1000), false);
+    FakeEc ec;
+    std::string err;
+    check(timed->open(&err), "async startup fallback: timed sensors open");
+    cfc::Control control(limited, ec, *timed, &curves);
+    check(control.probe(&err), "async startup fallback: probe succeeds");
+    control.start(true);
+    const bool guarded = wait_until(
+        [&] {
+            const auto s = control.snapshot();
+            return s.gpu_presence == cfc::GpuPresence::Present && !s.gpu_mode &&
+                   s.fans[1].conservative_full;
+        },
+        2000ms);
+    const auto snap = control.snapshot();
+    check(guarded && snap.fans[1].curve_target == 100 && snap.fans[0].curve_target == 20,
+          "async startup fallback: failed preflight still marks the conservative guard on fan 2 only");
+    check(ec.wait_for_speed(2, 100, 1500ms) && ec.wait_for_speed(1, 20, 1500ms),
+          "async startup fallback: conservative guard forces fan 2 to 100% and fan 1 follows its CPU curve");
+    check(ec.history(2) == std::vector<int>({100}) &&
+              ec.history(1) == std::vector<int>({20}),
+          "async startup fallback: first writes go directly to the guard/CPU targets");
+    control.stop();
+    timed.reset();
 }
 
 void test_timed_sensors_forward_unknown_gpu_presence() {
@@ -3720,22 +3887,32 @@ void test_wmi_coalescing_preserves_control_ramp_limits() {
 
     const auto cfg = make_config(200);
     auto curves = cfc::default_curves();
-    curves.interval_sec = 10;
+    curves.interval_sec = 1;
     curves.transition_c = 0;
+    curves.up_confirm_sec = 0; // exercise the raw slew ramp after the temp step
     curves.rate_limit = true;
     curves.up_rate = 100;
     curves.down_rate = 100;
     curves.tick_ms = 100;
     curves.show_rpm = false;
     curves.show_power = false;
-    curves.cpu.points = {{0, 80}, {100, 80}};
+    curves.cpu.points = {{0, 20}, {20, 20}, {90, 80}, {100, 80}};
     curves.gpu.points = curves.cpu.points;
 
     FakeSensors sensors;
-    sensors.cpu_temp = 40;
+    sensors.cpu_temp = 20;
     cfc::Control control(cfg, *ec, sensors, &curves);
     check(control.probe(&err), "P2-2 control ramp: probe succeeds");
     control.start(true);
+    const bool initial = wait_until(
+        [&] {
+            const auto snap = control.snapshot();
+            return snap.fans[0].temp == 20 && snap.fans[0].speed == 20 &&
+                   snap.fans[1].speed == 20;
+        },
+        2000ms);
+    check(initial, "P2-2 control ramp: cold start takes over at the initial 20% curve target");
+    sensors.cpu_temp = 90;
     const bool reached = wait_until(
         [&] {
             const auto snap = control.snapshot();
@@ -6266,6 +6443,8 @@ int main() {
     test_gpu_state_matrix_present_first_read_failure_recovers();
     test_gpu_state_matrix_present_cache_then_failure_hands_back_to_ec();
     test_gpu_state_matrix_present_readable_uses_gpu_curve();
+    test_async_gpu_startup_pauses_ec_until_temperature_ready();
+    test_async_gpu_startup_failure_falls_back_to_conservative_guard();
     test_timed_sensors_forward_unknown_gpu_presence();
     test_gpu_unknown_uses_conservative_guard_then_halts();
     test_gpu_unknown_but_readable_uses_gpu_curve();

@@ -86,6 +86,7 @@ public:
     bool halted() const { return halt_requested(); }
 
 private:
+    void prime_startup_gpu();
     void sampler_loop(std::stop_token stop, bool sample_now);
     void fan_loop(std::stop_token stop, int fan);
     void halt_for_sensor_fault(bool cpu, const char* sensor, int failures);
